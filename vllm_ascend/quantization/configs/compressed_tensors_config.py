@@ -22,7 +22,9 @@ from typing import Any, Optional, cast
 import torch
 from compressed_tensors.config import CompressionFormat
 from compressed_tensors.quantization import QuantizationArgs, QuantizationStrategy, QuantizationType
+from vllm.config import get_current_vllm_config_or_none
 from vllm.logger import logger
+from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.quantization import register_quantization_config
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig, QuantizeMethodBase
@@ -34,7 +36,7 @@ from vllm.model_executor.layers.quantization.compressed_tensors.utils import (
 from vllm.model_executor.models.utils import WeightsMapper
 
 from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
-from vllm_ascend.utils import COMPRESSED_TENSORS_METHOD
+from vllm_ascend.utils import C8_MXFP_KV_CACHE_DTYPE, COMPRESSED_TENSORS_METHOD
 
 from ..methods import AscendLinearScheme, AscendMoEScheme
 from ..utils import is_fused_moe_layer
@@ -56,6 +58,7 @@ class AscendCompressedTensorsConfig(QuantizationConfig):
         ignore: list[str],
         quant_format: str,
         config: dict[str, Any] | None = None,
+        kv_cache_scheme: "QuantizationArgs | None" = None,
     ):
         super().__init__()
         self.ignore = ignore
@@ -63,6 +66,7 @@ class AscendCompressedTensorsConfig(QuantizationConfig):
         # Map from [target -> scheme]
         self.target_scheme_map = target_scheme_map
         self.quant_description = config
+        self.kv_cache_scheme = kv_cache_scheme
 
     def get_name(self) -> str:
         return COMPRESSED_TENSORS_METHOD
@@ -96,11 +100,16 @@ class AscendCompressedTensorsConfig(QuantizationConfig):
         quant_format = cast(str, config.get("format"))
         target_scheme_map = cls._quantization_scheme_map_from_config(config=config)
 
+        kv_cache_scheme = config.get("kv_cache_scheme")
+        if kv_cache_scheme is not None:
+            kv_cache_scheme = QuantizationArgs.model_validate(kv_cache_scheme)
+
         return cls(
             target_scheme_map=target_scheme_map,
             ignore=ignore,
             quant_format=quant_format,
             config=config,
+            kv_cache_scheme=kv_cache_scheme,
         )
 
     @classmethod
@@ -176,7 +185,74 @@ class AscendCompressedTensorsConfig(QuantizationConfig):
             logger.info_once("Using the vLLM Ascend llmcompressor Quantization now!")
             return AscendFusedMoEMethod(moe_scheme, layer.moe_config, tid2eid)
 
+        if isinstance(layer, AttentionLayerBase):
+            attention_scheme = self._get_attention_scheme(layer, prefix)
+            if attention_scheme is not None:
+                from ..method_adapters import AscendKVCacheMethod
+
+                return AscendKVCacheMethod(attention_scheme)
+
         return None
+
+    def _get_attention_scheme(self, layer: torch.nn.Module, prefix: str):
+        """Get the KV cache quantization scheme for an attention layer.
+
+        Enabled only when the checkpoint declares a kv_cache_scheme (a
+        llm-compressor ``kv_cache_scheme`` in quantization_config) AND the
+        engine is served with ``--kv-cache-dtype mxfp8``; the CLI flag is
+        the single switch, the scheme only decides whether the static
+        per-channel E8M0 V scale is expected.
+        """
+        if self.kv_cache_scheme is None:
+            if self.enable_mxfp_c8_quant:
+                logger.warning_once(
+                    "[quantization] --kv-cache-dtype mxfp8 is set but the checkpoint "
+                    "carries no kv_cache_scheme; KV cache quantization is not enabled."
+                )
+            return None
+
+        if not self.enable_mxfp_c8_quant:
+            logger.warning_once(
+                "[quantization] The checkpoint carries a kv_cache_scheme, but "
+                "--kv-cache-dtype is not 'mxfp8'; the scheme is not enabled. "
+                "Pass --kv-cache-dtype mxfp8 to serve with MXFP8 KV cache."
+            )
+            return None
+
+        if not self._is_full_attention_layer(layer):
+            return None
+
+        from ..methods.kv_cache.mxfp_c8 import AscendC8MXFPKVCacheAttentionMethod
+
+        logger.info_once(
+            "[quantization] MXFP8 KV cache enabled via compressed-tensors kv_cache_scheme (--kv-cache-dtype mxfp8)."
+        )
+        return AscendC8MXFPKVCacheAttentionMethod(self.quant_description, prefix)
+
+    @property
+    def enable_mxfp_c8_quant(self) -> bool:
+        """MXFP8 KV cache is enabled with ``--kv-cache-dtype mxfp8``.
+
+        A model-config-time query: returns False while the engine config is
+        still being assembled or absent (e.g. unit tests without a
+        ``set_current_vllm_config`` context), so no quant-config constructor
+        or mapper may take a C8 decision through this switch.
+        """
+        vllm_config = get_current_vllm_config_or_none()
+        if vllm_config is None:
+            return False
+        return vllm_config.cache_config.cache_dtype == C8_MXFP_KV_CACHE_DTYPE
+
+    @staticmethod
+    def _is_full_attention_layer(layer: torch.nn.Module) -> bool:
+        """MXFP KV cache only applies to standard full-attention ``Attention``
+        layers. Other AttentionLayerBase subclasses (GDN/Mamba, encoder
+        attention, ...) must not get the method: they have no
+        ``num_kv_heads``/``head_size_v`` and would install the backend on the
+        wrong layer type."""
+        from vllm.model_executor.layers.attention import Attention
+
+        return isinstance(layer, Attention)
 
     def _get_linear_scheme(self, layer: torch.nn.Module, layer_name: str | None = None) -> AscendLinearScheme | None:
         """Get the linear quantization scheme for a layer.
@@ -449,6 +525,25 @@ class AscendCompressedTensorsConfig(QuantizationConfig):
         is_static = not weight_quant.dynamic
 
         return input_quant_none and is_4_bits and is_group and is_static
+
+    def get_cache_scale_mapper(self) -> "WeightsMapper":
+        """Map checkpoint KV cache scale names onto runtime parameters.
+
+        llm-compressor stores the static per-channel E8M0 V scale on the
+        attention module as ``v_scale`` (uint8, [num_kv_heads * head_dim, 1]),
+        which maps onto the ``v_cache_scale`` parameter created by
+        AscendC8MXFPKVCacheAttentionMethod. K is quantized dynamically at
+        runtime, so its checkpoint scale has no parameter to land on and is
+        dropped.
+        """
+        suffix_map: dict[str, str | None] = {}
+        if self.kv_cache_scheme is not None and self.enable_mxfp_c8_quant:
+            suffix_map[".self_attn.k_scale"] = None
+            suffix_map[".self_attn.v_scale"] = ".attn.v_cache_scale"
+        if not suffix_map:
+            return QuantizationConfig.get_cache_scale_mapper()
+        cache_scale_mapper = WeightsMapper(orig_to_new_suffix=suffix_map)
+        return cache_scale_mapper | QuantizationConfig.get_cache_scale_mapper()
 
     def apply_vllm_mapper(self, hf_to_vllm_mapper: "WeightsMapper"):
         self.target_scheme_map = hf_to_vllm_mapper.apply_dict(self.target_scheme_map)
