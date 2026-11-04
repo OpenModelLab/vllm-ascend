@@ -1,15 +1,18 @@
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
 from vllm.model_executor.layers.attention import Attention
+from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.linear import RowParallelLinear, UnquantizedLinearMethod
 
 from tests.ut.base import TestBase
 from tests.ut.quantization.conftest_quantization import COMPRESSED_TENSORS_W8A8_CONFIG
 from vllm_ascend.quantization.configs.compressed_tensors_config import AscendCompressedTensorsConfig
-from vllm_ascend.quantization.method_adapters import AscendLinearMethod
+from vllm_ascend.quantization.method_adapters import AscendKVCacheMethod, AscendLinearMethod
 from vllm_ascend.quantization.methods import AscendW8A8DynamicLinearMethod
+from vllm_ascend.quantization.methods.kv_cache.mxfp_c8 import AscendC8MXFPKVCacheAttentionMethod
 
 
 class TestAscendCompressedTensorsQuanType(TestBase):
@@ -176,3 +179,90 @@ class TestAscendCompressedTensorsConfigGetQuantMethod(TestBase):
         layer = MagicMock(spec=Attention)
         result = self.config.get_quant_method(layer, "attn")
         self.assertIsNone(result)
+
+
+class TestAscendCompressedTensorsKVCacheScheme(TestBase):
+    """kv_cache_scheme parsing, attention dispatch and scale mapping."""
+
+    KV_CACHE_SCHEME = {
+        "num_bits": 8,
+        "type": "float",
+        "strategy": "channel",
+        "symmetric": True,
+        # llm-compressor serializes torch dtypes with the "torch." prefix
+        "scale_dtype": "torch.uint8",
+        "dynamic": False,
+        "group_size": None,
+    }
+
+    def setUp(self):
+        config = dict(COMPRESSED_TENSORS_W8A8_CONFIG)
+        config["kv_cache_scheme"] = self.KV_CACHE_SCHEME
+        self.config = AscendCompressedTensorsConfig.from_config(config)
+
+    def _patch_cache_dtype(self, dtype):
+        vllm_config = SimpleNamespace(cache_config=SimpleNamespace(cache_dtype=dtype))
+        return patch(
+            "vllm_ascend.quantization.configs.compressed_tensors_config.get_current_vllm_config_or_none",
+            return_value=vllm_config,
+        )
+
+    def test_from_config_parses_kv_cache_scheme(self):
+        scheme = self.config.kv_cache_scheme
+        self.assertIsNotNone(scheme)
+        self.assertEqual(scheme.strategy, "channel")
+        self.assertEqual(scheme.scale_dtype, torch.uint8)
+        self.assertTrue(scheme.symmetric)
+
+    def test_from_config_without_kv_cache_scheme(self):
+        config = AscendCompressedTensorsConfig.from_config(COMPRESSED_TENSORS_W8A8_CONFIG)
+        self.assertIsNone(config.kv_cache_scheme)
+
+    def test_get_attention_scheme_full_attention(self):
+        layer = MagicMock(spec=Attention)
+        with self._patch_cache_dtype("mxfp8"):
+            scheme = self.config._get_attention_scheme(layer, "model.layers.0.self_attn")
+        self.assertIsInstance(scheme, AscendC8MXFPKVCacheAttentionMethod)
+
+    def test_get_attention_scheme_skips_non_full_attention(self):
+        layer = MagicMock(spec=AttentionLayerBase)
+        with self._patch_cache_dtype("mxfp8"):
+            scheme = self.config._get_attention_scheme(layer, "model.layers.0.self_attn")
+        self.assertIsNone(scheme)
+
+    @patch("vllm_ascend.quantization.configs.compressed_tensors_config.logger")
+    def test_get_attention_scheme_warns_when_dtype_not_enabled(self, mock_logger):
+        layer = MagicMock(spec=Attention)
+        with self._patch_cache_dtype("auto"):
+            scheme = self.config._get_attention_scheme(layer, "model.layers.0.self_attn")
+        self.assertIsNone(scheme)
+        mock_logger.warning_once.assert_called_once()
+
+    @patch("vllm_ascend.quantization.configs.compressed_tensors_config.logger")
+    def test_get_attention_scheme_warns_when_scheme_missing(self, mock_logger):
+        self.config.kv_cache_scheme = None
+        layer = MagicMock(spec=Attention)
+        with self._patch_cache_dtype("mxfp8"):
+            scheme = self.config._get_attention_scheme(layer, "model.layers.0.self_attn")
+        self.assertIsNone(scheme)
+        mock_logger.warning_once.assert_called_once()
+
+    def test_get_quant_method_attention_mxfp8(self):
+        layer = MagicMock(spec=Attention)
+        with self._patch_cache_dtype("mxfp8"):
+            result = self.config.get_quant_method(layer, "model.layers.0.self_attn")
+        self.assertIsInstance(result, AscendKVCacheMethod)
+
+    def test_get_cache_scale_mapper_maps_kv_scales(self):
+        with self._patch_cache_dtype("mxfp8"):
+            mapper = self.config.get_cache_scale_mapper()
+        self.assertEqual(
+            mapper.map_name("model.layers.0.self_attn.v_scale"),
+            "model.layers.0.self_attn.attn.v_cache_scale",
+        )
+        # K is quantized dynamically at runtime; its scale is dropped.
+        self.assertIsNone(mapper.map_name("model.layers.0.self_attn.k_scale"))
+
+    def test_get_cache_scale_mapper_identity_without_scheme(self):
+        mapper = self.config.get_cache_scale_mapper()
+        self.assertEqual(mapper.map_name("model.layers.0.self_attn.v_scale"), "model.layers.0.self_attn.v_scale")
