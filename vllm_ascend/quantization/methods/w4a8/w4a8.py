@@ -38,7 +38,7 @@ from vllm_ascend.utils import (
     maybe_trans_nz,
 )
 
-from ...compressed_tensors_w4a8 import log_loading_memory, process_expert_matrix
+from ...compressed_tensors_w4a8 import process_expert_matrix
 from ..base import AscendLinearScheme, AscendMoEScheme, PreparedLinearInput, QuantType
 from ..registry import register_scheme
 
@@ -305,17 +305,6 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         scale_uint64_tensor = torch.from_numpy(scale_np.astype(np.int64)).npu()
         return scale_uint64_tensor
 
-    def _pack_int4_to_int8(self, weight: torch.Tensor) -> torch.Tensor:
-        shape = weight.shape
-        weight = weight.reshape(-1, _INT4_VALUES_PER_BYTE)
-        weight0 = weight[:, :1]
-        weight1 = weight[:, 1:]
-        weight1_4 = torch.bitwise_left_shift(weight1, 4)
-        weight2_4 = weight0 & 0b00001111
-        weight_add = torch.bitwise_or(weight1_4, weight2_4)
-        # The clone() call is used to break the view chain
-        return weight_add.reshape(shape[:-1] + (shape[-1] // _INT4_VALUES_PER_BYTE,)).clone()
-
     def process_weights_after_loading(self, layer):
         if self.quant_method == COMPRESSED_TENSORS_METHOD:
             self.process_weights_after_loading_compressed_tensors(layer)
@@ -365,7 +354,6 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
     def process_weights_after_loading_compressed_tensors(self, layer):
         # Keep the source resident in INT4 and bound FP32 temporaries to one
         # expert. Native NZ conversion and final INT32 packing follow unchanged.
-        log_loading_memory(layer, "before_repack")
         for projection in ("w13", "w2"):
             parameter = getattr(layer, f"{projection}_weight")
             scale = getattr(layer, f"{projection}_weight_scale")
@@ -380,7 +368,6 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         layer.w13_weight_scale.data = self._process_scale(layer.w13_weight_scale.data.to(torch.float32))
         layer.w2_weight_scale.data = self._process_scale(layer.w2_weight_scale.data.to(torch.float32))
         layer.w13_weight_scale.data = self.maybe_squeeze_per_channel_weight_scale(layer.w13_weight_scale.data)
-        log_loading_memory(layer, "after_repack")
 
     def _get_mlp_weights(self, layer):
         """Return (w1, w1_scale, w2, w2_scale) in the standard MLP layout."""
