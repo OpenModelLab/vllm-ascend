@@ -81,10 +81,10 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
-from vllm_ascend.quantization.glm5next import glm5next_packed_mapping
 from vllm_ascend.utils import pad_sequence_parallel_tokens
 
 from .attention import Glm5NextMLAAttention
+from .ct_loader import glm5next_packed_mapping
 from .kda import Glm5NextLinearAttention, get_kda_parallel_size
 from .multimodal import (
     Glm5NextMultiModalProcessor,
@@ -809,11 +809,11 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
     def load_weights(self, weights: Iterable[tuple[Any, ...]]) -> set[str]:
         if (quant_config := getattr(self, "quant_config", None)) is not None:
             weights = quant_config.get_cache_scale_mapper().apply(weights)
-        from vllm_ascend.quantization.compressed_tensors_fast_load import (
+        from vllm_ascend.models.glm5next.ct_loader import (
             expert_mapping_candidates,
             index_expert_mapping,
+            prepare_glm_packed_weights,
         )
-        from vllm_ascend.quantization.compressed_tensors_packed import prepare_glm_packed_weights
 
         weights = prepare_glm_packed_weights(self, weights)
         stacked_params_mapping = [

@@ -139,6 +139,12 @@ baseline disabled it. Missing MTP weights still fail the native checks.
 
 ## Automatic CPU loading acceleration
 
+`quantization/compressed_tensors_packed.py` owns common CT loading, INT4 layout
+conversion and bounded-memory expert post-processing. Model-specific mappings,
+checkpoint validation and indexed lookup live in `models/glm5next/ct_loader.py`;
+the common quantization module does not import GLM model code. The
+compressed-tensors unpacker is imported only when expanded output is requested.
+
 Compact CT INT4 weights are directly repacked on CPU without materializing the
 expanded INT8 matrix. GLM indexes compatible expert mappings instead of scanning
 every expert. Both optimizations apply automatically; no environment variable is

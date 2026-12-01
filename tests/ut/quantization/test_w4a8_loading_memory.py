@@ -25,7 +25,7 @@ def load_file(name, path):
     return module
 
 
-helper = load_file("ct_w4a8_numeric", ROOT / "vllm_ascend/quantization/compressed_tensors_w4a8.py")
+helper = load_file("ct_w4a8_numeric", ROOT / "vllm_ascend/quantization/compressed_tensors_packed.py")
 
 
 class FloatAllocations(TorchDispatchMode):

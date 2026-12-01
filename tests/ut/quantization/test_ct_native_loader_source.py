@@ -73,9 +73,10 @@ class TestNativeCTLoaderSource(unittest.TestCase):
         sys.modules[package.__name__] = package
         packed = importlib.import_module(f"{package.__name__}.compressed_tensors_packed")
         sys.modules["vllm_ascend.quantization.compressed_tensors_packed"] = packed
-        sys.modules["vllm_ascend.quantization.compressed_tensors_fast_load"] = importlib.import_module(
-            f"{package.__name__}.compressed_tensors_fast_load"
-        )
+        fixture.module("vllm_ascend.models", __path__=[str(ROOT / "vllm_ascend/models")])
+        fixture.module("vllm_ascend.models.glm5next", __path__=[str(ROOT / "vllm_ascend/models/glm5next")])
+        loader_name = "vllm_ascend.models.glm5next.ct_loader"
+        sys.modules[loader_name] = load_source(loader_name, ROOT / "vllm_ascend/models/glm5next/ct_loader.py")
         cls.cases = load_source(
             "native_loader_cases", Path(__file__).with_name("test_compressed_tensors_packed_loader.py")
         )
@@ -207,7 +208,7 @@ class TestNativeCTLoaderSource(unittest.TestCase):
                         nullcontext()
                         if indexed
                         else patch(
-                            "vllm_ascend.quantization.compressed_tensors_fast_load.index_expert_mapping",
+                            "vllm_ascend.models.glm5next.ct_loader.index_expert_mapping",
                             return_value=None,
                         )
                     )

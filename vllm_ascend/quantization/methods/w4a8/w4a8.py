@@ -38,7 +38,7 @@ from vllm_ascend.utils import (
     maybe_trans_nz,
 )
 
-from ...compressed_tensors_w4a8 import process_expert_matrix
+from ...compressed_tensors_packed import process_expert_matrix
 from ..base import AscendLinearScheme, AscendMoEScheme, PreparedLinearInput, QuantType
 from ..registry import register_scheme
 
