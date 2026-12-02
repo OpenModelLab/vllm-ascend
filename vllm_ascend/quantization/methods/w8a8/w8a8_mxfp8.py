@@ -220,6 +220,42 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
             per_token_scale_dtype=torch_npu.float8_e8m0fnu,
         )[0]
 
+    @staticmethod
+    def _grouped_wo_a_rank(layer) -> int:
+        """Return ``o_lora_rank`` when ``layer`` is DeepSeek V4's grouped attention
+        output projection ``wo_a``, else 0.
+
+        The DSA attention path applies ``wo_a`` with a grouped batched matmul that
+        needs the weight stored as ``(groups, K, o_lora_rank)`` instead of the
+        transposed 2D layout used by ordinary linears.
+        """
+        if not getattr(layer, "prefix", "").endswith("wo_a"):
+            return 0
+        rank = getattr(layer, "o_lora_rank", 0)
+        if not rank:
+            hf_config = get_current_vllm_config().model_config.hf_config
+            rank = getattr(hf_config, "o_lora_rank", 0) or 0
+        return rank
+
+    @staticmethod
+    def _grouped_scale_pairs(scale: torch.Tensor) -> torch.Tensor:
+        """``(n, k)`` -> ``(n, ceil(k / 2), 2)``: the NPU pairs two adjacent scales."""
+        n_dim, k_dim = scale.shape
+        if k_dim % 2 != 0:
+            scale = F.pad(scale, (0, 1), mode="constant", value=0)
+            return scale.reshape(n_dim, k_dim // 2 + 1, 2)
+        return scale.reshape(n_dim, k_dim // 2, 2)
+
+    def _process_grouped_wo_a(self, layer, o_lora_rank: int) -> None:
+        n_local_groups = layer.weight.data.shape[0] // o_lora_rank
+        layer.weight.data = layer.weight.data.reshape(n_local_groups, o_lora_rank, -1).transpose(1, 2).contiguous()
+        paired_scale = self._grouped_scale_pairs(layer.weight_scale.data)
+        layer.weight_scale.data = paired_scale.reshape(n_local_groups, o_lora_rank, -1, 2).transpose(1, 2).contiguous()
+        # The rank-3 weight alone cannot identify this layout: the single-group
+        # GMM NZ layout below is rank-3 as well.
+        layer._mxfp8_grouped_wo_a = True
+        layer._mxfp8_transformed = True
+
     def process_weights_after_loading(self, layer):
         """Process weights after loading for MXFP8 inference.
 
@@ -249,6 +285,11 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
                 "weight": tuple(layer.weight.data.shape),
                 "weight_scale": tuple(layer.weight_scale.data.shape),
             }
+
+        o_lora_rank = self._grouped_wo_a_rank(layer)
+        if o_lora_rank:
+            self._process_grouped_wo_a(layer, o_lora_rank)
+            return
 
         prefix_padding = suffix_padding = 0
         if isinstance(layer, RowParallelLinear):
@@ -339,6 +380,18 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
 
         orig_shapes = layer._mxfp8_original_shapes
         orig_scale_shape = orig_shapes["weight_scale"]
+
+        if getattr(layer, "_mxfp8_grouped_wo_a", False):
+            # Grouped ``wo_a`` layout: undo the reshape so the checkpoint loader
+            # sees (output_size, input_size) and (output_size, input_size // group)
+            # again. The scale is (groups, K // 2, o_lora_rank, 2), so the group
+            # and rank dimensions merge back into the output dimension.
+            grouped_scale = layer.weight_scale.data.transpose(1, 2)
+            layer.weight.data = layer.weight.data.transpose(1, 2).reshape(orig_shapes["weight"]).contiguous()
+            layer.weight_scale.data = grouped_scale.reshape(orig_shapes["weight"][0], -1)[:, : orig_scale_shape[1]]
+            layer.weight_scale.data = layer.weight_scale.data.contiguous()
+            layer._mxfp8_transformed = False
+            return
 
         if getattr(layer, "_mxfp8_gmm_nz_layout", False):
             restored_weight = torch_npu.npu_format_cast(layer.weight.data, 2, customize_dtype=torch.float8_e4m3fn)
