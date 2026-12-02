@@ -2619,14 +2619,17 @@ def to_checkpoint_layer_name(name: str) -> str:
     needs the inverse translation for a runtime prefix.
 
     Args:
-        name: runtime module prefix, with or without the leading ``model.``;
-            a trailing parameter name is tolerated and kept in place
+        name: runtime module prefix, with or without the leading ``model.``
+            (or ``language_model.model.`` when the multimodal wrapper builds
+            the text model); a trailing parameter name is tolerated and kept
+            in place
 
     Returns:
         the checkpoint-style module name
     """
-    if name.startswith("model."):
-        name = name.removeprefix("model.")
+    for prefix in ("language_model.", "model."):
+        if name.startswith(prefix):
+            name = name.removeprefix(prefix)
     parts = name.split(".")
     # The trailing parameter (``weight``, ``weight_packed``, ...), if any, is
     # kept verbatim; only the module path is translated.
@@ -2637,6 +2640,26 @@ def to_checkpoint_layer_name(name: str) -> str:
     module_parts = module[:-1].split(".")
     module_parts[-1] = _RUNTIME_TO_CHECKPOINT_LEAVES.get(module_parts[-1], module_parts[-1])
     return ".".join(module_parts + parts[len(module_parts) :])
+
+
+def dequantize_block_fp8(weight: torch.Tensor, scale: torch.Tensor, block_size: int = 32) -> torch.Tensor:
+    """Dequantize an FP8 (E4M3) weight with one E8M0 scale per ``block_size`` x ``block_size`` block.
+
+    ``scale`` holds biased E8M0 exponents either as ``torch.float8_e8m0fnu`` or as
+    the raw ``uint8`` byte. The result is float32.
+    """
+    rows, cols = weight.shape
+    if rows % block_size or cols % block_size:
+        raise ValueError(f"engram.wkv weight shape {tuple(weight.shape)} is not divisible by {block_size}")
+    if scale.dtype == torch.float8_e8m0fnu:
+        scales = scale.float()
+    else:
+        scales = torch.exp2(scale.to(torch.int16).float() - 127)
+    expected = (rows // block_size, cols // block_size)
+    if tuple(scale.shape) != expected:
+        raise ValueError(f"engram.wkv scale shape {tuple(scale.shape)} does not match weight {tuple(weight.shape)}")
+    blocked = weight.float().reshape(rows // block_size, block_size, cols // block_size, block_size)
+    return (blocked * scales[:, None, :, None]).reshape(rows, cols)
 
 
 def register_checkpoint_name_mapper(quant_config) -> None:
@@ -2950,6 +2973,10 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
 
         params_dict = dict(self.named_parameters())
         loaded_params: set[str] = set()
+        # Unquantized ``engram.wkv`` fallback: FP8 weight + E8M0 block scale,
+        # paired after the stream is consumed (order inside a shard is arbitrary).
+        engram_wkv_scales: dict[str, torch.Tensor] = {}
+        pending_engram_wkv_weights: dict[str, torch.Tensor] = {}
 
         tp_rank = get_tensor_model_parallel_rank()
         tp_size = get_tensor_model_parallel_world_size()
@@ -2980,6 +3007,16 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
                 name = name.replace("model.lm_head.", "lm_head.")
             if name.endswith(".engram.embed.scale"):
                 name = name.removesuffix(".scale") + ".weight_scale_inv"
+            # ``engram.wkv`` ships as FP8 with a 32x32 E8M0 block scale. When the
+            # quantization config leaves it unquantized (e.g. compressed-tensors
+            # checkpoints that ignore engram), dequantize it on the fly instead of
+            # looking for a ``weight_scale`` parameter that does not exist.
+            if name.endswith(".engram.wkv.scale") and name.removesuffix(".scale") + ".weight_scale" not in params_dict:
+                engram_wkv_scales[name.removesuffix(".scale")] = loaded_weight
+                continue
+            if name.endswith(".engram.wkv.weight") and name + "_scale" not in params_dict:
+                pending_engram_wkv_weights[name] = loaded_weight
+                continue
             if "embed." in name and "embed_token." not in name:
                 name = name.replace("embed.", "embed_tokens.")
             if "attn" in name and "self_attn" not in name:
@@ -3165,10 +3202,20 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
             if not is_fusion_moe_shared_experts_layer:
                 loaded_params.add(name)
 
+        for weight_name, weight in pending_engram_wkv_weights.items():
+            scale = engram_wkv_scales.get(weight_name.removesuffix(".weight"))
+            if scale is None:
+                raise KeyError(f"{weight_name.removesuffix('.weight')}.scale")
+            param = params_dict[weight_name]
+            weight_loader = getattr(param, "weight_loader", default_weight_loader)
+            weight_loader(param, dequantize_block_fp8(weight, scale).to(param.dtype))
+            loaded_params.add(weight_name)
+
         if self.use_flashmla:
             from vllm_ascend.models.deepseek_v41.input_projections import prepare_flashmla_input_projections
 
             prepare_flashmla_input_projections(self.model.layers)
+
         return loaded_params
 
     @property
