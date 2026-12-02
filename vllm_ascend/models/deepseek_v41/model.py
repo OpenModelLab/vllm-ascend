@@ -2590,6 +2590,62 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
         return hidden_states, pre_mix, *aux
 
 
+# Runtime (vLLM) -> checkpoint module-name replacements applied in order.
+_RUNTIME_TO_CHECKPOINT_NAMES = (
+    (".self_attn.", ".attn."),
+    (".post_attention_layernorm.", ".ffn_norm."),
+    (".input_layernorm.", ".attn_norm."),
+    (".mlp.", ".ffn."),
+)
+# Runtime projection leaf -> checkpoint projection. ``gate_up_proj`` is the
+# fused shared-expert projection; its first checkpoint shard is ``w1``.
+_RUNTIME_TO_CHECKPOINT_LEAVES = {
+    "gate_up_proj": "w1",
+    "gate_proj": "w1",
+    "up_proj": "w3",
+    "down_proj": "w2",
+}
+# Parameter names that may follow the projection in a fully qualified tensor name.
+_PARAMETER_SUFFIXES = frozenset({"weight", "weight_scale", "weight_packed", "weight_shape", "bias", "scale"})
+
+
+def to_checkpoint_layer_name(name: str) -> str:
+    """Map a runtime module prefix to the DeepSeek-V4.1 checkpoint naming.
+
+    ``load_weights`` renames checkpoint modules while loading (``attn`` ->
+    ``self_attn``, ``ffn`` -> ``mlp``, ``w1``/``w3``/``w2`` -> ``gate_proj``/
+    ``up_proj``/``down_proj``). compressed-tensors ``config_groups.targets``
+    are written against the checkpoint names, so quantization scheme lookup
+    needs the inverse translation for a runtime prefix.
+
+    Args:
+        name: runtime module prefix, with or without the leading ``model.``;
+            a trailing parameter name is tolerated and kept in place
+
+    Returns:
+        the checkpoint-style module name
+    """
+    if name.startswith("model."):
+        name = name.removeprefix("model.")
+    parts = name.split(".")
+    # The trailing parameter (``weight``, ``weight_packed``, ...), if any, is
+    # kept verbatim; only the module path is translated.
+    module_parts = parts[:-1] if len(parts) >= 2 and parts[-1] in _PARAMETER_SUFFIXES else parts
+    module = ".".join(module_parts) + "."
+    for runtime_name, checkpoint_name in _RUNTIME_TO_CHECKPOINT_NAMES:
+        module = module.replace(runtime_name, checkpoint_name)
+    module_parts = module[:-1].split(".")
+    module_parts[-1] = _RUNTIME_TO_CHECKPOINT_LEAVES.get(module_parts[-1], module_parts[-1])
+    return ".".join(module_parts + parts[len(module_parts) :])
+
+
+def register_checkpoint_name_mapper(quant_config) -> None:
+    """Attach :func:`to_checkpoint_layer_name` to a quantization config that supports it."""
+    setter = getattr(quant_config, "set_checkpoint_name_mapper", None)
+    if callable(setter):
+        setter(to_checkpoint_layer_name)
+
+
 class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, SupportsPP, SupportsLoRA, SupportsEagle3):
     packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
     model_cls = DeepseekV41Model
@@ -2654,6 +2710,9 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
         super().__init__()
         config = normalize_deepseek_v41_config(vllm_config.model_config.hf_config)
         quant_config = vllm_config.quant_config
+        # Quantized layers look their scheme up by runtime prefix while they
+        # are built; teach the config the checkpoint naming first.
+        register_checkpoint_name_mapper(quant_config)
         self.config = config
         self.use_flashmla = vllm_config.attention_config.backend is AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41
         self.quant_config = quant_config

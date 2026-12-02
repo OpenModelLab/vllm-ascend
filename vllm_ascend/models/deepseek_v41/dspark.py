@@ -54,9 +54,10 @@ from vllm_ascend.models.deepseek_v41.model import (
     DeepseekV41LayerRole,
     DeepseekV41SWAAttention,
     prepare_mega_gate_image_mask,
+    register_checkpoint_name_mapper,
 )
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa
-from vllm_ascend.utils import normalize_deepseek_v41_config
+from vllm_ascend.utils import COMPRESSED_TENSORS_METHOD, normalize_deepseek_v41_config
 
 from .model import DeepseekV41MixtureOfExperts, DeepseekV41MoE
 
@@ -246,7 +247,8 @@ class DeepseekV41DSparkModel(torch.nn.Module):
             quant_method = vllm_config.quant_config.get_name()
         main_proj_quant_config = (
             vllm_config.quant_config
-            if DeviceOperator.get_dsv41_packed_cache_ops() is not None and quant_method in ("fp8", "ascend")
+            if DeviceOperator.get_dsv41_packed_cache_ops() is not None
+            and quant_method in ("fp8", "ascend", COMPRESSED_TENSORS_METHOD)
             else None
         )
         self.main_proj = ColumnParallelLinear(
@@ -435,6 +437,9 @@ class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts,
         from vllm_ascend.utils import get_rotation_path
 
         self.rotation_path = get_rotation_path(vllm_config) if vllm_config.quant_config is not None else None
+        # Draft layers (``model.layers.{N}`` for checkpoint ``mtp.{i}``) look
+        # their schemes up by runtime prefix; share the target model's mapper.
+        register_checkpoint_name_mapper(vllm_config.quant_config)
         self.model = DeepseekV41DSparkModel(vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model"))
         from vllm.model_executor.layers.logits_processor import LogitsProcessor
         from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead

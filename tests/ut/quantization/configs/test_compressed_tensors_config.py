@@ -286,3 +286,93 @@ class TestAscendCompressedTensorsConfigGetQuantMethod(TestBase):
         layer = MagicMock(spec=Attention)
         result = self.config.get_quant_method(layer, "attn")
         self.assertIsNone(result)
+
+
+class TestAscendCompressedTensorsCheckpointNameMapper(TestBase):
+    """Scheme lookup for checkpoints whose targets use the checkpoint naming."""
+
+    ROUTED_TARGET = r"re:^(?:layers\.\d+|mtp\.\d+)\.ffn\.experts\.\d+\.(?:w1|w2|w3)$"
+    DENSE_TARGET = (
+        r"re:^(?:layers\.\d+|mtp\.\d+)\.(?:attn\.(?:wkv|wq_a|wq_b|wo_a|wo_b|indexer\.wq_b)"
+        r"|ffn\.shared_experts\.(?:w1|w2|w3)|main_proj)$"
+    )
+
+    def setUp(self):
+        from vllm_ascend.models.deepseek_v41.model import to_checkpoint_layer_name
+
+        self.config = AscendCompressedTensorsConfig.from_config(
+            {
+                "format": "mixed-precision",
+                "ignore": [r"re:.*engram.*"],
+                "config_groups": {
+                    "routed_experts": {
+                        "targets": [self.ROUTED_TARGET],
+                        "format": "mxfp4-pack-quantized",
+                        "weights": self._mx_quant_args(4, dynamic=False),
+                        "input_activations": self._mx_quant_args(4, dynamic=True),
+                    },
+                    "dense": {
+                        "targets": [self.DENSE_TARGET],
+                        "format": "mxfp8-quantized",
+                        "weights": self._mx_quant_args(8, dynamic=False),
+                        "input_activations": self._mx_quant_args(8, dynamic=True),
+                    },
+                },
+            }
+        )
+        self.to_checkpoint = to_checkpoint_layer_name
+
+    @staticmethod
+    def _mx_quant_args(num_bits: int, dynamic: bool) -> dict:
+        return {
+            "num_bits": num_bits,
+            "type": "float",
+            "strategy": "group",
+            "symmetric": True,
+            "dynamic": dynamic,
+            "group_size": 32,
+        }
+
+    def test_runtime_prefixes_do_not_match_without_mapper(self):
+        from vllm.model_executor.layers.fused_moe import RoutedExperts
+
+        moe_layer = RoutedExperts.__new__(RoutedExperts)
+        torch.nn.Module.__init__(moe_layer)
+        self.assertIsNone(self.config._get_moe_scheme(moe_layer, "model.layers.10.mlp.experts.0.gate_proj"))
+        self.assertIsNone(self.config._get_linear_scheme(MagicMock(), "model.layers.10.self_attn.wq_a"))
+
+    def _quant_types(self, getter, prefix, layer):
+        """Return the (quant_type, layer_type) the config would build for ``prefix``."""
+        with patch.object(self.config, "_create_scheme_for_layer_type", return_value="scheme") as create:
+            self.assertEqual(getter(layer, prefix), "scheme")
+        kwargs = create.call_args.kwargs
+        quant_type = self.config._detect_quant_type(kwargs["weight_quant"], kwargs["input_quant"], kwargs["format"])
+        return quant_type, kwargs["layer_type"]
+
+    def test_mapper_routes_runtime_prefixes_to_checkpoint_targets(self):
+        from vllm.model_executor.layers.fused_moe import RoutedExperts
+
+        self.config.set_checkpoint_name_mapper(self.to_checkpoint)
+        moe_layer = RoutedExperts.__new__(RoutedExperts)
+        torch.nn.Module.__init__(moe_layer)
+        for prefix in ("model.layers.10.mlp.experts.0.gate_proj", "model.layers.45.mlp.experts.7.gate_proj"):
+            result = self._quant_types(self.config._get_moe_scheme, prefix, moe_layer)
+            self.assertEqual(result, ("W4A4_MXFP4", "moe"), prefix)
+
+        for prefix in ("model.layers.10.self_attn.wq_a", "mtp.0.self_attn.wkv", "model.layers.40.main_proj"):
+            self.assertEqual(
+                self._quant_types(self.config._get_linear_scheme, prefix, MagicMock()), ("W8A8_MXFP8", "linear"), prefix
+            )
+
+    def test_mapper_resolves_fused_shared_expert_shards(self):
+        self.config.packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
+        self.config.set_checkpoint_name_mapper(self.to_checkpoint)
+        result = self._quant_types(
+            self.config._get_linear_scheme, "model.layers.10.mlp.shared_experts.gate_up_proj", MagicMock()
+        )
+        self.assertEqual(result, ("W8A8_MXFP8", "linear"))
+
+    def test_mapper_leaves_unquantized_modules_unmatched(self):
+        self.config.set_checkpoint_name_mapper(self.to_checkpoint)
+        for prefix in ("model.layers.10.mlp.gate", "model.layers.10.self_attn.indexer.wk", "lm_head"):
+            self.assertIsNone(self.config._get_linear_scheme(MagicMock(), prefix), prefix)
