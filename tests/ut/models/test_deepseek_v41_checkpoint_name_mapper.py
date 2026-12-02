@@ -1,5 +1,7 @@
+import torch
+
 from tests.ut.base import TestBase
-from vllm_ascend.models.deepseek_v41.model import to_checkpoint_layer_name
+from vllm_ascend.models.deepseek_v41.model import dequantize_block_fp8, to_checkpoint_layer_name
 
 
 class TestDeepseekV41CheckpointLayerName(TestBase):
@@ -39,3 +41,30 @@ class TestDeepseekV41CheckpointLayerName(TestBase):
         self.assertMapped("mtp.0.self_attn.wkv", "mtp.0.attn.wkv")
         self.assertMapped("model.layers.45.mlp.experts.3.gate_proj", "layers.45.ffn.experts.3.w1")
         self.assertMapped("lm_head", "lm_head")
+
+    def test_strips_multimodal_wrapper_prefix(self):
+        # The registered VL entry point builds the text model under ``language_model``.
+        self.assertMapped("language_model.model.layers.0.mlp.experts.0.gate_proj", "layers.0.ffn.experts.0.w1")
+        self.assertMapped("language_model.model.layers.0.self_attn.wq_a", "layers.0.attn.wq_a")
+
+
+class TestDeepseekV41BlockFp8Dequantize(TestBase):
+    """engram.wkv fallback: FP8 weight with a 32x32 E8M0 block scale -> bf16."""
+
+    def test_matches_reference_for_e8m0_and_uint8_scales(self):
+        weight = torch.randn(64, 96).to(torch.float8_e4m3fn)
+        exponents = torch.randint(-3, 4, (2, 3), dtype=torch.int16)
+        expected = (weight.float().reshape(2, 32, 3, 32) * torch.exp2(exponents.float())[:, None, :, None]).reshape(
+            64, 96
+        )
+        raw = (exponents + 127).to(torch.uint8)
+        torch.testing.assert_close(dequantize_block_fp8(weight, raw), expected)
+        torch.testing.assert_close(dequantize_block_fp8(weight, raw.view(torch.float8_e8m0fnu)), expected)
+
+    def test_rejects_mismatched_shapes(self):
+        weight = torch.zeros(64, 96).to(torch.float8_e4m3fn)
+        with self.assertRaises(ValueError):
+            dequantize_block_fp8(weight, torch.full((2, 4), 127, dtype=torch.uint8))
+        with self.assertRaises(ValueError):
+            bad_rows = torch.zeros(60, 96).to(torch.float8_e4m3fn)
+            dequantize_block_fp8(bad_rows, torch.full((2, 3), 127, dtype=torch.uint8))
