@@ -68,6 +68,13 @@ def apply_moe_mlp(
             )
 
     if quant_method.supports_fused_activation(mlp_compute_input.activation):
+        fused = getattr(mlp_compute_input, "swiglu_limit", 0.0) <= 0 or getattr(
+            quant_method, "fused_activation_applies_swiglu_limit", True
+        )
+    else:
+        fused = False
+
+    if fused:
         hidden_states, act_out_scale = quant_method.apply_gmm1_act_quant(mlp_compute_input)
     else:
         hidden_states = quant_method.apply_gmm1(mlp_compute_input)

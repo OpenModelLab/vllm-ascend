@@ -19,6 +19,7 @@
 
 import json
 import re
+from collections.abc import Callable
 from typing import Any, Optional, cast
 
 import torch
@@ -87,6 +88,26 @@ class AscendCompressedTensorsConfig(QuantizationConfig):
         # safetensors key list is the authoritative source (see
         # ``_hif8_scale_layer_flags``).
         self._hif8_scale_layers_cache: dict[str, dict[str, bool]] | None = None
+        # Optional runtime-prefix -> checkpoint-name mapper registered by models
+        # whose checkpoint naming differs from the vLLM module tree (see
+        # ``set_checkpoint_name_mapper``).
+        self.checkpoint_name_mapper: Callable[[str], str] | None = None
+
+    def set_checkpoint_name_mapper(self, mapper: Callable[[str], str]) -> None:
+        """Register a mapper from runtime layer prefixes to checkpoint names.
+
+        ``config_groups.targets`` are written against the checkpoint naming
+        convention. Models that rename layers while loading (e.g. DeepSeek-V4.1
+        loads ``ffn.experts.E.w1`` into ``mlp.experts.E.gate_proj``) register a
+        mapper here so that scheme lookup can translate a runtime prefix back
+        to the checkpoint name before matching the targets. It must be called
+        before the model builds its quantized layers.
+
+        Args:
+            mapper: callable returning the checkpoint-style module name for a
+                runtime layer prefix (the parameter suffix is ignored)
+        """
+        self.checkpoint_name_mapper = mapper
 
     def get_name(self) -> str:
         return COMPRESSED_TENSORS_METHOD
@@ -418,12 +439,7 @@ class AscendCompressedTensorsConfig(QuantizationConfig):
             return None
 
         if self.target_scheme_map:
-            matched_target = find_matched_target(
-                layer_name=layer_name,
-                module=layer,
-                targets=self.target_scheme_map.keys(),
-                fused_mapping=self.packed_modules_mapping,
-            )
+            matched_target = self._find_matched_target(layer_name=layer_name, layer=layer)
             if matched_target is None:
                 return None
             scheme_dict = self.target_scheme_map[matched_target]
@@ -433,6 +449,34 @@ class AscendCompressedTensorsConfig(QuantizationConfig):
                 scheme_dict["format"] = self.quant_format
             return scheme_dict
 
+        return None
+
+    def _find_matched_target(self, layer_name: str | None, layer: torch.nn.Module) -> str | None:
+        """Find the target matching ``layer_name``, in runtime or checkpoint naming.
+
+        The runtime prefix is tried first. If it does not match and the model
+        registered a checkpoint-name mapper, the mapped prefix is tried as well,
+        including its packed-module shards (``gate_up_proj`` -> ``w1``/``w3``).
+        """
+        candidates = [layer_name]
+        if self.checkpoint_name_mapper is not None and layer_name is not None:
+            mapped = self.checkpoint_name_mapper(layer_name)
+            candidates.append(mapped)
+            leaf = mapped.rpartition(".")[-1]
+            for shard in self.packed_modules_mapping.get(leaf, []):
+                candidates.append(mapped.removesuffix(leaf) + shard)
+
+        for candidate in candidates:
+            if candidate is None:
+                continue
+            matched_target = find_matched_target(
+                layer_name=candidate,
+                module=layer,
+                targets=self.target_scheme_map.keys(),
+                fused_mapping=self.packed_modules_mapping,
+            )
+            if matched_target is not None:
+                return matched_target
         return None
 
     def _create_scheme_for_layer_type(
