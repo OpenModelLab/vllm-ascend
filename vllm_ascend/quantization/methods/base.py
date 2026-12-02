@@ -287,6 +287,10 @@ class AscendMoEScheme(ABC):
     # Activations that this method implements through a fused gmm1+act+quant
     # path (``apply_gmm1_act_quant``). Stored as activation string values.
     fused_activations: frozenset[str] = frozenset()
+    # Whether the fused gmm1+act+quant kernel applies ``MoEMLPComputeInput.swiglu_limit``.
+    # Methods whose fused kernel has no clamp input set this to False so that
+    # a limited SwiGLU falls back to the unfused path, which clamps explicitly.
+    fused_activation_applies_swiglu_limit: bool = True
 
     def validate_weight_shapes(self, layer: torch.nn.Module, intermediate_size_per_partition: int) -> None:
         """Validate the partition shapes before allocating expert weights."""

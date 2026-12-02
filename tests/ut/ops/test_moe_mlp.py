@@ -477,6 +477,58 @@ class TestApplyMoeMlp(unittest.TestCase):
         quant_method.apply_act_quant.assert_called_once_with(mlp_compute_input, "silu_out")
         quant_method.apply_gmm2.assert_called_once_with(mlp_compute_input, "act_quant_out", "act_scale")
 
+    def test_swiglu_limit_falls_back_when_fused_kernel_has_no_clamp(self):
+        # DeepSeek-V4.1-Flash uses SwiGLU with limit 10; the MXFP4 fused
+        # gmm1+act+quant kernel cannot apply it, so the separate activation
+        # path (which clamps gate/up) must be used instead.
+        quant_method = self._quant_method(fused=True)
+        quant_method.fused_activation_applies_swiglu_limit = False
+        # The separate activation path clamps the BF16 gmm1 output in place.
+        quant_method.apply_gmm1.return_value = torch.randn(8, 16)
+        mlp_compute_input = _mlp_compute_input(swiglu_limit=10.0)
+        with (
+            patch(f"{MOE_MLP}.torch.npu.current_stream", MagicMock()),
+            patch(f"{MOE_MLP}.torch_npu.npu_swiglu", return_value="silu_out", create=True),
+        ):
+            out, _ = apply_moe_mlp(mlp_compute_input, quant_method)
+
+        self.assertEqual(out, "final_out")
+        quant_method.apply_gmm1_act_quant.assert_not_called()
+        quant_method.apply_gmm1.assert_called_once_with(mlp_compute_input)
+        quant_method.apply_act_quant.assert_called_once_with(mlp_compute_input, "silu_out")
+        quant_method.apply_gmm2.assert_called_once_with(mlp_compute_input, "act_quant_out", "act_scale")
+
+    def test_swiglu_limit_keeps_fused_path_when_kernel_applies_clamp(self):
+        quant_method = self._quant_method(fused=True)
+        quant_method.fused_activation_applies_swiglu_limit = True
+        mlp_compute_input = _mlp_compute_input(swiglu_limit=10.0)
+        with (
+            patch(f"{MOE_MLP}.get_ascend_config", side_effect=RuntimeError("uninitialized config")),
+            patch(f"{MOE_MLP}.torch.npu.current_stream", return_value=MagicMock()),
+        ):
+            apply_moe_mlp(mlp_compute_input, quant_method)
+
+        quant_method.apply_gmm1_act_quant.assert_called_once_with(mlp_compute_input)
+        quant_method.apply_gmm1.assert_not_called()
+
+    def test_fused_path_tolerates_input_without_swiglu_limit(self):
+        # A caller may populate only the limits its activation uses (e.g.
+        # SWIGLUSTEP sets ``swiglustep_limit``); the fused decision must not
+        # require ``swiglu_limit`` to exist.
+        quant_method = self._quant_method(fused=True)
+        mlp_compute_input = SimpleNamespace(
+            activation=MoEActivation.SWIGLUSTEP,
+            quant=SimpleNamespace(is_quant=True),
+            lora_context=None,
+            swiglustep_limit=4.0,
+        )
+        with patch(f"{MOE_MLP}.get_ascend_config", side_effect=RuntimeError("uninitialized config")):
+            out, _ = apply_moe_mlp(mlp_compute_input, quant_method)
+
+        self.assertEqual(out, "final_out")
+        quant_method.apply_gmm1_act_quant.assert_called_once_with(mlp_compute_input)
+        quant_method.apply_gmm1.assert_not_called()
+
     def test_before_gmm2_event_recorded_between_act_quant_and_gmm2(self):
         quant_method = self._quant_method(fused=False)
         mlp_compute_input = _mlp_compute_input()

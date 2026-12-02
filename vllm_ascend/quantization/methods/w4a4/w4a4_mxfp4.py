@@ -223,6 +223,10 @@ class AscendW4A4MXFP4DynamicFusedMoEMethod(AscendMoEScheme):
     quant_type: QuantType = QuantType.W4A4MXFP
     act_quant_type: torch.dtype = torch_npu.float4_e2m1fn_x2
     fused_activations = frozenset({"silu"})
+    # ``npu_grouped_matmul_swiglu_quant_v2`` has no clamp input: a SwiGLU with
+    # ``swiglu_limit`` (e.g. DeepSeek-V4.1-Flash, limit 10) must take the
+    # unfused path, where the gate/up clamp is applied before the activation.
+    fused_activation_applies_swiglu_limit = False
     supports_eplb = True
 
     def __init__(self):
