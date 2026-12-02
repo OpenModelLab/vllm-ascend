@@ -268,6 +268,39 @@ class TestAscendW8A8MXFP8LinearMethod(TestBase):
         # back to NZ before copying into the persistent buffer.
         self.assertEqual([call.args[1] for call in mock_cast.call_args_list], [29, 2, 29, 2, 29])
 
+    def test_grouped_wo_a_layout_round_trip(self):
+        # DeepSeek V4's grouped attention output projection ``wo_a`` keeps a
+        # (groups, input_size, o_lora_rank) layout. It is rank-3 like the
+        # single-group NZ layout above, so restoring it must not rely on the
+        # number of weight dimensions.
+        groups, o_lora_rank, input_size_per_group = 4, 16, 64
+        input_size = groups * input_size_per_group
+        layer = nn.Module()
+        layer.prefix = "model.layers.3.self_attn.wo_a"
+        layer.o_lora_rank = o_lora_rank
+        original_weight = torch.randn(groups * o_lora_rank, input_size).to(torch.float8_e4m3fn)
+        original_scale = torch.randint(0, 255, (groups * o_lora_rank, input_size // 32), dtype=torch.uint8)
+        layer.weight = nn.Parameter(original_weight.clone(), requires_grad=False)
+        layer.weight_scale = nn.Parameter(original_scale.clone(), requires_grad=False)
+
+        self.scheme.process_weights_after_loading(layer)
+
+        self.assertEqual(layer.weight.shape, (groups, input_size, o_lora_rank))
+        self.assertEqual(layer.weight_scale.shape, (groups, input_size // 64, o_lora_rank, 2))
+        self.assertTrue(layer._mxfp8_transformed)
+        self.assertFalse(getattr(layer, "_mxfp8_gmm_nz_layout", False))
+
+        self.scheme.restore_weights_for_rl_loading(layer)
+
+        torch.testing.assert_close(layer.weight.float(), original_weight.float(), rtol=0, atol=0)
+        torch.testing.assert_close(layer.weight_scale, original_scale)
+        self.assertFalse(layer._mxfp8_transformed)
+
+        # A second transform of the restored tensors reproduces the same layout.
+        self.scheme.process_weights_after_loading(layer)
+        self.assertEqual(layer.weight.shape, (groups, input_size, o_lora_rank))
+        self.assertEqual(layer.weight_scale.shape, (groups, input_size // 64, o_lora_rank, 2))
+
     @patch("vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.torch_npu")
     def test_single_group_gmm_quantizes_routed_input_on_device(self, mock_torch_npu):
         x = torch.randn(4, 128, dtype=torch.bfloat16)
