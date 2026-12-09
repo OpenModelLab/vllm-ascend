@@ -136,7 +136,11 @@ class DeepseekV41Indexer(nn.Module):
         # The MXFP8 linear method puts K first. QW needs output channels first
         # for both tensors, including when finalization runs again after a reload.
         if scale.shape[0] != self.n_heads * self.width:
-            weight.data = torch_npu.npu_format_cast(weight.data.T, ACL_FORMAT_FRACTAL_NZ)
+            # The shared MXFP8 linear method may already hold the weight in
+            # FRACTAL_NZ. QW needs output channels first as a compact row-major
+            # NZ tensor, so round-trip through ND before transposing.
+            weight_nd = torch_npu.npu_format_cast(weight.data, 2, customize_dtype=weight.data.dtype)
+            weight.data = torch_npu.npu_format_cast(weight_nd.T.contiguous(), ACL_FORMAT_FRACTAL_NZ)
             scale.data = scale.data.transpose(0, 1)
         head_weight = self.weights_proj.weight
         head_weight.data = torch_npu.npu_format_cast(head_weight.data, ACL_FORMAT_FRACTAL_NZ)
@@ -213,17 +217,34 @@ class DeepseekV41Indexer(nn.Module):
     def project_fused(self, hidden_states, quantized_qr, qr_scale, cos, sin):
         """Reuse the main Q projection's MXFP8 inputs, with no second quantize."""
         prologue = cast(Callable[..., tuple[torch.Tensor, ...]], self.fused_prologue_qw)
+        # QW reads the paired weight scale as a compact (n_heads * d, k // 64, 2)
+        # tensor. The shared MXFP8 linear method finalizes it as (k // 64, n, 2)
+        # *after* this module's own process_weights_after_loading, so materialize
+        # the transposed layout once here and reuse it while the buffer is unchanged.
+        scale = self._qw_weight_scale()
         return prologue(
             hidden_states,
             quantized_qr,
             self.wq_b.weight.data,
             self.weights_proj.weight.data,
             qr_scale,
-            self.wq_b.weight_scale.data,
+            scale,
             sin.view(-1, self.rope_width),
             cos.view(-1, self.rope_width),
             softmax_scale=self.weights_scale,
         )
+
+    def _qw_weight_scale(self) -> torch.Tensor:
+        scale = self.wq_b.weight_scale.data
+        # QW reads the paired scale as a compact (n_heads * d, k // 64, 2) tensor.
+        # process_weights_after_loading only holds a transposed *view* of the
+        # linear layout (k // 64, n, 2); materialize it once per buffer.
+        if scale.stride(0) == scale.shape[1] * scale.shape[2]:
+            return scale
+        cached = getattr(self, "_qw_scale_cache", None)
+        if cached is None or cached[0] != scale.data_ptr():
+            self._qw_scale_cache = (scale.data_ptr(), scale.contiguous())
+        return self._qw_scale_cache[1]
 
     def apply_query_rope(self, query, cos, sin):
         DeviceOperator.apply_partial_rotary_inplace(query, cos, sin, start=self.width - self.rope_width, end=self.width)
