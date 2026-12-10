@@ -24,7 +24,11 @@ from vllm_ascend.quantization.configs.modelslim_config import (
     _make_modelslim_moe_weight_loader,
     get_quant_type_for_layer,
 )
-from vllm_ascend.utils import ASCEND_QUANTIZATION_METHOD, get_rotation_path
+from vllm_ascend.utils import (
+    ASCEND_QUANTIZATION_METHOD,
+    COMPRESSED_TENSORS_METHOD,
+    get_rotation_path,
+)
 
 
 class TestAscendModelSlimConfig(TestBase):
@@ -885,6 +889,29 @@ class TestGetRotationPath(TestBase):
                 get_rotation_path(vllm_config)
             self.assertIn(directory, str(excinfo.exception))
             self.assertIn("optional.quarot.rotation_map.global_rotation", str(excinfo.exception))
+
+    def test_compressed_tensors_uses_the_conventional_rotation_file(self):
+        # A compressed-tensors checkpoint has no quant description; the rotation
+        # is declared by the conventional file alone.
+        quant_config = SimpleNamespace(get_name=lambda: COMPRESSED_TENSORS_METHOD)
+        with tempfile.TemporaryDirectory() as directory:
+            optional_path = Path(directory) / "optional"
+            optional_path.mkdir()
+            vllm_config = SimpleNamespace(
+                quant_config=quant_config,
+                model_config=SimpleNamespace(model=directory),
+            )
+
+            self.assertIsNone(get_rotation_path(vllm_config))
+
+            rotation_path = optional_path / "quarot.safetensors"
+            save_file({"global_rotation": torch.eye(2)}, rotation_path)
+            self.assertEqual(get_rotation_path(vllm_config), rotation_path)
+
+            # A file without the rotation tensor is not a declaration.
+            rotation_path.unlink()
+            save_file({"other": torch.eye(2)}, rotation_path)
+            self.assertIsNone(get_rotation_path(vllm_config))
 
 
 class TestApplyVllmMapper(TestBase):

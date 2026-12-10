@@ -2090,7 +2090,16 @@ def get_rotation_path(vllm_config: VllmConfig) -> Path | None:
     try:
         rotation_relative_path = quant_description["optional"]["quarot"]["rotation_map"]["global_rotation"]
     except (KeyError, TypeError):
-        if _has_global_rotation_tensor(get_optional_path(target_model_path)):
+        optional_path = get_optional_path(target_model_path)
+        if getattr(quant_config, "get_name", lambda: None)() == COMPRESSED_TENSORS_METHOD:
+            # A compressed-tensors checkpoint has no quant description to
+            # declare its rotation. Its producer writes the global rotation to
+            # the conventional location instead, so that file is the declaration.
+            conventional_path = optional_path / "quarot.safetensors"
+            if conventional_path.is_file() and _has_global_rotation_tensor(conventional_path.parent):
+                return conventional_path
+            return None
+        if _has_global_rotation_tensor(optional_path):
             raise ValueError(
                 f"Invalid model weights for {target_model_path}. "
                 "quant_model_description.json is missing optional.quarot.rotation_map.global_rotation."
