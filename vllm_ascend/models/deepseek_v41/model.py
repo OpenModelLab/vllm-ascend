@@ -3014,7 +3014,11 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
             if name.endswith(".engram.wkv.scale") and name.removesuffix(".scale") + ".weight_scale" not in params_dict:
                 engram_wkv_scales[name.removesuffix(".scale")] = loaded_weight
                 continue
-            if name.endswith(".engram.wkv.weight") and name + "_scale" not in params_dict:
+            if (
+                name.endswith(".engram.wkv.weight")
+                and loaded_weight.dtype == torch.float8_e4m3fn
+                and name + "_scale" not in params_dict
+            ):
                 pending_engram_wkv_weights[name] = loaded_weight
                 continue
             if "embed." in name and "embed_token." not in name:

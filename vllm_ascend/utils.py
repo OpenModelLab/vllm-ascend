@@ -2087,17 +2087,24 @@ def get_rotation_path(vllm_config: VllmConfig) -> Path | None:
         return None
     target_model_path = vllm_config.model_config.model
     quant_description = getattr(quant_config, "quant_description", None) or {}
+    is_compressed_tensors = getattr(quant_config, "get_name", lambda: None)() == COMPRESSED_TENSORS_METHOD
     try:
         rotation_relative_path = quant_description["optional"]["quarot"]["rotation_map"]["global_rotation"]
     except (KeyError, TypeError):
         optional_path = get_optional_path(target_model_path)
-        if getattr(quant_config, "get_name", lambda: None)() == COMPRESSED_TENSORS_METHOD:
-            # A compressed-tensors checkpoint has no quant description to
-            # declare its rotation. Its producer writes the global rotation to
-            # the conventional location instead, so that file is the declaration.
+        if is_compressed_tensors:
+            optional_config = quant_description.get("optional")
+            if isinstance(optional_config, dict) and "quarot" in optional_config:
+                raise ValueError(
+                    "Compressed-tensors QuaRot is missing optional.quarot.rotation_map.global_rotation"
+                ) from None
+            # Earlier compressed-tensors exporters used the conventional file alone.
             conventional_path = optional_path / "quarot.safetensors"
-            if conventional_path.is_file() and _has_global_rotation_tensor(conventional_path.parent):
-                return conventional_path
+            if conventional_path.is_file():
+                with safe_open(conventional_path, framework="pt") as weights:
+                    tensor_keys = weights.keys()
+                if "global_rotation" in tensor_keys:
+                    return conventional_path
             return None
         if _has_global_rotation_tensor(optional_path):
             raise ValueError(
@@ -2105,7 +2112,17 @@ def get_rotation_path(vllm_config: VllmConfig) -> Path | None:
                 "quant_model_description.json is missing optional.quarot.rotation_map.global_rotation."
             ) from None
         return None
-    return Path(target_model_path) / rotation_relative_path
+    if is_compressed_tensors and rotation_relative_path != "optional/quarot.safetensors":
+        raise ValueError("Compressed-tensors QuaRot must declare optional/quarot.safetensors")
+    rotation_path = Path(target_model_path) / rotation_relative_path
+    if is_compressed_tensors:
+        if not rotation_path.is_file():
+            raise FileNotFoundError(f"Checkpoint declares QuaRot but the rotation file is missing: {rotation_path}")
+        with safe_open(rotation_path, framework="pt") as weights:
+            tensor_keys = weights.keys()
+        if "global_rotation" not in tensor_keys:
+            raise ValueError(f"Checkpoint declares QuaRot but global_rotation is missing from {rotation_path}")
+    return rotation_path
 
 
 def get_rotation_matrix(rotation_path: Path | None) -> torch.Tensor:

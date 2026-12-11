@@ -891,8 +891,7 @@ class TestGetRotationPath(TestBase):
             self.assertIn("optional.quarot.rotation_map.global_rotation", str(excinfo.exception))
 
     def test_compressed_tensors_uses_the_conventional_rotation_file(self):
-        # A compressed-tensors checkpoint has no quant description; the rotation
-        # is declared by the conventional file alone.
+        # Older checkpoints declared rotation by the conventional file alone.
         quant_config = SimpleNamespace(get_name=lambda: COMPRESSED_TENSORS_METHOD)
         with tempfile.TemporaryDirectory() as directory:
             optional_path = Path(directory) / "optional"
@@ -912,6 +911,31 @@ class TestGetRotationPath(TestBase):
             rotation_path.unlink()
             save_file({"other": torch.eye(2)}, rotation_path)
             self.assertIsNone(get_rotation_path(vllm_config))
+
+    def test_compressed_tensors_requires_the_declared_rotation(self):
+        quant_config = SimpleNamespace(
+            get_name=lambda: COMPRESSED_TENSORS_METHOD,
+            quant_description={
+                "optional": {"quarot": {"rotation_map": {"global_rotation": "optional/quarot.safetensors"}}}
+            },
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            rotation_path = Path(directory) / "optional" / "quarot.safetensors"
+            rotation_path.parent.mkdir()
+            vllm_config = SimpleNamespace(
+                quant_config=quant_config,
+                model_config=SimpleNamespace(model=directory),
+            )
+            with self.assertRaisesRegex(FileNotFoundError, "declares QuaRot"):
+                get_rotation_path(vllm_config)
+            save_file({"other": torch.eye(2)}, rotation_path)
+            with self.assertRaisesRegex(ValueError, "global_rotation is missing"):
+                get_rotation_path(vllm_config)
+            save_file({"global_rotation": torch.eye(2)}, rotation_path)
+            self.assertEqual(get_rotation_path(vllm_config), rotation_path)
+            quant_config.quant_description["optional"]["quarot"] = {}
+            with self.assertRaisesRegex(ValueError, "rotation_map.global_rotation"):
+                get_rotation_path(vllm_config)
 
 
 class TestApplyVllmMapper(TestBase):
