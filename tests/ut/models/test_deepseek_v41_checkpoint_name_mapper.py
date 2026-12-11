@@ -1,6 +1,10 @@
+from types import SimpleNamespace
+from unittest.mock import patch
+
 import torch
 
 from tests.ut.base import TestBase
+from vllm_ascend.models.deepseek_v41 import model
 from vllm_ascend.models.deepseek_v41.model import dequantize_block_fp8, to_checkpoint_layer_name
 
 
@@ -68,3 +72,37 @@ class TestDeepseekV41BlockFp8Dequantize(TestBase):
         with self.assertRaises(ValueError):
             bad_rows = torch.zeros(60, 96).to(torch.float8_e4m3fn)
             dequantize_block_fp8(bad_rows, torch.full((2, 3), 127, dtype=torch.uint8))
+
+    def test_engram_wkv_loads_bf16_and_fp8_sources(self):
+        prefix = "layers.1.engram.wkv"
+        checkpoint_name = f"{prefix}.weight"
+        runtime_name = f"model.{checkpoint_name}"
+        original = torch.ones(32, 32, dtype=torch.bfloat16)
+        for fp8 in (False, True):
+            with self.subTest(fp8=fp8):
+                destination = torch.nn.Parameter(torch.zeros_like(original), requires_grad=False)
+                target = SimpleNamespace(
+                    model=object(),
+                    config=SimpleNamespace(n_routed_experts=1, num_attention_heads=1),
+                    num_redundant_experts=0,
+                    named_parameters=lambda param=destination: [(runtime_name, param)],
+                    use_flashmla=False,
+                )
+                if fp8:
+                    weights = [
+                        (checkpoint_name, original.to(torch.float8_e4m3fn)),
+                        (f"{prefix}.scale", torch.full((1, 1), 128, dtype=torch.uint8)),
+                    ]
+                else:
+                    weights = [(checkpoint_name, original)]
+                with patch.multiple(
+                    model,
+                    get_ascend_config=lambda: SimpleNamespace(mix_placement=False),
+                    fused_moe_make_expert_params_mapping=lambda *args, **kwargs: [],
+                    get_tensor_model_parallel_rank=lambda: 0,
+                    get_tensor_model_parallel_world_size=lambda: 1,
+                    is_pp_missing_parameter=lambda *args: False,
+                ):
+                    loaded = model.AscendDeepseekV41LLMForCausalLM._load_model_weights(target, weights)
+                self.assertEqual(loaded, {runtime_name})
+                torch.testing.assert_close(destination, original * (2 if fp8 else 1))
