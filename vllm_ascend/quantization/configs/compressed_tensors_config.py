@@ -367,7 +367,12 @@ class AscendCompressedTensorsConfig(QuantizationConfig):
                 f"quant_type={quant_type}, layer_type={layer_type}."
             )
 
-        return scheme_cls()
+        scheme = scheme_cls()
+        if quant_type == "W4A8_DYNAMIC":
+            # INT4 experts stored ``pack-quantized`` stay packed until the model has loaded.
+            packed_format = CompressionFormat.pack_quantized.value
+            scheme.weight_packed = (format or self.quant_format) == packed_format
+        return scheme
 
     def _detect_quant_type(
         self,

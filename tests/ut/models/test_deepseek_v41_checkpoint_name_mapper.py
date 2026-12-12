@@ -110,15 +110,17 @@ class TestDeepseekV41BlockFp8Dequantize(TestBase):
 
 
 class TestDeepseekV41PackedExperts(TestBase):
-    """``pack-quantized`` INT4 experts: unpacked to one code per byte, then loaded like int-quantized ones."""
+    """``pack-quantized`` INT4 experts reach the expert parameters still packed."""
 
-    def test_packed_int4_expert_weights_are_unpacked_before_loading(self):
+    def test_packed_int4_expert_weights_are_loaded_still_packed(self):
         intermediate, hidden = 8, 16
-        codes = torch.randint(-8, 8, (intermediate, hidden), dtype=torch.int8)
-        packed = pack_to_int32(codes, 4)
-        # ``w13_weight`` is ``[experts, 2 * intermediate, hidden]``; ``w1`` is its first half.
-        weight = torch.nn.Parameter(torch.zeros(1, 2 * intermediate, hidden, dtype=torch.int8), requires_grad=False)
-        param_name = "model.layers.0.mlp.experts.w13_weight"
+        packed = pack_to_int32(torch.randint(-8, 8, (intermediate, hidden), dtype=torch.int8), 4)
+        # ``w13_weight_packed`` is ``[experts, 2 * intermediate, hidden // 8]``; ``w1`` is its first half.
+        # The mapping replaces ``experts.0.gate_proj.weight`` as a whole, naming the fused parameter.
+        weight = torch.nn.Parameter(
+            torch.zeros(1, 2 * intermediate, hidden // 8, dtype=torch.int32), requires_grad=False
+        )
+        param_name = "model.layers.0.mlp.w13_weight_packed"
 
         def load_shard(param, loaded, name, shard_id, expert_id, return_success):
             param.data[expert_id, :intermediate].copy_(loaded)
@@ -149,10 +151,16 @@ class TestDeepseekV41PackedExperts(TestBase):
         ):
             loaded = model.AscendDeepseekV41LLMForCausalLM._load_model_weights(target, weights)
         self.assertEqual(loaded, {param_name})
-        torch.testing.assert_close(weight[0, :intermediate], codes)
+        torch.testing.assert_close(weight[0, :intermediate], packed)
 
     def test_packed_weights_outside_the_experts_are_rejected(self):
-        target = SimpleNamespace(model=object(), named_parameters=lambda: [])
+        target = SimpleNamespace(
+            model=object(),
+            config=SimpleNamespace(n_routed_experts=1, n_shared_experts=0, num_attention_heads=1),
+            num_redundant_experts=0,
+            named_parameters=lambda: [],
+            use_flashmla=False,
+        )
         with patch.multiple(
             model,
             get_ascend_config=lambda: SimpleNamespace(mix_placement=False),

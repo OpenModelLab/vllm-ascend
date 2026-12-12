@@ -42,6 +42,7 @@ from vllm_ascend.utils import (
 
 from ..base import AscendLinearScheme, AscendMoEScheme, PreparedLinearInput, QuantType
 from ..registry import register_scheme
+from ..wna16.w4a16 import unpack_from_int32
 
 ACL_FORMAT_FRACTAL_NZ_C0_16 = 50
 _MODELSLIM_SCALE_BIAS_PARTITIONS = 16
@@ -91,6 +92,18 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
     - Each linear also has ``weight_scale``: ``torch.bfloat16``,
       ``[out_features, 1]``.
 
+    A LLM-Compressor checkpoint may store those INT4 experts
+    ``pack-quantized``. ``gate_proj.weight_packed`` and
+    ``up_proj.weight_packed`` are ``torch.int32``,
+    ``[moe_intermediate_size, hidden_sizes // 8]``, and
+    ``down_proj.weight_packed`` is ``torch.int32``,
+    ``[hidden_sizes, moe_intermediate_size // 8]``: eight codes per int32
+    along the input dimension. They stay packed while the model loads, as
+    ``w13_weight_packed`` ``[num_experts, 2 * moe_intermediate_size,
+    hidden_sizes // 8]`` and ``w2_weight_packed``, which takes half the
+    memory of the unpacked weights. Each layer is unpacked to the layout
+    above when it is processed after loading.
+
     During loading, ``gate_proj`` and ``up_proj`` are fused into ``w13``
     and ``down_proj`` is loaded as ``w2``. Before
     :meth:`process_weights_after_loading`, their logical shapes are:
@@ -126,6 +139,8 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
     quant_type: QuantType = QuantType.W4A8
     act_quant_type: torch.dtype = torch.int8
     fused_activations = frozenset({"silu", "situ"})
+    # Set when the checkpoint stores the INT4 experts ``pack-quantized``.
+    weight_packed = False
 
     def __init__(self):
         vllm_config = get_current_vllm_config()
@@ -166,10 +181,16 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         else:
             w13_output_size = intermediate_size_per_partition
             w2_output_size = hidden_sizes // _INT4_VALUES_PER_BYTE
-        param_dict["w13_weight"] = torch.empty(num_experts, w13_output_size, hidden_sizes, dtype=torch.int8)
-        param_dict["w2_weight"] = torch.empty(
-            num_experts, w2_output_size, intermediate_size_per_partition, dtype=torch.int8
-        )
+        for name, rows, input_size in (
+            ("w13", w13_output_size, hidden_sizes),
+            ("w2", w2_output_size, intermediate_size_per_partition),
+        ):
+            if self.weight_packed:
+                # The checkpoint's layout: eight INT4 codes per int32 along the input dim.
+                columns = -(-input_size // _INT4_VALUES_PER_INT32)
+                param_dict[f"{name}_weight_packed"] = torch.empty(num_experts, rows, columns, dtype=torch.int32)
+            else:
+                param_dict[f"{name}_weight"] = torch.empty(num_experts, rows, input_size, dtype=torch.int8)
         return param_dict
 
     def get_dynamic_quant_param(
@@ -358,7 +379,28 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
             layer.w13_weight.data = self._pack_to_int32(layer.w13_weight.data)
             layer.w2_weight.data = self._pack_to_int32(layer.w2_weight.data)
 
+    @staticmethod
+    def _unpack_expert_weights(layer: torch.nn.Module) -> None:
+        """Replace a layer's ``pack-quantized`` expert weights by one signed INT4 code per byte.
+
+        The packed weights are what the device holds while the model loads.
+        The unpacked ones take twice their space and exist only while this
+        layer is processed.
+        """
+        for name in ("w13", "w2"):
+            packed = getattr(layer, f"{name}_weight_packed", None)
+            if packed is None:
+                continue
+            experts, rows, words = packed.shape
+            columns = words * _INT4_VALUES_PER_INT32
+            unpacked = torch.empty(experts, rows, columns, dtype=torch.int8, device=packed.device)
+            for expert in range(experts):
+                unpacked[expert].copy_(unpack_from_int32(packed[expert], torch.Size([rows, columns]), 4))
+            replace_parameter(layer, f"{name}_weight", unpacked)
+            delattr(layer, f"{name}_weight_packed")
+
     def process_weights_after_loading_compressed_tensors(self, layer):
+        self._unpack_expert_weights(layer)
         layer.w13_weight.data = transpose_expert_weight_last_two_dims(layer.w13_weight.data)
         layer.w2_weight.data = transpose_expert_weight_last_two_dims(layer.w2_weight.data)
 

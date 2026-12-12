@@ -4,6 +4,7 @@ from unittest.mock import Mock, patch
 
 import regex as re
 import torch
+from compressed_tensors.compressors.pack_quantized.helpers import pack_to_int32
 
 from tests.ut.base import TestBase
 from tests.ut.quantization.conftest_quantization import identity
@@ -230,6 +231,47 @@ class TestAscendW4A8DynamicFusedMoEMethod(TestBase):
         self.assertEqual(len(list_layer.w13_weight_list), self.experts)
         self.assertEqual(list_layer.w13_weight_list[0].dtype, torch.int8)
         self.assertTrue(all(weight.storage_offset() == 0 for weight in list_layer.w13_weight_list))
+
+    def test_get_weight_packed_compressed_tensors(self):
+        self.quant_method.quant_method = COMPRESSED_TENSORS_METHOD
+        self.quant_method.weight_packed = True
+        result = self.quant_method.get_weight(self.experts, self.input_size, self.output_size, torch.bfloat16)
+        # Eight INT4 codes per int32 along the input dimension, as the checkpoint stores them.
+        self.assertEqual(set(result), {"w13_weight_packed", "w2_weight_packed"})
+        self.assertEqual(result["w13_weight_packed"].dtype, torch.int32)
+        self.assertEqual(result["w13_weight_packed"].shape, (self.experts, 2 * self.input_size, self.output_size // 8))
+        self.assertEqual(result["w2_weight_packed"].shape, (self.experts, self.output_size, self.input_size // 8))
+
+    @patch("vllm_ascend.quantization.methods.w4a8.w4a8.get_current_vllm_config", new=lambda: None)
+    @patch("vllm_ascend.quantization.methods.w4a8.w4a8.use_cann_megamoe", new=lambda _: False)
+    @patch("vllm_ascend.quantization.methods.w4a8.w4a8.torch_npu.npu_format_cast")
+    @patch("torch.Tensor.npu", new=lambda self: self, create=True)
+    def test_packed_experts_process_to_the_unpacked_result(self, mock_format_cast):
+        """A layer loaded ``pack-quantized`` ends where the same codes loaded one per byte do."""
+        mock_format_cast.side_effect = identity
+        self.quant_method.quant_method = COMPRESSED_TENSORS_METHOD
+        unpacked = self.build_layer_compressed_tensors()
+        generator = torch.Generator().manual_seed(0)
+        for name in ("w13_weight", "w2_weight"):
+            codes = torch.randint(-8, 8, getattr(unpacked, name).shape, dtype=torch.int8, generator=generator)
+            getattr(unpacked, name).data.copy_(codes)
+
+        self.quant_method.weight_packed = True
+        packed = torch.nn.Module()
+        for name in ("w13", "w2"):
+            experts = getattr(unpacked, f"{name}_weight").data
+            packed_codes = torch.stack([pack_to_int32(expert, 4) for expert in experts])
+            setattr(packed, f"{name}_weight_packed", torch.nn.Parameter(packed_codes, requires_grad=False))
+            # The unpacked layer rewrites its scales in place, so the packed one needs its own copy.
+            scale = getattr(unpacked, f"{name}_weight_scale").data.clone()
+            setattr(packed, f"{name}_weight_scale", torch.nn.Parameter(scale, requires_grad=False))
+        for layer in (unpacked, packed):
+            self.quant_method.process_weights_after_loading(layer)
+
+        self.assertFalse(hasattr(packed, "w13_weight_packed"))
+        self.assertFalse(hasattr(packed, "w2_weight_packed"))
+        for name in ("w13_weight", "w2_weight", "w13_scale_bias", "w2_scale_bias"):
+            torch.testing.assert_close(getattr(packed, name).data, getattr(unpacked, name).data)
 
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8.get_current_vllm_config", new=lambda: None)
     @patch("vllm_ascend.quantization.methods.w4a8.w4a8.use_cann_megamoe", new=lambda _: False)
