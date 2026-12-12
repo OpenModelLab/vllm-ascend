@@ -304,6 +304,18 @@ class TestAscendW4A8DynamicFusedMoEMethod(TestBase):
         torch.testing.assert_close(layer.w13_scale_bias.data, first_w13_bias * 2)
         torch.testing.assert_close(layer.w2_scale_bias.data, first_w2_bias * 2)
 
+    def test_pack_int4_to_int8_packs_code_pairs_and_returns_to_the_device(self):
+        codes = torch.tensor([[-8, 7, -1, 0], [1, -2, 3, -4]], dtype=torch.int8)
+        # Each byte holds the first code of a pair in its low nibble and the second in its high
+        # nibble, both as the low four bits of the code's two's complement.
+        expected = torch.tensor([[0x78, 0x0F], [0xE1, 0xC3]], dtype=torch.uint8)
+
+        packed = self.quant_method._pack_int4_to_int8(codes)
+
+        self.assertEqual(packed.dtype, torch.int8)
+        self.assertEqual(packed.shape, (2, 2))
+        torch.testing.assert_close(packed.view(torch.uint8), expected)
+
     def test_pack_to_int32_asserts_packed_dim(self):
         weight = torch.zeros((self.experts, self.output_size, 10), dtype=torch.int8)
         expected_message = f"the last dim of weight needs to be divided by 4 but got shape {weight.shape}"
