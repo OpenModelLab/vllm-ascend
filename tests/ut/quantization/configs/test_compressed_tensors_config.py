@@ -161,6 +161,26 @@ class TestAscendCompressedTensorsQuanType(TestBase):
         result = parsed._detect_quant_type(scheme["weights"], scheme["input_activations"], scheme["format"])
         self.assertEqual(result, "W4A8_DYNAMIC")
 
+    def test_packed_int4_experts_get_a_scheme_that_keeps_them_packed(self):
+        """The MoE scheme is told to hold the INT4 experts packed until the model has loaded."""
+        weight = self._make_weight_quant(num_bits=4, strategy="channel", dynamic=False, symmetric=True)
+        input_q = self._make_input_quant(num_bits=8, strategy="token", dynamic=True, symmetric=True)
+
+        class Scheme:
+            """Stands in for the registered class, whose constructor needs a vLLM config."""
+
+            weight_packed = None
+
+        with patch("vllm_ascend.quantization.methods.get_scheme_class") as get_scheme_class:
+            get_scheme_class.return_value = Scheme
+            for quant_format, expected in (("pack-quantized", True), ("int-quantized", False)):
+                with self.subTest(format=quant_format):
+                    scheme = self.config._create_scheme_for_layer_type(weight, input_q, quant_format, "moe")
+                    self.assertIs(scheme.weight_packed, expected)
+            self.config.quant_format = "pack-quantized"
+            scheme = self.config._create_scheme_for_layer_type(weight, input_q, None, "moe")
+            self.assertIs(scheme.weight_packed, True)
+
     def test_mxfp4_mxfp8_dynamic_rejects_incompatible_formats(self):
         for quant_format in ("int-quantized", "mxfp8-quantized"):
             with self.subTest(format=quant_format), self.assertRaises(NotImplementedError):
