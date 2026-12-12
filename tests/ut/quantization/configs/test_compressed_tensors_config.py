@@ -65,8 +65,11 @@ class TestAscendCompressedTensorsQuanType(TestBase):
     def test_detect_w4a8_dynamic(self):
         weight = self._make_weight_quant(num_bits=4, strategy="channel", dynamic=False, symmetric=True)
         input_q = self._make_input_quant(num_bits=8, strategy="token", dynamic=True, symmetric=True)
-        result = self.config._detect_quant_type(weight, input_q, "int-quantized")
-        self.assertEqual(result, "W4A8_DYNAMIC")
+        # Packed INT4 experts (``pack-quantized``) use the scheme of the unpacked ones.
+        for quant_format in ("int-quantized", "pack-quantized"):
+            with self.subTest(format=quant_format):
+                result = self.config._detect_quant_type(weight, input_q, quant_format)
+                self.assertEqual(result, "W4A8_DYNAMIC")
 
     def test_detect_w4a16(self):
         from compressed_tensors.quantization import QuantizationType
@@ -124,6 +127,39 @@ class TestAscendCompressedTensorsQuanType(TestBase):
         self.assertEqual(scheme["input_activations"].num_bits, 8)
         result = parsed._detect_quant_type(scheme["weights"], scheme["input_activations"], scheme["format"])
         self.assertEqual(result, "W4A8_MXFP")
+
+    def test_packed_int4_dynamic_keeps_its_activation_recipe(self):
+        """A mixed-precision checkpoint whose INT4 experts are ``pack-quantized``."""
+        config = {
+            "format": "mixed-precision",
+            "quant_method": "compressed-tensors",
+            "config_groups": {
+                "routed_experts": {
+                    "format": "pack-quantized",
+                    "targets": ["re:layers\\.\\d+\\.ffn\\.experts\\.\\d+\\.(?:w1|w2|w3)$"],
+                    "input_activations": {
+                        "num_bits": 8,
+                        "type": "int",
+                        "strategy": "token",
+                        "dynamic": True,
+                        "symmetric": True,
+                    },
+                    "weights": {
+                        "num_bits": 4,
+                        "type": "int",
+                        "strategy": "channel",
+                        "dynamic": False,
+                        "symmetric": True,
+                    },
+                }
+            },
+        }
+        parsed = AscendCompressedTensorsConfig.from_config(config)
+        scheme = next(iter(parsed.target_scheme_map.values()))
+        self.assertEqual(scheme["format"], "pack-quantized")
+        self.assertEqual(scheme["input_activations"].strategy, "token")
+        result = parsed._detect_quant_type(scheme["weights"], scheme["input_activations"], scheme["format"])
+        self.assertEqual(result, "W4A8_DYNAMIC")
 
     def test_mxfp4_mxfp8_dynamic_rejects_incompatible_formats(self):
         for quant_format in ("int-quantized", "mxfp8-quantized"):

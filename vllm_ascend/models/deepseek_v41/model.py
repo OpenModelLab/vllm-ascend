@@ -104,6 +104,7 @@ from vllm_ascend.ops.mmrs import SequenceParallelMMReduceScatterOp
 from vllm_ascend.ops.rope_dsv4 import ComplexExpRotaryEmbedding
 from vllm_ascend.ops.triton.fold_indexer_cache import fold_indexer_cache_rows
 from vllm_ascend.ops.triton.mul_add import muls_add_triton
+from vllm_ascend.quantization.methods.wna16.w4a16 import unpack_from_int32
 from vllm_ascend.third_party.deepgemm import supports_deepgemm_mega_mhc
 from vllm_ascend.utils import (
     get_rotation_path,
@@ -2662,6 +2663,22 @@ def dequantize_block_fp8(weight: torch.Tensor, scale: torch.Tensor, block_size: 
     return (blocked * scales[:, None, :, None]).reshape(rows, cols)
 
 
+# Bits per code of the ``pack-quantized`` INT4 expert weights (W4A8_DYNAMIC).
+_PACKED_EXPERT_NUM_BITS = 4
+
+
+def unpack_expert_weight(packed: torch.Tensor) -> torch.Tensor:
+    """Unpack a ``pack-quantized`` INT4 expert weight to one signed code per byte.
+
+    compressed-tensors packs the codes densely along the input dimension,
+    eight per int32. The input dimension of every projection of this model is
+    a multiple of eight, so no padding bits follow the codes; the W4A8 expert
+    kernels need that multiple as well.
+    """
+    in_features = packed.shape[-1] * 32 // _PACKED_EXPERT_NUM_BITS
+    return unpack_from_int32(packed, (*packed.shape[:-1], in_features), _PACKED_EXPERT_NUM_BITS)
+
+
 def register_checkpoint_name_mapper(quant_config) -> None:
     """Attach :func:`to_checkpoint_layer_name` to a quantization config that supports it."""
     setter = getattr(quant_config, "set_checkpoint_name_mapper", None)
@@ -3033,6 +3050,16 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
                 name = name.replace(".attn_norm.", ".input_layernorm.")
             if name.endswith(".scale"):
                 name = name.replace(".scale", ".weight_scale")
+            if name.endswith(".weight_packed"):
+                # ``pack-quantized`` INT4 experts: restore one signed code per
+                # byte, the layout the W4A8 expert parameters are given in.
+                if ".mlp.experts." not in name:
+                    raise NotImplementedError(f"Packed weights are only supported for the routed experts, got {name}.")
+                name = name.removesuffix("_packed")
+                loaded_weight = unpack_expert_weight(loaded_weight.cpu())
+            if name.endswith(".weight_shape") and name not in params_dict:
+                # Only the packed weight needed it; the parameter carries its shape.
+                continue
 
             if "rotary_emb.inv_freq" in name:
                 continue
