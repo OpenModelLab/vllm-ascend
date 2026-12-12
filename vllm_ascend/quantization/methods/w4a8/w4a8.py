@@ -323,7 +323,17 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         return weight.view(torch.int32).contiguous()
 
     def _pack_int4_to_int8(self, weight: torch.Tensor) -> torch.Tensor:
+        """Pack each pair of neighbouring INT4 codes, stored one per byte, into one byte.
+
+        The weights are packed on the host and the result is put back on
+        their device. On A2, shifting an ``int8`` tensor has no kernel for the
+        NPU cores and runs on the AI CPU, where a layer of expert weights
+        exceeds the AI CPU watchdog (E30008). The host computes the same
+        bytes.
+        """
         shape = weight.shape
+        device = weight.device
+        weight = weight.cpu()
         weight = weight.reshape(-1, _INT4_VALUES_PER_BYTE)
         weight0 = weight[:, :1]
         weight1 = weight[:, 1:]
@@ -331,7 +341,8 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         weight2_4 = weight0 & 0b00001111
         weight_add = torch.bitwise_or(weight1_4, weight2_4)
         # The clone() call is used to break the view chain
-        return weight_add.reshape(shape[:-1] + (shape[-1] // _INT4_VALUES_PER_BYTE,)).clone()
+        packed = weight_add.reshape(shape[:-1] + (shape[-1] // _INT4_VALUES_PER_BYTE,)).clone()
+        return packed.to(device)
 
     def process_weights_after_loading(self, layer):
         if self.quant_method == COMPRESSED_TENSORS_METHOD:
