@@ -153,9 +153,12 @@ class AscendCompressedTensorsConfig(QuantizationConfig):
                     else is_activation_quantization_format(quant_format)
                 )
                 mixed_precision_format = quant_format == CompressionFormat.mixed_precision.value
+                # INT weights stored ``pack-quantized`` carry the same activation
+                # recipe as ``int-quantized``; the weights are unpacked when loaded.
+                packed_int_format = format == CompressionFormat.pack_quantized.value
 
                 input_activations = quant_config.get("input_activations")
-                if (act_quant_format or mixed_precision_format) and input_activations is not None:
+                if (act_quant_format or mixed_precision_format or packed_int_format) and input_activations is not None:
                     target_scheme_map[target]["input_activations"] = QuantizationArgs.model_validate(input_activations)
         return target_scheme_map
 
@@ -393,6 +396,9 @@ class AscendCompressedTensorsConfig(QuantizationConfig):
             return "W4A8_MXFP"
 
         act_quant_format = is_activation_quantization_format(format)
+        # INT weights stored ``pack-quantized`` (e.g. packed INT4 experts with
+        # dynamic INT8 activations) use the schemes of ``int-quantized``.
+        act_quant_format = act_quant_format or format == CompressionFormat.pack_quantized.value
 
         # MXFP4 weights with explicitly configured dynamic MXFP8 activations.
         if format == CompressionFormat.mxfp4_pack_quantized.value and self._is_dynamic_group_mx(

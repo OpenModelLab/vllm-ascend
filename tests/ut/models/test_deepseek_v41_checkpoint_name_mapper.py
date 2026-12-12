@@ -2,6 +2,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
+from compressed_tensors.compressors.pack_quantized.helpers import pack_to_int32
 
 from tests.ut.base import TestBase
 from vllm_ascend.models.deepseek_v41 import model
@@ -106,3 +107,59 @@ class TestDeepseekV41BlockFp8Dequantize(TestBase):
                     loaded = model.AscendDeepseekV41LLMForCausalLM._load_model_weights(target, weights)
                 self.assertEqual(loaded, {runtime_name})
                 torch.testing.assert_close(destination, original * (2 if fp8 else 1))
+
+
+class TestDeepseekV41PackedExperts(TestBase):
+    """``pack-quantized`` INT4 experts: unpacked to one code per byte, then loaded like int-quantized ones."""
+
+    def test_packed_int4_expert_weights_are_unpacked_before_loading(self):
+        intermediate, hidden = 8, 16
+        codes = torch.randint(-8, 8, (intermediate, hidden), dtype=torch.int8)
+        packed = pack_to_int32(codes, 4)
+        # ``w13_weight`` is ``[experts, 2 * intermediate, hidden]``; ``w1`` is its first half.
+        weight = torch.nn.Parameter(torch.zeros(1, 2 * intermediate, hidden, dtype=torch.int8), requires_grad=False)
+        param_name = "model.layers.0.mlp.experts.w13_weight"
+
+        def load_shard(param, loaded, name, shard_id, expert_id, return_success):
+            param.data[expert_id, :intermediate].copy_(loaded)
+            return True
+
+        weight.weight_loader = load_shard
+        target = SimpleNamespace(
+            model=object(),
+            config=SimpleNamespace(n_routed_experts=1, num_attention_heads=1),
+            num_redundant_experts=0,
+            named_parameters=lambda: [(param_name, weight)],
+            use_flashmla=False,
+        )
+        stem = "layers.0.ffn.experts.0.w1"
+        weights = [
+            (f"{stem}.weight_shape", torch.tensor([intermediate, hidden])),
+            (f"{stem}.weight_packed", packed),
+        ]
+        with patch.multiple(
+            model,
+            get_ascend_config=lambda: SimpleNamespace(mix_placement=False),
+            fused_moe_make_expert_params_mapping=lambda *args, **kwargs: [
+                ("w13_weight", "experts.0.gate_proj.weight", 0, "w1")
+            ],
+            get_tensor_model_parallel_rank=lambda: 0,
+            get_tensor_model_parallel_world_size=lambda: 1,
+            is_pp_missing_parameter=lambda *args: False,
+        ):
+            loaded = model.AscendDeepseekV41LLMForCausalLM._load_model_weights(target, weights)
+        self.assertEqual(loaded, {param_name})
+        torch.testing.assert_close(weight[0, :intermediate], codes)
+
+    def test_packed_weights_outside_the_experts_are_rejected(self):
+        target = SimpleNamespace(model=object(), named_parameters=lambda: [])
+        with patch.multiple(
+            model,
+            get_ascend_config=lambda: SimpleNamespace(mix_placement=False),
+            fused_moe_make_expert_params_mapping=lambda *args, **kwargs: [],
+            get_tensor_model_parallel_rank=lambda: 0,
+            get_tensor_model_parallel_world_size=lambda: 1,
+        ), self.assertRaisesRegex(NotImplementedError, "only supported for the routed experts"):
+            model.AscendDeepseekV41LLMForCausalLM._load_model_weights(
+                target, [("layers.0.attn.wq_a.weight_packed", torch.zeros(2, 2, dtype=torch.int32))]
+            )
