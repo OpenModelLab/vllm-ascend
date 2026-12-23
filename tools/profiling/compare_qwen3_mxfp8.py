@@ -21,15 +21,15 @@ SHAPES = {
 }
 
 
-def validate(run):
+def validate_model(run, sizes=SIZES):
     audit = run["audit"]
     rows = audit["rows"]
     graph = run["mode"] == "graph"
-    if run["benchmark_version"] != 2 or run["mode"] not in ("graph", "eager"):
+    if run["mode"] not in ("graph", "eager"):
         raise ValueError("Unsupported run")
     if audit["graph_mode"] != ("FULL_DECODE_ONLY" if graph else "NONE"):
         raise ValueError("Unexpected graph mode")
-    if graph and (not SIZES.issubset(audit["captured"]) or any(run["replays"].get(str(b), 0) < 1 for b in SIZES)):
+    if graph and (not set(sizes).issubset(audit["captured"]) or any(run["replays"].get(str(b), 0) < 1 for b in sizes)):
         raise ValueError("Missing capture or replay")
     if run["source"] not in (*METHODS, "bf16"):
         raise ValueError("Unknown checkpoint type")
@@ -52,6 +52,12 @@ def validate(run):
                 raise ValueError(f"Wrong MXFP8 path for {name}")
         elif row["scale"] is not None or row["dtype"] != "torch.bfloat16":
             raise ValueError(f"Expected BF16 for {name}")
+
+
+def validate(run):
+    if run["benchmark_version"] != 2:
+        raise ValueError("Unsupported run")
+    validate_model(run)
     if len(run["answers"]) != 60 or sum(a["target"] is not None for a in run["answers"]) != 48:
         raise ValueError("Incomplete accuracy suite")
     for a in run["answers"]:

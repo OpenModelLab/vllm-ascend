@@ -5,6 +5,7 @@ settings, workload and warmup. No graph instrumentation during timing.
 """
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -97,10 +98,12 @@ def accuracy(llm):
 
 def workload(tokenizer, batch, n):
     ids = tokenizer.encode(" A quick brown fox jumps over the lazy dog in the garden." * 50, add_special_tokens=False)
+    if len(ids) < n + batch - 1:
+        ids *= (n + batch - 2) // len(ids) + 1
     return [{"prompt_token_ids": ids[i : i + n]} for i in range(batch)]
 
 
-def run_batch(llm, batch, n, tokens, repeats):
+def run_batch(llm, batch, n, tokens, repeats, *, check_tokens=False):
     from vllm import SamplingParams
 
     prompts = workload(llm.get_tokenizer(), batch, n)
@@ -108,12 +111,19 @@ def run_batch(llm, batch, n, tokens, repeats):
     samples = []
     ttft = []
     tpot = []
+    digest = None
     for step in range(repeats + 2):
         start = perf_counter()
         out = llm.generate(prompts, params, use_tqdm=False)
         dt = perf_counter() - start
         if len(out) != batch or any(len(r.outputs[0].token_ids) != tokens or len(r.prompt_token_ids) != n for r in out):
             raise RuntimeError("Unexpected batch or sequence length")
+        if check_tokens:
+            ids = [list(r.outputs[0].token_ids) for r in out]
+            current = hashlib.sha256(json.dumps(ids).encode()).hexdigest()
+            if digest is not None and current != digest:
+                raise RuntimeError(f"Non-repeatable output for batch={batch}, input={n}")
+            digest = current
         if step >= 2:
             samples.append(dt)
             for r in out:
@@ -123,7 +133,14 @@ def run_batch(llm, batch, n, tokens, repeats):
     rate = batch * tokens / median(samples)
     print("BENCH", batch, n, tokens, "output_tok_s", round(rate, 3), "repeats", repeats)
     return dict(
-        batch=batch, input_len=n, output_len=tokens, elapsed=samples, median_tps=rate, ttft_ms=ttft, tpot_ms=tpot
+        batch=batch,
+        input_len=n,
+        output_len=tokens,
+        elapsed=samples,
+        median_tps=rate,
+        ttft_ms=ttft,
+        tpot_ms=tpot,
+        **({"token_digest": digest} if check_tokens else {}),
     )
 
 
