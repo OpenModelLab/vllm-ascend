@@ -1,0 +1,111 @@
+"""CPU tests for MXFP8 comparison and graph replay checks."""
+
+from types import SimpleNamespace
+
+import pytest
+
+from tools.profiling.bench_qwen3_mxfp8 import questions
+from tools.profiling.compare_qwen3_mxfp8 import SHAPES, compare, compare_answers, validate
+from tools.profiling.mxfp8_audit import MxAudit
+
+
+def report(source="online"):
+    rows = {}
+    for key, (k, n) in SHAPES.items():
+        rows[key] = dict(
+            method="AscendOnlineLinearMethod" if source == "online" else "AscendLinearMethod",
+            dtype="torch.float8_e4m3fn",
+            weight="abc",
+            shape=[k, n],
+            scale_dtype="torch.uint8",
+            scale="123",
+            scale_shape=[k // 64, n, 2],
+        )
+    for name in ("model.embed_tokens", "lm_head"):
+        rows[name] = dict(
+            dtype="torch.bfloat16", weight="xyz", shape=[64, 64], scale_dtype=None, scale=None, scale_shape=None
+        )
+    audit = dict(rows=rows, device="test", captured=[1, 2, 4, 8], graph_mode="FULL_DECODE_ONLY")
+    answers = [dict(question=q, target=t, text=t or "sample", ids=[4, 5], logits=[2.0, 3.0]) for q, t in questions()]
+    bench = [
+        dict(batch=b, input_len=128, output_len=64, elapsed=[1.0, 2.0, 5.0], ttft_ms=[], tpot_ms=[]) for b in (1, 8)
+    ]
+    return dict(
+        benchmark_version=2,
+        source=source,
+        mode="graph",
+        device="0",
+        audit=audit,
+        stable=144,
+        replays={"1": 1, "2": 1, "4": 1, "8": 1},
+        answers=answers,
+        bench=bench,
+    )
+
+
+def test_compare_checks_real_path_and_reports_changed_scale():
+    ref, online = report("offline"), report()
+    online["audit"]["rows"]["model.layers.1.self_attn.o_proj"]["scale"] = "456"
+    online["bench"][0]["elapsed"] = [1.0]
+    result = compare(ref, online)
+    assert result["equal_sequences"] == 60
+    assert result["candidate"]["correct"] == 48
+    assert result["different_layers"] == ["model.layers.1.self_attn.o_proj"]
+    assert result["ratios"] == {1: 2.0, 8: 1.0}
+    assert result["reference"]["perf"][8]["tps"] == 256
+    online["audit"]["rows"]["model.layers.1.self_attn.o_proj"]["method"] = "AscendLinearMethod"
+    with pytest.raises(ValueError, match="Wrong MXFP8"):
+        validate(online)
+
+
+def test_graph_capture_alone_is_insufficient():
+    run = report()
+    run["replays"]["2"] = 0
+    with pytest.raises(ValueError, match="replay"):
+        validate(run)
+
+
+def test_reject_pointer_change_and_invalid_logit():
+    run = report()
+    run["stable"] = 143
+    with pytest.raises(ValueError, match="unstable"):
+        validate(run)
+    run["stable"] = 144
+    run["answers"][0]["logits"][0] = float("nan")
+    with pytest.raises(ValueError, match="logits"):
+        validate(run)
+
+
+def test_logit_comparison_stops_at_first_mismatch():
+    ref = report()["answers"][:1]
+    candidate = [dict(ref[0], ids=[4, 9, 5], logits=[1.5, 90.0, 2.0])]
+    result = compare_answers(ref, candidate)
+    assert result["equal_sequences"] == 0
+    assert result["matching_positions"] == 1
+    assert result["positions"] == 3
+    assert result["shared_prefix_tokens"] == 1
+    assert result["max_logit_delta"] == 0.5
+
+
+def test_trace_counts_only_completed_replays_and_restores_method():
+    def original(desc):
+        if desc.num_tokens == 2:
+            raise RuntimeError("aborted")
+        return desc.num_tokens
+
+    manager = SimpleNamespace(captured_token_counts=lambda: [1, 2], run_fullgraph=original)
+    audit = MxAudit()
+    audit.model_runner = SimpleNamespace(cudagraph_manager=manager)
+    audit.mx_trace_start()
+    assert manager.run_fullgraph(SimpleNamespace(num_tokens=1)) == 1
+    with pytest.raises(RuntimeError, match="aborted"):
+        manager.run_fullgraph(SimpleNamespace(num_tokens=2))
+    assert audit.mx_trace_stop() == {1: 1}
+    assert manager.run_fullgraph is original
+
+
+def test_reject_invalid_scale_shape():
+    run = report()
+    run["audit"]["rows"]["model.layers.0.mlp.down_proj"]["scale_shape"] = [64, 4096, 2]
+    with pytest.raises(ValueError, match="Wrong MXFP8"):
+        validate(run)
