@@ -41,7 +41,7 @@ from vllm.model_executor.layers.linear import (  # noqa
     RowParallelLinear,
     UnquantizedLinearMethod,
 )
-from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
+from vllm.model_executor.layers.quantization.base_config import QuantizationConfig, resolve_quant_method
 from vllm.model_executor.utils import replace_parameter, set_weight_attrs
 from vllm.utils.torch_utils import direct_register_custom_op
 
@@ -194,7 +194,10 @@ class AscendLinearBase(LinearBase):
         self.prefix = prefix
         if quant_config is None:
             self.quant_method: QuantizeMethodBase | None = AscendUnquantizedLinearMethod()
+        elif isinstance(quant_config, QuantizationConfig):
+            self.quant_method = resolve_quant_method(quant_config, self, prefix)
         else:
+            # Legacy adapters can provide just the get_quant_method protocol.
             self.quant_method = quant_config.get_quant_method(self, prefix=prefix)
         self.return_bias = return_bias
         self.disable_tp = disable_tp

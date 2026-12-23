@@ -1,0 +1,52 @@
+# Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
+# This file is a part of the vllm-ascend project.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Ascend implementations for standalone vLLM online quantization."""
+
+import torch
+from vllm.config.quantization import QuantSpec
+from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+from vllm.model_executor.layers.quantization import register_quantization_config
+from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
+from vllm.model_executor.layers.quantization.online.base import OnlineQuantizationConfig
+from vllm.model_executor.layers.quantization.online.mxfp8 import Mxfp8OnlineLinearMethod
+from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
+
+from vllm_ascend.quantization.methods.online.linear import AscendOnlineLinearMethod
+
+
+@register_quantization_config("online")
+class AscendOnlineQuantizationConfig(OnlineQuantizationConfig):
+    """Keep upstream target matching, packed-layer checks and coverage reporting."""
+
+    def _get_method_cls(
+        self, spec: QuantSpec | None, table: dict[QuantKey, type], layer_cls: type[torch.nn.Module]
+    ) -> type | None:
+        method = super()._get_method_cls(spec, table, layer_cls)
+        if method is None:
+            return None
+        if method is Mxfp8OnlineLinearMethod:
+            return AscendOnlineLinearMethod
+        raise NotImplementedError(
+            f"Ascend online quantization currently supports only MXFP8 Linear, got {method.__name__}."
+        )
+
+    def get_quant_method(self, layer: torch.nn.Module, prefix: str) -> QuantizeMethodBase | None:
+        method = super().get_quant_method(layer, prefix)
+        if type(method) is UnquantizedLinearMethod:
+            from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
+
+            return AscendUnquantizedLinearMethod()
+        return method
