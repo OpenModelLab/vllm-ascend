@@ -1,0 +1,143 @@
+"""One-shot NPU load observer. Used only by tools.profiling.online_quant_memory."""
+
+import json
+from contextlib import ExitStack
+from time import perf_counter
+from unittest.mock import patch
+
+import torch
+from vllm.model_executor.model_loader import default_loader
+from vllm.model_executor.model_loader.reload import layerwise
+
+from tools.profiling.online_quant_memory import match_allocations
+from vllm_ascend.quantization.methods.online import linear
+from vllm_ascend.worker.worker import NPUWorker
+
+
+def _stats():
+    return {
+        "allocated": torch.npu.memory_allocated(),
+        "reserved": torch.npu.memory_reserved(),
+        "peak_allocated": torch.npu.max_memory_allocated(),
+        "peak_reserved": torch.npu.max_memory_reserved(),
+    }
+
+
+class SourceTrace:
+    """Tag only meta-to-BF16 allocations. Never keep a tensor alive in the probe."""
+
+    def __init__(self):
+        self.units = {}
+        self.last_read = None
+        self.current = None
+        self.materialize = layerwise.materialize_layer
+        self.quantize = linear._mx_quantize
+
+    def materialize_source(self, layer, info):
+        if not isinstance(getattr(layer, "quant_method", None), linear.AscendOnlineLinearMethod):
+            return self.materialize(layer, info)
+        name = layer.prefix
+        if name in self.units or not layer.weight.is_meta:
+            raise RuntimeError(f"{name}: repeated or non-meta source")
+        shards = []
+        for _, bound in info.loaded_weights:
+            args = bound.arguments
+            w = args["loaded_weight"]
+            shards.append([args.get("loaded_shard_id"), str(w.device), str(w.dtype), w.numel()])
+        memory = torch.npu.memory
+        previous = memory._get_memory_metadata()
+        self.current = name
+        # A logical free alone does not prove the last asynchronous read has finished.
+        # Query without waiting, so an overlap cannot be hidden by a per-layer sync.
+        prior_read_done = self.last_read is None or self.last_read.query()
+        memory._set_memory_metadata("online:" + name)
+        try:
+            self.materialize(layer, info)
+        finally:
+            memory._set_memory_metadata(previous)
+        w = layer.weight
+        if w.device.type != "npu" or w.dtype != torch.bfloat16 or not w.is_contiguous():
+            raise RuntimeError(f"{name}: expected a contiguous BF16 NPU source")
+        self.units[name] = dict(
+            address=w.data_ptr(),
+            size=w.untyped_storage().nbytes(),
+            shape=list(w.shape),
+            shards=shards,
+            prior_read_done=prior_read_done,
+        )
+
+    def observe_quantize(self, weight, scale_alg):
+        unit = self.units[self.current]
+        if weight.data_ptr() != unit["address"] or "conversion" in unit:
+            raise RuntimeError(f"{self.current}: extra BF16 copy or repeated conversion")
+        result = self.quantize(weight, scale_alg)
+        self.last_read = torch.npu.Event()
+        self.last_read.record()
+        unit["conversion"] = torch.npu.memory_allocated()
+        return result
+
+    def observe(self, stack):
+        memory = torch.npu.memory
+        memory._record_memory_history(
+            enabled="all", context=None, stacks="python", max_entries=250000, clear_history=True
+        )
+        stack.callback(memory._record_memory_history, enabled=None)
+        stack.enter_context(patch.object(layerwise, "materialize_layer", self.materialize_source))
+        stack.enter_context(patch.object(linear, "_mx_quantize", self.observe_quantize))
+
+    def finish(self):
+        events = torch.npu.memory._snapshot()["device_traces"][torch.npu.current_device()]
+        match_allocations(self.units, events)
+        return {"trace_length": len(events), "units": self.units}
+
+
+class LoadPeakWorker(NPUWorker):
+    """Measure only DefaultModelLoader.load_model, before KV cache and warmup."""
+
+    trace_sources = False
+
+    def load_model(self):
+        loader = default_loader.DefaultModelLoader
+        original = loader.load_model
+        self.report = None
+
+        def measure(instance, *args, **kwargs):
+            if self.report is not None or torch.npu.device_count() != 1:
+                raise RuntimeError("Expected one cold load on one visible NPU")
+            observer = SourceTrace() if self.trace_sources else None
+            with ExitStack() as stack:
+                if observer:
+                    observer.observe(stack)
+                torch.npu.synchronize()
+                torch.npu.reset_peak_memory_stats()
+                before = _stats()
+                start = perf_counter()
+                model = original(instance, *args, **kwargs)
+                torch.npu.synchronize()
+                elapsed = perf_counter() - start
+                after = _stats()
+                self.report = {"before": before, "after": after, "load_seconds": elapsed}
+                if observer:
+                    self.report.update(observer.finish())
+            self.report["bf16"] = {name: p.nbytes for name, p in model.named_parameters() if p.dtype == torch.bfloat16}
+            self.report["converted"] = [
+                name
+                for name, module in model.named_modules()
+                if isinstance(getattr(module, "quant_method", None), linear.AscendOnlineLinearMethod)
+                and module.weight.dtype == torch.float8_e4m3fn
+                and module.weight_scale.dtype == torch.uint8
+                and module.weight.device.type == module.weight_scale.device.type == "npu"
+            ]
+            return model
+
+        with patch.object(loader, "load_model", measure):
+            super().load_model()
+        if self.report is None:
+            raise RuntimeError("DefaultModelLoader was not used")
+
+    def online_load_report(self):
+        return json.dumps(self.report)
+
+
+class LayerwiseTraceWorker(LoadPeakWorker):
+    trace_sources = True
