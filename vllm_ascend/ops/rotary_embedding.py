@@ -392,6 +392,17 @@ def rope_forward_oot(
 
 
 class AscendRotaryEmbedding(RotaryEmbedding):
+    @property
+    def _skip_layerwise_reload(self) -> bool:
+        # The plain module owns only generated RoPE tables. They must stay
+        # registered for sleep/wake, but no checkpoint loader will fill them.
+        # Keep subclasses and modules with checkpoint state on the normal path.
+        return (
+            type(self) is AscendRotaryEmbedding
+            and not self._parameters
+            and self._buffers.keys() <= self._non_persistent_buffers_set
+        )
+
     def __init__(
         self,
         head_size: int,

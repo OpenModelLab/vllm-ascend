@@ -13,6 +13,48 @@ from tests.ut.sleep_utils import buffer_is_visible, level2_discard, level2_resto
 from vllm_ascend.ops import rotary_embedding
 
 
+def test_generated_rope_tables_survive_layerwise_reload(monkeypatch):
+    from vllm.model_executor.model_loader.reload.layerwise import (
+        finalize_layerwise_processing,
+        get_layerwise_info,
+        initialize_layerwise_reload,
+        record_metadata_for_reloading,
+    )
+
+    for name in ("_cos_sin_cache", "_cos_cache", "_sin_cache", "_cos_sin_flat"):
+        monkeypatch.setattr(rotary_embedding, name, None)
+    cls = rotary_embedding.AscendRotaryEmbedding
+    owner = object.__new__(cls)
+    nn.Module.__init__(owner)
+    cache = torch.arange(32, dtype=torch.float32).reshape(4, 8)
+    owner.register_buffer("cos_sin_cache", cache, persistent=False)
+    rotary_embedding._record_cos_sin_cache(cache)
+    rotary_embedding._record_cos_and_sin_cache_interleaved(owner, cache)
+    original = dict(owner.named_buffers())
+    assert len(original) == 3
+    record_metadata_for_reloading(owner)
+    assert get_layerwise_info(owner).restore_metadata == ({}, {})
+    for _ in range(2):
+        initialize_layerwise_reload(owner)
+        assert not get_layerwise_info(owner).can_load()
+        assert all(owner.get_buffer(k) is v for k, v in original.items())
+        finalize_layerwise_processing(owner, None)
+        assert all(owner.get_buffer(k) is v for k, v in original.items())
+    assert not owner.state_dict()
+    owner.register_buffer("checkpoint_buffer", torch.ones(1))
+    assert not owner._skip_layerwise_reload
+    del owner.checkpoint_buffer
+    owner.weight = nn.Parameter(torch.ones(1))
+    assert not owner._skip_layerwise_reload
+
+    class Variant(cls):
+        pass
+
+    other = object.__new__(Variant)
+    nn.Module.__init__(other)
+    assert not other._skip_layerwise_reload
+
+
 def _register_interleaved_rope_owner(cos_sin_cache: torch.Tensor) -> nn.Module:
     """Build the derived interleaved pair the way ``AscendRotaryEmbedding`` does."""
     owner = nn.Module()
