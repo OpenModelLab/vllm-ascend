@@ -10,7 +10,7 @@ from vllm.model_executor.model_loader import default_loader
 from vllm.model_executor.model_loader.reload import layerwise
 
 from tools.profiling.online_quant_memory import match_allocations
-from vllm_ascend.quantization.methods.online import linear, moe
+from vllm_ascend.quantization.methods.online import hif8_linear, linear, moe
 from vllm_ascend.worker.worker import NPUWorker
 
 
@@ -35,7 +35,7 @@ class SourceTrace:
 
     def materialize_source(self, layer, info):
         method = getattr(layer, "quant_method", None)
-        if isinstance(method, linear.AscendOnlineLinearMethod):
+        if isinstance(method, (linear.AscendOnlineLinearMethod, hif8_linear.AscendOnlineHiF8LinearMethod)):
             name, keys = layer.prefix, ("weight",)
         elif isinstance(method, moe.AscendOnlineFusedMoEMethod):
             name, keys = layer.layer_name, ("w13_weight", "w2_weight")
@@ -77,11 +77,14 @@ class SourceTrace:
             )
 
     def observe_quantize(self, weight, scale_alg):
+        return self.record_conversion(self.quantize, weight, scale_alg)
+
+    def record_conversion(self, fn, weight, *args):
         key = self.current.get(weight.data_ptr())
         if key is None or "conversion" in self.units[key]:
             raise RuntimeError(f"{self.current}: extra BF16 copy or repeated conversion")
         unit = self.units[key]
-        result = self.quantize(weight, scale_alg)
+        result = fn(weight, *args)
         self.last_read = torch.npu.Event()
         self.last_read.record()
         unit["conversion"] = torch.npu.memory_allocated()
@@ -90,12 +93,16 @@ class SourceTrace:
     def observe(self, stack):
         memory = torch.npu.memory
         memory._record_memory_history(
-            enabled="all", context=None, stacks="python", max_entries=250000, clear_history=True
+            enabled="all", context=None, stacks="python", max_entries=500000, clear_history=True
         )
         stack.callback(memory._record_memory_history, enabled=None)
         stack.enter_context(patch.object(layerwise, "materialize_layer", self.materialize_source))
         stack.enter_context(patch.object(linear, "_mx_quantize", self.observe_quantize))
         stack.enter_context(patch.object(moe, "_mx_quantize", self.observe_quantize))
+        encode = hif8_linear.encode_linear
+        stack.enter_context(
+            patch.object(hif8_linear, "encode_linear", lambda *args: self.record_conversion(encode, *args))
+        )
 
     def finish(self):
         events = torch.npu.memory._snapshot()["device_traces"][torch.npu.current_device()]
@@ -137,7 +144,15 @@ class LoadPeakWorker(NPUWorker):
                 if observer:
                     self.report.update(observer.finish())
             self.report["bf16"] = {name: p.nbytes for name, p in model.named_parameters() if p.dtype == torch.bfloat16}
-            self.report["converted"] = [
+            self.report["hif8"] = [
+                name
+                for name, module in model.named_modules()
+                if isinstance(getattr(module, "quant_method", None), hif8_linear.AscendOnlineHiF8LinearMethod)
+                and module.weight.dtype == torch.uint8
+                and module.weight_scale.dtype == torch.float32
+                and module.weight.device.type == module.weight_scale.device.type == "npu"
+            ]
+            self.report["converted"] = self.report["hif8"] + [
                 name
                 for name, module in model.named_modules()
                 if isinstance(getattr(module, "quant_method", None), linear.AscendOnlineLinearMethod)

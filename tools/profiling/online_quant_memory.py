@@ -1,4 +1,4 @@
-"""Audit Qwen3-8B BF16 -> MXFP8 cold loads. Run in the repo with one visible A5.
+"""Audit Qwen3-8B BF16 -> MXFP8 or HiFloat8 cold loads. Run with one visible A5.
 
     PYTHONPATH=. python -m tools.profiling.online_quant_memory /path/to/Qwen3-8B --output trace.json
     PYTHONPATH=. python -m tools.profiling.online_quant_memory /path/to/Qwen3-8B --output control.json --control
@@ -93,7 +93,7 @@ def summarize(units: dict) -> dict:
 def validate(report: dict) -> None:
     expected = {f"model.layers.{i}.{key}": value for i in range(36) for key, value in PROJECTIONS.items()}
     if set(report["converted"]) != expected.keys():
-        raise ValueError("Expected all 144 MXFP8 projections")
+        raise ValueError("Expected all 144 quantized projections")
     if report["bf16"] != expected_bf16():
         raise ValueError("Retained BF16 parameters differ from Qwen3-8B embeddings, head and norms")
     if report["control"]:
@@ -127,23 +127,25 @@ def main():
     parser.add_argument("model")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--control", action="store_true")
+    parser.add_argument("--hif8", action="store_true", help="Use HiF8 instead of MXFP8")
     parser.add_argument("--ordered", action="store_true", help="Use the strict Ascend online checkpoint loader")
     parser.add_argument("--bf16", action="store_true", help="Time the original unquantized model as a control")
     args = parser.parse_args()
-    if args.bf16 and (args.ordered or not args.control):
+    if args.bf16 and (args.hif8 or args.ordered or not args.control):
         parser.error("--bf16 requires --control and the default loader")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     worker = "LoadPeakWorker" if args.control else "LayerwiseTraceWorker"
     # Keep trace replay and unit tests independent of the accelerator runtime.
     from vllm import LLM, SamplingParams
 
+    recipe = {"weight": "hif8_per_channel_static", "activation": "hif8_per_tensor_dynamic"} if args.hif8 else "mxfp8"
     llm = LLM(
         model=args.model,
         load_format="ascend_online" if args.ordered else "auto",
         dtype="bfloat16",
         tensor_parallel_size=1,
         enforce_eager=True,
-        quantization_config=None if args.bf16 else {"linear": "mxfp8"},
+        quantization_config=None if args.bf16 else {"linear": recipe},
         worker_cls="tools.profiling.online_quant_worker." + worker,
         max_model_len=512,
         max_num_seqs=2,
@@ -176,6 +178,8 @@ def main():
                 raise ValueError("Unexpected BF16 baseline")
             report["baseline"] = "bf16"
         else:
+            if len(report["hif8"]) != (144 if args.hif8 else 0):
+                raise ValueError("Unexpected HiF8 layer coverage")
             validate(report)
         prompt = llm.get_tokenizer().apply_chat_template(
             [{"role": "user", "content": "What is the capital of France? Respond with just the city name."}],
