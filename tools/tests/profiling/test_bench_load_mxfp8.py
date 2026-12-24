@@ -138,3 +138,115 @@ def test_resume_checks_order_card_and_source(tmp_path):
             resume_trials(journal, plan, card, size)
     with pytest.raises(ValueError, match="prefix"):
         resume_trials(journal, plan[1:], "2", 500)
+
+
+def moe_rows():
+    from tools.profiling.bench_load_mxfp8 import moe_projections
+
+    rows = suite(1)
+    names = moe_projections()
+    assert len(names) == 190
+    assert "language_model.model.layers.3.self_attn.qkv_proj" in names
+    assert "language_model.model.layers.38.linear_attn.in_proj_ba" in names
+    for row in rows:
+        bf = row["mode"] == "bf16"
+        row["moe"] = True
+        row["layers"] = [dict(row["layers"][0], name=name) for name in names]
+        experts = {}
+        for i in range(40):
+            dtype = "torch.bfloat16" if bf else "torch.float8_e4m3fn"
+            tensors = dict(w13_weight=[[256, 2048, 1024], dtype], w2_weight=[[256, 512, 2048], dtype])
+            if not bf:
+                tensors.update(
+                    w13_weight_scale=[[256, 32, 1024, 2], "torch.uint8"],
+                    w2_weight_scale=[[256, 8, 2048, 2], "torch.uint8"],
+                )
+            experts[f"language_model.model.layers.{i}.mlp.experts.routed_experts"] = dict(
+                online=row["mode"] == "online", tensors=tensors
+            )
+        row["experts"] = experts
+    return rows
+
+
+@pytest.mark.parametrize("failure", ["missing", "dispatch", "type", "shape", "extra", "scale", "linear", "dense"])
+def test_moe_startup(failure):
+    rows = moe_rows()
+    assert summarize(rows, 1)["warm"]["online"] == 11
+    layers = rows[1]["experts"]
+    entry = layers["language_model.model.layers.39.mlp.experts.routed_experts"]
+    if failure == "missing":
+        layers.popitem()
+    elif failure == "dispatch":
+        entry["online"] = False
+    elif failure == "type":
+        entry["tensors"]["w13_weight"][1] = "torch.bfloat16"
+    elif failure == "shape":
+        entry["tensors"]["w2_weight"][0][0] = 128
+    elif failure == "extra":
+        layers["mtp.experts"] = entry
+    elif failure == "scale":
+        del entry["tensors"]["w2_weight_scale"]
+    elif failure == "linear":
+        rows[1]["layers"].pop()
+    else:
+        rows[0] = suite(1)[0]
+    with pytest.raises(ValueError):
+        summarize(rows, 1)
+
+
+def test_warm_refill_is_remeasured_before_timing(monkeypatch):
+    from tools.profiling import bench_load_mxfp8 as bench
+
+    fractions = iter([96, 96, 100])
+    calls = []
+
+    def sample(path, *, refill=False):
+        calls.append(refill)
+        return dict(pages=100, resident=next(fractions))
+
+    monkeypatch.setattr(bench, "residency", sample)
+    row = bench.cache_at_load(None, True)
+    assert row["initial_resident"] == 96 and row["resident"] == 100 and row["refill_passes"] == 1
+    assert calls == [False, True, False]
+
+
+@pytest.mark.parametrize("warm", [True, False])
+def test_wrong_cache_still_rejected(monkeypatch, warm):
+    from tools.profiling import bench_load_mxfp8 as bench
+
+    calls = []
+
+    def sample(path, *, refill=False):
+        calls.append(refill)
+        return dict(pages=100, resident=96)
+
+    monkeypatch.setattr(bench, "residency", sample)
+    with pytest.raises(ValueError, match="cache fraction"):
+        bench.cache_at_load(None, warm)
+    assert calls.count(True) == (3 if warm else 0)
+
+
+@pytest.mark.parametrize("available", [False, True])
+def test_idle_gate_never_starts_on_busy_card(monkeypatch, available):
+    from types import SimpleNamespace
+
+    from tools.profiling import bench_load_mxfp8 as bench
+
+    clock = [0]
+
+    def query(command, **kwargs):
+        assert command[-2:] == ["-i", "2"]
+        return "No process in device." if available and clock[0] >= 30 else "Process id:123"
+
+    monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "2")
+    monkeypatch.setattr(bench.shutil, "disk_usage", lambda root: SimpleNamespace(free=50 * bench.GIB))
+    monkeypatch.setattr(bench.subprocess, "check_output", query)
+    monkeypatch.setattr(bench.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(bench.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s))
+    if available:
+        bench.guard(None, idle_timeout=40)
+        assert clock[0] == 30
+    else:
+        with pytest.raises(RuntimeError, match="device in use"):
+            bench.guard(None, idle_timeout=40)
+        assert clock[0] == 40

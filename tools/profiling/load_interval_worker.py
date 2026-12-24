@@ -9,12 +9,15 @@ from unittest.mock import patch
 import torch
 from vllm.model_executor.model_loader import base_loader, default_loader
 
-from tools.profiling.bench_load_mxfp8 import residency
+from tools.profiling.bench_load_mxfp8 import cache_at_load, moe_projections
 from vllm_ascend.quantization.methods.online.linear import AscendOnlineLinearMethod
+from vllm_ascend.quantization.methods.online.moe import AscendOnlineFusedMoEMethod
 from vllm_ascend.worker.worker import NPUWorker
 
 
 class LoadIntervalWorker(NPUWorker):
+    warm_cache = False
+
     def load_model(self):
         if torch.npu.device_count() != 1:
             raise ValueError("expose a single NPU")
@@ -29,7 +32,7 @@ class LoadIntervalWorker(NPUWorker):
             if started is not None:
                 raise RuntimeError("unexpected repeated weight load")
             torch.npu.synchronize()
-            report.update(residency(Path(model_config.model)))
+            report.update(cache_at_load(Path(model_config.model), self.warm_cache))
             report["loader"] = type(instance).__name__
             torch.npu.reset_peak_memory_stats()
             report["before"] = torch.npu.memory_allocated()
@@ -48,8 +51,24 @@ class LoadIntervalWorker(NPUWorker):
             report["peak"] = torch.npu.max_memory_allocated()
             # Inspect only after the timed device synchronization.
             layers = []
+            moe_names = moe_projections()
+            experts = {}
             for name, module in model.named_modules():
-                if not name.endswith((".qkv_proj", ".o_proj", ".gate_up_proj", ".down_proj")):
+                if name.endswith(".mlp.experts.routed_experts"):
+                    tensors = {}
+                    for k in ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"):
+                        t = getattr(module, k, None)
+                        if t is not None:
+                            if t.device.type != "npu":
+                                raise ValueError(f"{name}.{k} off device")
+                            tensors[k] = [list(t.shape), str(t.dtype)]
+                    experts[name] = dict(
+                        online=isinstance(module.quant_method, AscendOnlineFusedMoEMethod), tensors=tensors
+                    )
+                if name not in moe_names and not (
+                    name.startswith("model.layers.")
+                    and name.endswith((".qkv_proj", ".o_proj", ".gate_up_proj", ".down_proj"))
+                ):
                     continue
                 w = module.weight
                 scale = getattr(module, "weight_scale", None)
@@ -63,6 +82,7 @@ class LoadIntervalWorker(NPUWorker):
                         online=isinstance(module.quant_method, AscendOnlineLinearMethod),
                     )
                 )
+            report["experts"] = experts
             report["layers"] = layers
             return result
 
@@ -77,3 +97,7 @@ class LoadIntervalWorker(NPUWorker):
 
     def load_interval_report(self):
         return self._interval
+
+
+class WarmLoadIntervalWorker(LoadIntervalWorker):
+    warm_cache = True
