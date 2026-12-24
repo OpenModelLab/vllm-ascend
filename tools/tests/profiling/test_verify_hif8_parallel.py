@@ -3,7 +3,7 @@ from copy import deepcopy
 
 import pytest
 
-from tools.profiling.compare_hif8_parallel import compare, validate
+from tools.profiling.compare_hif8_parallel import compare, compare_pair, validate
 
 
 def sample(ep):
@@ -116,3 +116,136 @@ def test_bad_shards(ep):
         row["w2_weight"]["scale"] = "d" * 64
     with pytest.raises(ValueError, match="global expert|full-K"):
         validate(ref)
+
+
+def extended(ep):
+    from tools.profiling.eval_qwen35_mxfp8 import expected_shapes
+
+    report = sample(ep)
+    report.update(source="online", model="Qwen3.5-35B-A3B-FP8", stable=[270, 270])
+    report["scores"] = [
+        [[[5, -0.5], [6, -0.6], [7, -1.1], [8, -2], [9, -4]] for _ in ids] for ids in report["tokens"][0]
+    ]
+    for rank in report["audits"]:
+        rank["total"] = 17969049536 if ep else 18031964096
+        rank["linear_rows"] = {}
+        for name, shape in expected_shapes().items():
+            if name.endswith(".weight"):
+                n, k = shape
+                if name.endswith((".o_proj.weight", ".out_proj.weight", ".down_proj.weight")):
+                    n //= 2
+                else:
+                    k //= 2
+                rank["linear_rows"][name[:-7]] = dict(shape=[n, k], scale_shape=[k], weight="c" * 64, scale="d" * 64)
+    return report
+
+
+@pytest.mark.parametrize("ep", [True, False])
+def test_reference_must_match(ep):
+    run = extended(ep)
+    ref = dict(deepcopy(run), source="offline")
+    assert compare_pair(run, ref)["matching_top5_scores"] == 128
+    with pytest.raises(ValueError, match="expected online"):
+        compare_pair(run, run)
+    with pytest.raises(ValueError, match="mode mismatch"):
+        compare_pair(run, dict(ref, cards="0,1"))
+    with pytest.raises(ValueError, match="unstable"):
+        changed = deepcopy(ref)
+        changed["tokens"][1][0][0] = 6
+        compare_pair(run, changed)
+    ref["scores"][1][5][1][1] = -0.7
+    assert compare_pair(run, ref)["matching_top5_scores"] == 127
+    ref["scores"][1][5][1][1] = float("nan")
+    with pytest.raises(ValueError, match="top five"):
+        validate(ref)
+    ref["scores"] = run["scores"]
+    rows = ref["audits"][1]["linear_rows"]
+    name = next(iter(rows))
+    rows[name]["scale"] = "e" * 64
+    with pytest.raises(ValueError, match="linear_rows"):
+        compare_pair(run, ref)
+    rows.pop(name)
+    with pytest.raises(ValueError, match="inventory"):
+        validate(ref)
+
+
+def test_first_difference_only():
+    tp, ep = extended(False), extended(True)
+    for pos in (5, 6):
+        for tokens in ep["tokens"]:
+            tokens[0][pos] = 6
+        ep["scores"][0][pos][1][1] = -0.4
+    result = compare(tp, ep)
+    assert result["total"] == 126
+    assert result["matching_linear_pairs"] == 380
+    (diff,) = result["first_differences"]
+    assert (diff["prompt"], diff["position"], diff["tp_token"], diff["ep_token"]) == (1, 6, 5, 6)
+    assert diff["tp_margin"] == pytest.approx(0.1)
+    assert diff["ep_margin"] == pytest.approx(0.1)
+    ep["source"] = "offline"
+    with pytest.raises(ValueError, match="loading paths"):
+        compare(tp, ep)
+    ep["source"] = "online"
+    next(iter(ep["audits"][0]["linear_rows"].values()))["weight"] = "a" * 64
+    with pytest.raises(ValueError, match="TP/EP Linear"):
+        compare(tp, ep)
+
+
+def test_reference_greedy_and_expert_mismatch():
+    run = extended(False)
+    ref = dict(deepcopy(run), source="offline")
+    for ids in ref["tokens"]:
+        ids[3][31] = 6
+    ref["scores"][3][31][1][1] = -0.4
+    with pytest.raises(ValueError, match="greedy output"):
+        compare_pair(run, ref)
+    ref["audits"][0]["rows"][13]["w13_weight"]["weight"] = "f" * 64
+    with pytest.raises(ValueError, match="rank 0 differs at rows"):
+        compare_pair(run, ref)
+
+
+@pytest.mark.parametrize("busy", [False, True])
+def test_private_reference_lifetime(monkeypatch, tmp_path, busy):
+    import os
+    import subprocess
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from tools.profiling import export_qwen35_hif8
+    from tools.profiling.verify_hif8_parallel import export_pair
+
+    args = SimpleNamespace(root=tmp_path / "model", output=tmp_path / "report")
+    events = []
+
+    @contextmanager
+    def private_reference(root):
+        assert root == args.root and os.environ["ASCEND_RT_VISIBLE_DEVICES"] == "3"
+        events.append("open")
+        try:
+            yield tmp_path / "private"
+        finally:
+            events.append("close")
+
+    def child(cmd, *, check, env):
+        assert check and env["ASCEND_RT_VISIBLE_DEVICES"] == "3,7"
+        assert cmd[cmd.index("--reference") + 1] == str(tmp_path / "private")
+        mode = "ep" if "--ep" in cmd else "tp"
+        assert str(args.output) + f"-{mode}.json" in cmd
+        events.append(mode)
+
+    def status(cmd, *, text):
+        assert text and cmd[-1] == "7"
+        return "occupied" if busy and "tp" in events else "No process in device"
+
+    monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "3,7")
+    monkeypatch.setattr(export_qwen35_hif8, "reference", private_reference)
+    monkeypatch.setattr(subprocess, "run", child)
+    monkeypatch.setattr(subprocess, "check_output", status)
+    if busy:
+        with pytest.raises(RuntimeError, match="became busy"):
+            export_pair(args)
+        assert events == ["open", "tp", "close"]
+    else:
+        export_pair(args)
+        assert events == ["open", "tp", "ep", "close"]
+    assert os.environ["ASCEND_RT_VISIBLE_DEVICES"] == "3,7"
