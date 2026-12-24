@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Stream fixed-length OpenAI completions against a private local vLLM server on one A5."""
+"""Stream fixed-length OpenAI completions against a private local vLLM server on one or two A5 NPUs."""
 
 import argparse
 import asyncio
@@ -203,11 +203,21 @@ def compare(reports):
     return windows
 
 
-async def run(shell, path, repeats):
+async def run(shell, path, repeats, *, arrivals=False):
     import aiohttp
 
     timeout = aiohttp.ClientTimeout(total=120)
-    async with aiohttp.ClientSession(connector=aiohttp.UnixConnector(path=str(path)), timeout=timeout) as session:
+    options = {}
+    if arrivals:
+        from tools.profiling import arrival_mxfp8 as replay
+
+        trace = aiohttp.TraceConfig()
+        trace.on_request_chunk_sent.append(replay.sent)
+        options["trace_configs"] = [trace]
+    # A pressure window can leave many idle UDS connections past server keepalive.
+    # Use a fresh connection per request; never retry a POST on a stale socket.
+    connector = aiohttp.UnixConnector(path=str(path), limit=0 if arrivals else 100, force_close=arrivals)
+    async with aiohttp.ClientSession(connector=connector, timeout=timeout, **options) as session:
         async with asyncio.timeout(450):
             while True:
                 if shell.poll() is not None:
@@ -220,6 +230,16 @@ async def run(shell, path, repeats):
                     pass
                 await asyncio.sleep(1)
         print("READY", flush=True)
+        if arrivals:
+            for _ in range(2):
+                await replay.measure(session, "burst", 0)
+            trials = []
+            for i in range(1, repeats + 1):
+                for case in replay.PLANS:
+                    trial = await replay.measure(session, case, i)
+                    print("WINDOW", case, i, replay.summarize(trial), flush=True)
+                    trials.append(trial)
+            return trials
         for case in CASES:
             await measure(session, case, 0, warm=True)
             print("WARM", case, flush=True)
@@ -234,8 +254,13 @@ async def run(shell, path, repeats):
 
 def main(args):
     card = os.environ["ASCEND_RT_VISIBLE_DEVICES"]
-    if not card.isdecimal() or args.output.exists() or args.repeats < 1:
-        raise ValueError("need one device, positive repeats and a new file")
+    tp = 2 if args.tp2_arrivals else 1
+    ids = card.split(",")
+    if len(ids) != tp or not all(x.isdecimal() for x in ids) or (tp == 2 and int(ids[0]) >= int(ids[1])):
+        raise ValueError("Expose the required number of devices in ascending order")
+    if args.output.exists() or args.repeats < 1 or (tp == 2 and (args.repeats != 3 or args.source == "bf16")):
+        raise ValueError("Need a new file and positive repeats, with three repeats and MXFP8 for TP2")
+    sizes = [1, 2, 4, 8] if tp == 2 else [1, 2, 4, 8, 16, 24, 32]
     with tempfile.TemporaryDirectory() as d:
         path = Path(d) / "vllm.sock"
         cmd = [
@@ -249,21 +274,23 @@ def main(args):
             "--dtype",
             "bfloat16",
             "--max-model-len",
-            "2048",
+            "512" if tp == 2 else "2048",
             "--max-num-seqs",
-            "32",
+            "8" if tp == 2 else "32",
             "--max-num-batched-tokens",
-            "4096",
+            "1024" if tp == 2 else "4096",
             "--kv-cache-memory-bytes",
-            str(4 * 1024**3),
+            str((1 if tp == 2 else 4) * 1024**3),
             "--gpu-memory-utilization",
             "0.45",
             "--no-enable-prefix-caching",
             "--seed",
             "42",
             "--compilation-config",
-            json.dumps({"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1, 2, 4, 8, 16, 24, 32]}),
+            json.dumps({"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": sizes}),
         ]
+        if tp == 2:
+            cmd.extend(["--tensor-parallel-size", "2", "--shutdown-timeout", "30"])
         if args.source == "online":
             cmd.extend(["--quantization-config", json.dumps({"linear": "mxfp8"})])
         config = json.loads((args.model / "config.json").read_text())
@@ -276,7 +303,7 @@ def main(args):
             raise ValueError("wrong Qwen3 model or checkpoint format")
         with subprocess.Popen(cmd) as server:
             try:
-                trials = asyncio.run(run(server, path, args.repeats))
+                trials = asyncio.run(run(server, path, args.repeats, arrivals=tp == 2))
             finally:
                 if server.poll() is None:
                     server.terminate()
@@ -289,7 +316,19 @@ def main(args):
         if server.returncode not in (0, -15):
             raise RuntimeError(f"unexpected shutdown {server.returncode}")
     with args.output.open("x") as f:
-        json.dump(dict(card=card, source=args.source, trials=trials, shutdown=server.returncode), f, allow_nan=False)
+        json.dump(
+            dict(
+                card=card,
+                source=args.source,
+                trials=trials,
+                shutdown=server.returncode,
+                tp=tp,
+                capture=sizes,
+                cpus=sorted(os.sched_getaffinity(0)),
+            ),
+            f,
+            allow_nan=False,
+        )
     print("PASS", args.output.name, flush=True)
 
 
@@ -298,5 +337,6 @@ if __name__ == "__main__":
     p.add_argument("model", type=Path)
     p.add_argument("source", choices=("online", "offline", "bf16"))
     p.add_argument("output", type=Path)
+    p.add_argument("--tp2-arrivals", action="store_true", help="Replay fixed open-loop arrivals on two A5 devices")
     p.add_argument("--repeats", type=int, default=3)
     main(p.parse_args())
