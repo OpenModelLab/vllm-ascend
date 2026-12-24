@@ -2,10 +2,58 @@
 """Check an untied Qwen output head against BF16 and a same-recipe offline layer."""
 
 import argparse
+import hashlib
 import json
+import os
 from pathlib import Path
 
 from tools.profiling.verify_qwen3_int8 import RECIPE, check_generation
+
+
+def fingerprint(tensor):
+    import torch
+
+    return hashlib.sha256(tensor.detach().contiguous().view(torch.uint8).cpu().numpy()).hexdigest()
+
+
+def validate_gather(results):
+    ranks = sorted(results, key=lambda r: r["rank"])
+    if len(ranks) != 2 or [r["rank"] for r in ranks] != [0, 1]:
+        raise ValueError("expected both TP ranks")
+    first, second = ranks
+    for key in (
+        "scheme",
+        "name",
+        "vocab",
+        "partition",
+        "graph",
+        "replays",
+        "generation_rows",
+        "generation_calls",
+        "hidden",
+    ):
+        if first[key] != second[key]:
+            raise ValueError(f"inconsistent TP {key}")
+    n = first["vocab"]
+    width = first["partition"]
+    if not width < n <= 2 * width or [r["span"] for r in ranks] != [[0, width], [width, n]]:
+        raise ValueError("wrong vocabulary partition")
+    count = first["generation_calls"]
+    if not count or len(first["hidden"]) != count or not first["generation_rows"]:
+        raise ValueError("missing output projection")
+    for r in ranks:
+        if (
+            len(r["local"]) != count
+            or len(r["gathered"]) != count
+            or r["generation_logits"] != (r["span"][1] - r["span"][0]) * r["generation_rows"]
+            or r["offline_max_error"] != 0
+        ):
+            raise ValueError("incomplete local logits")
+    for i in range(count):
+        expected = [r["local"][i] for r in ranks]
+        if first["gathered"][i] != expected or second["gathered"][i] not in (None, expected):
+            raise ValueError(f"incorrect TP gather at call {i}")
+    return sum(r["generation_logits"] for r in ranks)
 
 
 class AuditHead:
@@ -34,6 +82,22 @@ class AuditHead:
 
         self.audited_head = head
         head.quant_method.apply = trace
+        if head.tp_size == 2:
+            from vllm.model_executor.layers.logits_processor import LogitsProcessor
+
+            processors = [m for m in self.model_runner.model.modules() if isinstance(m, LogitsProcessor)]
+            if len(processors) != 1:
+                raise ValueError("expected a single main logits processor")
+            processor = self.audited_logits = processors[0]
+            project = processor._get_logits
+            self.gathered_logits = []
+
+            def capture(*args, **kwargs):
+                result = project(*args, **kwargs)
+                self.gathered_logits.append(None if result is None else result.detach().clone())
+                return result
+
+            processor._get_logits = capture
 
     def inspect_head(self, root, scheme, graph):
         from vllm.config import set_current_vllm_config
@@ -43,6 +107,9 @@ class AuditHead:
         head = self.audited_head
         del head.quant_method.apply
         del self.audited_head
+        if head.tp_size == 2:
+            del self.audited_logits._get_logits
+            del self.audited_logits
         calls = MxAudit.mx_trace_stop(self) if graph else {}
         assert (head.weight.data_ptr(), head.weight_scale.data_ptr()) == self.head_pointers
         if graph:
@@ -52,6 +119,20 @@ class AuditHead:
         del self.head_samples
         with set_current_vllm_config(self.vllm_config):
             data = audit_head(self.model_runner.model, root, scheme, samples)
+        if head.tp_size == 2:
+            width = head.num_embeddings_per_partition
+            n = head.org_vocab_size
+            data["hidden"] = [fingerprint(x) for x, _ in samples]
+            data["local"] = [fingerprint(y[:, : head.num_org_embeddings_per_partition].float()) for _, y in samples]
+            data["gathered"] = []
+            for (hidden, _), scores in zip(samples, self.gathered_logits, strict=True):
+                if scores is None:
+                    data["gathered"].append(None)
+                    continue
+                if scores.shape != (len(hidden), n):
+                    raise ValueError("wrong vocabulary after gather")
+                data["gathered"].append([fingerprint(part.float()) for part in scores.split(width, dim=1)])
+            del self.gathered_logits
         data.update(graph=graph, replays=calls)
         return json.dumps(data)
 
@@ -80,14 +161,19 @@ def audit_head(model, root, scheme, samples):
     heads = [(n, m) for n, m in model.named_modules() if isinstance(m, ParallelLMHead)]
     assert len(heads) == 1
     name, head = heads[0]
-    assert head.tp_size == 1 and head.org_vocab_size == src.size(0) and head.bias is None
+    assert head.tp_size in (1, 2) and head.org_vocab_size == src.size(0) and head.bias is None
+    start = head.shard_indices.org_vocab_start_index
+    end = head.shard_indices.org_vocab_end_index
+    assert start == head.tp_rank * head.num_embeddings_per_partition
+    assert end == min(len(src), start + head.num_embeddings_per_partition)
+    src = src[start:end]
     embedding = next(m for n, m in model.named_modules() if n.endswith("embed_tokens"))
     assert embedding.weight.dtype == torch.bfloat16
     device = head.weight.device
     full = torch.nn.functional.pad(src, (0, 0, 0, head.num_embeddings_per_partition - src.size(0)))
     offline = torch.nn.Module()
     offline.input_size_per_partition = src.size(1)
-    offline.tp_rank = 0
+    offline.tp_rank = head.tp_rank
     if scheme == "int8":
         assert isinstance(head.quant_method, AscendOnlineInt8LMHeadMethod)
         ref = AscendW8A8DynamicLinearMethod()
@@ -123,6 +209,10 @@ def audit_head(model, root, scheme, samples):
     top = logits.topk(5).indices
     base = bf16.topk(5).indices
     data = dict(
+        rank=head.tp_rank,
+        vocab=head.org_vocab_size,
+        span=[start, end],
+        partition=head.num_embeddings_per_partition,
         name=name,
         scheme=scheme,
         shape=list(src.shape),
@@ -170,13 +260,18 @@ def main():
     p.add_argument("scheme", choices=("int8", "mxfp8"))
     p.add_argument("output", type=Path)
     p.add_argument("--graph", action="store_true")
+    p.add_argument("--tp", type=int, choices=(1, 2), default=1)
     args = p.parse_args()
+    if args.tp == 2:
+        cards = os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "").split(",")
+        if len(cards) != 2 or not all(i.isdecimal() for i in cards) or len(set(map(int, cards))) != 2:
+            p.error("expose exactly two distinct physical cards")
     spec = RECIPE["linear"] if args.scheme == "int8" else "mxfp8"
     llm = LLM(
         model=str(args.model),
         quantization_config={"lm_head": spec},
         dtype="bfloat16",
-        tensor_parallel_size=1,
+        tensor_parallel_size=args.tp,
         enforce_eager=not args.graph,
         compilation_config={"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1, 2, 4]}
         if args.graph
@@ -193,10 +288,15 @@ def main():
     try:
         llm.collective_rpc("start_head_audit", args=(args.graph,))
         text = check_generation(llm)
-        result = json.loads(llm.collective_rpc("inspect_head", args=(str(args.model), args.scheme, args.graph))[0])
+        ranks = list(
+            map(json.loads, llm.collective_rpc("inspect_head", args=(str(args.model), args.scheme, args.graph)))
+        )
+        if len(ranks) != args.tp:
+            raise ValueError("unexpected number of workers")
+        result = ranks[0] if args.tp == 1 else dict(cards=cards, ranks=ranks, checked=validate_gather(ranks))
         result["model"] = args.model.name
         result["text"] = text
-        print("AUDIT", result, flush=True)
+        print("AUDIT", result if args.tp == 1 else (args.scheme, args.graph, result["checked"]), flush=True)
     finally:
         llm.llm_engine.engine_core.shutdown(timeout=30)
     args.output.write_text(json.dumps(result, ensure_ascii=False), encoding="utf8")
