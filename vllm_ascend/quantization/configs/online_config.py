@@ -19,6 +19,7 @@ from collections.abc import Callable
 
 import torch
 from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
+from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import UnquantizedFusedMoEMethod
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
 from vllm.model_executor.layers.quantization import register_quantization_config
@@ -31,6 +32,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 
 from vllm_ascend.quantization.methods.online.int8 import AscendOnlineInt8LinearMethod
+from vllm_ascend.quantization.methods.online.int8_moe import AscendOnlineInt8MoEMethod
 from vllm_ascend.quantization.methods.online.linear import AscendOnlineLinearMethod
 from vllm_ascend.quantization.methods.online.moe import AscendOnlineFusedMoEMethod
 
@@ -42,9 +44,15 @@ class AscendOnlineQuantizationConfig(OnlineQuantizationConfig):
     def _get_method_cls(
         self, spec: QuantSpec | None, table: dict[QuantKey, type], layer_cls: type[torch.nn.Module]
     ) -> type | None:
-        if spec is not None and spec.weight == kInt8StaticChannelSym and issubclass(layer_cls, LinearBase):
+        if (
+            spec is not None
+            and spec.weight == kInt8StaticChannelSym
+            and issubclass(layer_cls, (LinearBase, RoutedExperts))
+        ):
             if spec.hadamard_size is not None:
                 raise NotImplementedError("Ascend online INT8 does not support Hadamard transforms")
+            if issubclass(layer_cls, RoutedExperts):
+                return AscendOnlineInt8MoEMethod
             return AscendOnlineInt8LinearMethod
         method = super()._get_method_cls(spec, table, layer_cls)
         if method is None:
@@ -54,7 +62,7 @@ class AscendOnlineQuantizationConfig(OnlineQuantizationConfig):
         if method is Mxfp8OnlineMoEMethod:
             return AscendOnlineFusedMoEMethod
         raise NotImplementedError(
-            f"Ascend supports only MXFP8 Linear and MoE or dynamic INT8 Linear online, got {method.__name__}."
+            f"Ascend supports only MXFP8 Linear and MoE or dynamic INT8 Linear and MoE online, got {method.__name__}."
         )
 
     def get_quant_method(self, layer: torch.nn.Module, prefix: str) -> QuantizeMethodBase | None:

@@ -1,0 +1,153 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Online W8A8 for gated BF16 routed experts."""
+
+import torch
+import torch.distributed as dist
+from vllm.distributed.parallel_state import get_ep_group
+from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
+from vllm.model_executor.layers.quantization.online.moe_base import OnlineMoEMethodBase
+from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey, kInt8DynamicTokenSym
+from vllm.model_executor.utils import is_weights_pre_processed, replace_parameter
+
+from vllm_ascend.quantization.method_adapters import AscendFusedMoEMethod
+from vllm_ascend.quantization.methods.online.int8 import quantize_with_maxima, row_maxima
+from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicFusedMoEMethod
+
+
+def _local_ids(layer: torch.nn.Module) -> tuple[int, ...]:
+    """Read the actual global-id to local-slot table, including noncontiguous EP."""
+    cfg = layer.moe_config
+    if cfg.num_experts != cfg.num_logical_experts or layer.num_experts != cfg.num_local_experts:
+        raise ValueError("replicated or fused expert slots are not supported")
+    if not layer.use_ep:
+        if layer.num_experts != cfg.num_experts or layer.expert_map is not None:
+            raise ValueError("expected all experts in checkpoint order for TP")
+        return tuple(range(cfg.num_experts))
+    mapping = layer.expert_map
+    if mapping is None or mapping.shape != (cfg.num_experts,) or mapping.dtype not in (torch.int32, torch.int64):
+        raise ValueError("missing or invalid EP expert map")
+    slots = mapping.cpu().tolist()
+    local = sorted((slot, idx) for idx, slot in enumerate(slots) if slot >= 0)
+    if min(slots) < -1 or [slot for slot, _ in local] != list(range(layer.num_experts)):
+        raise ValueError("duplicate or missing local expert slots")
+    return tuple(idx for _, idx in local)
+
+
+def _prepare(layer, group, zero_padding):
+    cfg = layer.moe_config
+    name = layer.layer_name
+    hidden = cfg.hidden_dim
+    width = cfg.intermediate_size_per_partition
+    shapes = {"w13_weight": (layer.num_experts, 2 * width, hidden), "w2_weight": (layer.num_experts, hidden, width)}
+    maxima = {}
+    ids = ()
+    error = None
+    rank = cfg.ep_rank if layer.use_ep else cfg.tp_rank
+    size = cfg.ep_size if layer.use_ep else cfg.tp_size
+    try:
+        if group is not None and (group.rank_in_group != rank or group.world_size != size):
+            raise ValueError("expert group disagrees with model parallel layout")
+        ids = _local_ids(layer)
+        for key, shape in shapes.items():
+            w = getattr(layer, key)
+            if w.is_meta or w.dtype != torch.bfloat16 or w.shape != shape or not w.is_contiguous():
+                raise ValueError(f"expected materialized, contiguous BF16 {key} with shape {shape}")
+        zero_padding(layer)
+        for key in shapes:
+            maxima[key] = row_maxima(getattr(layer, key).flatten(0, 1), name)
+            if not torch.isfinite(maxima[key]).all():
+                raise ValueError(f"non-finite {key}")
+    except ValueError as exc:
+        # All participants must reach the same preflight before any MAX.
+        error = str(exc)
+    spec = (
+        name,
+        layer.use_ep,
+        cfg.num_experts,
+        hidden,
+        width,
+        cfg.hidden_dim_unpadded,
+        cfg.intermediate_size_per_partition_unpadded,
+    )
+    state = (spec, ids, error)
+    peers = [state]
+    if group is not None:
+        peers = [None] * group.world_size
+        dist.all_gather_object(peers, state, group=group.cpu_group)
+    for peer_spec, _, failure in peers:
+        if failure:
+            raise ValueError(f"{name}: invalid INT8 expert shard: {failure}")
+        if peer_spec != spec:
+            raise ValueError(f"{name}: inconsistent INT8 expert shapes or load order")
+    if layer.use_ep:
+        if sorted(idx for _, slots, _ in peers for idx in slots) != list(range(cfg.num_experts)):
+            raise ValueError(f"{name}: incomplete or overlapping EP ownership")
+    elif group is not None:
+        if any(slots != ids for _, slots, _ in peers):
+            raise ValueError(f"{name}: inconsistent expert order across K partitions")
+        # w13 is column parallel. Only w2 splits each expert's K dimension.
+        dist.all_reduce(maxima["w2_weight"], op=dist.ReduceOp.MAX, group=group.device_group)
+    return maxima
+
+
+def quantize_experts(layer, group, zero_padding):
+    """Rebind each expert parameter after both projections pass preflight."""
+    maxima = _prepare(layer, group, zero_padding)
+    counts = {}
+    for name, amax in maxima.items():
+        w = getattr(layer, name)
+        q, scale, zeros, underflows = quantize_with_maxima(w.flatten(0, 1), amax)
+        counts[name] = (zeros, underflows)
+        w.data = q.view(w.shape)
+        scale = scale.view(*w.shape[:2], 1)
+        replace_parameter(layer, name + "_scale", scale)
+        replace_parameter(layer, name + "_offset", torch.zeros_like(scale))
+    return counts
+
+
+class AscendOnlineInt8MoEMethod(AscendFusedMoEMethod, OnlineMoEMethodBase):
+    accepts_activation_override = True
+    activation_quant_key = kInt8DynamicTokenSym
+
+    @classmethod
+    def resolve_activation_quant_key(cls, activation_quant_key: QuantKey | None, explicit: bool) -> QuantKey:
+        if not explicit or activation_quant_key != kInt8DynamicTokenSym:
+            raise ValueError("Ascend online INT8 MoE requires explicit int8_per_token_dynamic activations")
+        return kInt8DynamicTokenSym
+
+    def __init__(self, *, moe: FusedMoEConfig, activation_quant_key: QuantKey | None = None):
+        super().__init__(AscendW8A8DynamicFusedMoEMethod(), moe)
+        self.row_counts = {}
+
+    def create_weights(
+        self, layer, num_experts, hidden_size, intermediate_size_per_partition, params_dtype, **extra_weight_attrs
+    ):
+        cfg = self.moe
+        if params_dtype != torch.bfloat16 or self.requantization_source is not None:
+            raise ValueError("Ascend online INT8 MoE requires a BF16 checkpoint")
+        if (
+            cfg.has_bias
+            or cfg.w13_num_shards != 2
+            or min(num_experts, hidden_size, intermediate_size_per_partition) <= 0
+        ):
+            raise ValueError("Ascend online INT8 MoE requires nonempty gated experts without bias")
+        if (cfg.tp_size > 1 and cfg.ep_size > 1) or layer.use_ep != (cfg.ep_size > 1):
+            raise ValueError("Unsupported nested or inconsistent TP/EP expert layout")
+        if self.quant_method.use_expert_weight_list or cfg.num_experts != cfg.num_logical_experts:
+            raise ValueError("Ascend online INT8 MoE does not support EPLB or redundant experts")
+        self.quant_method.validate_weight_shapes(layer, intermediate_size_per_partition)
+        OnlineMoEMethodBase.create_weights(
+            self, layer, num_experts, hidden_size, intermediate_size_per_partition, params_dtype, **extra_weight_attrs
+        )
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if getattr(layer, "_already_called_process_weights_after_loading", False):
+            return
+        if is_weights_pre_processed():
+            raise RuntimeError("Ascend online INT8 MoE does not accept pre-processed weights")
+        # Upstream's EP coordinator spans DP x PCP x TP, the same flattened
+        # group used for expert TP when expert parallelism is disabled.
+        group = get_ep_group() if max(self.moe.tp_size, self.moe.ep_size) > 1 else None
+        self.row_counts = quantize_experts(layer, group, self._zero_padding)
+        super().process_weights_after_loading(layer)
+        layer._already_called_process_weights_after_loading = True
