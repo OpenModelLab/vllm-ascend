@@ -29,10 +29,16 @@ class AscendOnlineLoader(DefaultModelLoader):
 
     def get_all_weights(self, model_config, model):
         self.download_model(model_config)
-        if model_config.quantization != "online" or getattr(model, "secondary_weights", ()):
-            raise ValueError("ascend_online requires an online model with a single checkpoint source")
-        self.counter_before_loading_weights = time.perf_counter()
         config = getattr(model_config, "hf_config", None)
         if getattr(config, "model_type", None) != "qwen3_5_moe":
             config = model_config.hf_text_config
+        block_source = (
+            config.model_type == "qwen3_5_moe"
+            and model_config.quantization == "fp8"
+            and getattr(config, "quantization_config", None)
+            and getattr(model_config, "quantization_config", None) is not None
+        )
+        if (model_config.quantization != "online" and not block_source) or getattr(model, "secondary_weights", ()):
+            raise ValueError("ascend_online requires an online model with a single checkpoint source")
+        self.counter_before_loading_weights = time.perf_counter()
         yield from ordered_weights(Path(model_config.model), config)

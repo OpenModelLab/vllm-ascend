@@ -62,10 +62,14 @@ def ordered_weights(root: Path, config) -> Iterator[tuple[str, torch.Tensor]]:
     Each iteration owns its file handles and its manifest. No tensor cache is
     needed to reorder interleaved shards, even across different files.
     """
+    quantized: set[str] = set()
     if config.model_type == "qwen3_5_moe":
-        from .qwen35_source import qwen35_shapes
+        from .qwen35_source import qwen35_fp8_shapes, qwen35_shapes
 
-        shapes = qwen35_shapes(config)
+        if getattr(config, "quantization_config", None):
+            shapes, quantized = qwen35_fp8_shapes(config)
+        else:
+            shapes = qwen35_shapes(config)
     else:
         shapes = qwen3_shapes(config)
     index = root / "model.safetensors.index.json"
@@ -98,7 +102,11 @@ def ordered_weights(root: Path, config) -> Iterator[tuple[str, torch.Tensor]]:
                 raise ValueError(f"{name}: checkpoint index points to the wrong shard")
             view = handles[owners[name]].get_slice(name)
             types = ("BF16", "F16")
-            if name.endswith((".linear_attn.A_log", ".linear_attn.norm.weight")):
+            if name in quantized:
+                types = ("F8_E4M3",)
+            elif name.endswith(".weight_scale_inv"):
+                types = ("BF16", "F32")
+            elif name.endswith((".linear_attn.A_log", ".linear_attn.norm.weight")):
                 types += ("F32",)
             if view.get_dtype() not in types or tuple(view.get_shape()) != expected:
                 raise ValueError(

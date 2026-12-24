@@ -88,13 +88,15 @@ def _vision(c) -> Shapes:
     return shapes
 
 
-def qwen35_shapes(config) -> Shapes:
+def qwen35_shapes(config, *, split_experts: bool = False) -> Shapes:
     """Return global pre-TP shapes. Keep vision and MTP subject to the model's own filters."""
     c = config.text_config
     if (
         c.model_type != "qwen3_5_moe_text"
-        or getattr(config, "quantization_config", None)
-        or getattr(c, "quantization_config", None)
+        or (
+            not split_experts
+            and (getattr(config, "quantization_config", None) or getattr(c, "quantization_config", None))
+        )
         or c.attention_bias
         or c.mlp_only_layers
         or len(c.layer_types) != c.num_hidden_layers
@@ -108,7 +110,7 @@ def qwen35_shapes(config) -> Shapes:
     shapes = {"model.language_model.embed_tokens.weight": (c.vocab_size, h)}
     for i, kind in enumerate(c.layer_types):
         prefix = f"model.language_model.layers.{i}."
-        for name, shape in _layer(c, kind, stacked=True).items():
+        for name, shape in _layer(c, kind, stacked=not split_experts).items():
             group = experts if name.startswith("mlp.experts.") else shapes
             group[prefix + name] = shape
     shapes["model.language_model.norm.weight"] = (h,)
@@ -124,3 +126,36 @@ def qwen35_shapes(config) -> Shapes:
             shapes.update({prefix + name: shape for name, shape in _layer(c, "full_attention", stacked=False).items()})
         shapes["mtp.norm.weight"] = (h,)
     return experts | shapes
+
+
+def qwen35_fp8_shapes(config) -> tuple[Shapes, set[str]]:
+    """Derive expected pairs from the recipe, not from index entries that may be absent."""
+    recipe = config.quantization_config
+    if not isinstance(recipe, dict) or (
+        recipe.get("quant_method") != "fp8"
+        or recipe.get("activation_scheme") != "dynamic"
+        or recipe.get("weight_block_size") != [128, 128]
+        or recipe.get("weight_per_tensor")
+        or recipe.get("act_per_tensor")
+    ):
+        raise ValueError("Expected Qwen3.5 dynamic block FP8 with 128x128 weights")
+    ignore = recipe.get("modules_to_not_convert")
+    if not isinstance(ignore, list) or not all(isinstance(k, str) for k in ignore):
+        raise ValueError("Expected a list of exact FP8 checkpoint exclusions")
+    skipped = set(ignore)
+    raw = qwen35_shapes(config, split_experts=True)
+    unknown = {name for name in skipped if name + ".weight" not in raw}
+    if unknown:
+        raise ValueError(f"Unknown FP8 checkpoint exclusions: {sorted(unknown)[:3]}")
+    shapes: Shapes = {}
+    quantized: set[str] = set()
+    for name, shape in raw.items():
+        shapes[name] = shape
+        if len(shape) != 2 or not name.endswith(".weight") or name.removesuffix(".weight") in skipped:
+            continue
+        quantized.add(name)
+        n, k = shape
+        shapes[name + "_scale_inv"] = ((n + 127) // 128, (k + 127) // 128)
+    if not quantized:
+        raise ValueError("No eligible Qwen3.5 block FP8 projections")
+    return shapes, quantized

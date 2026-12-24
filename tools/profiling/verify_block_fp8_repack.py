@@ -105,9 +105,14 @@ def main():
     parser.add_argument("mode", choices=["default", "explicit", "native", "mixed"])
     parser.add_argument("output", type=Path)
     parser.add_argument("--reference", type=Path)
+    parser.add_argument("--ordered", action="store_true", help="Use the strict index and scale preflight")
     args = parser.parse_args()
     inventory = source_inventory(Path(args.model))
     kwargs = {}
+    if args.ordered:
+        if args.mode not in ("explicit", "mixed"):
+            parser.error("--ordered requires an explicit online recipe")
+        kwargs["load_format"] = "ascend_online"
     if args.mode in ("explicit", "mixed"):
         if args.reference is None:
             parser.error("explicit and mixed require --reference with default results")
@@ -136,7 +141,17 @@ def main():
         worker_cls="tools.profiling.block_fp8_worker.BlockAuditWorker",
         **kwargs,
     )
+    try:
+        verify(llm, args, inventory, SamplingParams)
+    finally:
+        llm.llm_engine.engine_core.shutdown(timeout=30)
+
+
+def verify(llm, args, inventory, SamplingParams):
     result = json.loads(llm.collective_rpc("block_audit")[0])
+    result["ordered"] = args.ordered
+    if args.ordered:
+        assert (result["ordered_keys"], result["ordered_pairs"]) == (64196, 31745)
     result["inventory"] = inventory
     print(
         "AUDIT",

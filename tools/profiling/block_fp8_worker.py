@@ -18,6 +18,27 @@ def _digest(t):
 
 class BlockAuditWorker(NPUWorker):
     def load_model(self):
+        from vllm_ascend.model_loader.online_loader import AscendOnlineLoader
+
+        ordered = AscendOnlineLoader.get_all_weights
+        self.ordered_keys = 0
+        self.ordered_pairs = 0
+
+        def observe_sources(loader, model_config, model):
+            pending = None
+            for name, weight in ordered(loader, model_config, model):
+                if pending is not None:
+                    assert name == pending + "_scale_inv", (pending, name)
+                    self.ordered_pairs += 1
+                    pending = None
+                elif weight.dtype == torch.float8_e4m3fn:
+                    pending = name
+                else:
+                    assert not name.endswith("_scale_inv")
+                self.ordered_keys += 1
+                yield name, weight
+            assert pending is None
+
         self.block_rows = {}
         current = None
         quantize = block._mx_quantize
@@ -51,6 +72,7 @@ class BlockAuditWorker(NPUWorker):
             return trace
 
         with ExitStack() as stack:
+            stack.enter_context(patch.object(AscendOnlineLoader, "get_all_weights", observe_sources))
             stack.enter_context(patch.object(block, "_mx_quantize", counted))
             for cls, expert, native in [
                 (block.AscendFp8BlockLinearMethod, False, False),
@@ -82,6 +104,8 @@ class BlockAuditWorker(NPUWorker):
             dict(
                 rows=self.block_rows,
                 peak=self.load_peak,
+                ordered_keys=self.ordered_keys,
+                ordered_pairs=self.ordered_pairs,
                 online=online_layers,
                 targets=online.quantized_layers if online else {},
                 digests=digests,
