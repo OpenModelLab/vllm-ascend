@@ -422,6 +422,8 @@ def build_rollout(
 ):
     from vllm import LLM
 
+    if getattr(args, "gpqa", None):
+        context = 8448
     moe = getattr(args, "qwen35_moe", False)
     recipe = {"linear": "mxfp8"}
     if moe:
@@ -459,6 +461,10 @@ def run(args):
     llm = build_rollout(args)
     try:
         initial = capture(llm, "A" if args.revision or args.top5 else "B", args.tp, args.eager, top5=args.top5)
+        if getattr(args, "gpqa", None):
+            from tools.profiling.reload_gpqa import RevisionScores
+
+            RevisionScores(args.gpqa).collect(llm, initial)
         if args.qwen35_moe and args.tp == 2:
             initial["full_experts"] = full_experts(llm)
         report = dict(cards=cards, tp=args.tp, rounds=[initial], eager=args.eager, ep=args.ep)
@@ -500,7 +506,10 @@ if __name__ == "__main__":
     p.add_argument("--qwen35-moe", action="store_true", help="Load a cold Qwen3.5-35B-A3B reference")
     p.add_argument("--eager", action="store_true")
     p.add_argument("--profile", action="store_true", help="Trace HCCL and MXFP8 phases using NPU events")
+    p.add_argument("--gpqa", type=Path, help="Check GPQA Diamond on the cold Qwen3.5 reference")
     args = p.parse_args()
+    if args.gpqa and (not args.qwen35_moe or args.revision or args.top5):
+        p.error("--gpqa requires a Qwen3.5 cold B reference")
     if (
         not 0 <= args.fault_after < 2 * args.cycles
         or (args.fault_after and not args.faults)

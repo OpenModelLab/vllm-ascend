@@ -344,6 +344,11 @@ CONTROL_METHODS = frozenset(
 
 def serve_rollout(args, pipe):
     with pipe:
+        scorer = None
+        if getattr(args, "gpqa", None):
+            from tools.profiling.reload_gpqa import RevisionScores
+
+            scorer = RevisionScores(args.gpqa)
         llm = build_rollout(args)
         try:
             while True:
@@ -355,6 +360,8 @@ def serve_rollout(args, pipe):
                     raise ValueError(method)
                 if method == "snapshot":
                     result = capture(llm, *pos, **kw)
+                    if scorer is not None:
+                        scorer.collect(llm, result)
                 else:
                     result = getattr(llm, method)(*pos, **kw)
                 pipe.send(result)
@@ -465,6 +472,8 @@ def worker(rank, args, port, ready):
                 cmd.append("--qwen35-moe")
             if args.ep:
                 cmd.append("--ep")
+            if args.gpqa:
+                cmd.extend(["--gpqa", str(args.gpqa)])
             if args.eager:
                 cmd.append("--eager")
             env = dict(os.environ, ASCEND_RT_VISIBLE_DEVICES=",".join(args.cards[: args.tp]))
@@ -479,6 +488,8 @@ def valid_snapshot(rows, is_moe):
 
 def validate(report):
     """Fail closed on mixed versions, missing ranks, stale scales or a partial transfer."""
+    from tools.profiling.reload_gpqa import validate_scores
+
     is_moe = report.get("qwen35_moe", False)
     n, count, full_bytes = dimensions(is_moe)
     ranks = report["trainers"]
@@ -592,6 +603,7 @@ def validate(report):
             or any(m["after"] != b or m["peak"] < b for b, m in zip(r["before"], r["memory"], strict=True))
         ):
             raise ValueError("worker allocation drift")
+    validate_scores(report)
 
 
 def run(args):
@@ -622,6 +634,7 @@ def run(args):
             cards=args.cards,
             cycles=args.cycles,
             reject=args.reject,
+            gpqa=bool(args.gpqa),
             qwen35_moe=args.qwen35_moe,
             ep=args.ep,
         )
@@ -644,7 +657,14 @@ if __name__ == "__main__":
     )
     parser.add_argument("--ep", action="store_true", help="Use expert parallelism on the two rollout ranks")
     parser.add_argument("--eager", action="store_true")
+    parser.add_argument("--gpqa", type=Path, help="Score all GPQA Diamond prompts at each Qwen3.5 revision")
     args = parser.parse_args()
+    if args.gpqa:
+        from tools.profiling.reload_gpqa import read_questions
+
+        if not args.qwen35_moe:
+            parser.error("--gpqa requires --qwen35-moe")
+        read_questions(args.gpqa)
     args.cards = os.environ["ASCEND_RT_VISIBLE_DEVICES"].split(",")
     n, _, _ = dimensions(args.qwen35_moe)
     if (
