@@ -1,6 +1,6 @@
-"""Compare Qwen3-8B eager or ACL Graph runs on one visible Ascend 950.
+"""Compare Qwen3-8B eager or ACL Graph runs on one or two Ascend 950 NPUs.
 
-Run once per (checkpoint, mode). Use the same physical NPU, process
+Run once per (checkpoint, mode). Use the same physical devices, process
 settings, workload and warmup. No graph instrumentation during timing.
 """
 
@@ -147,6 +147,7 @@ def run_batch(llm, batch, n, tokens, repeats, *, check_tokens=False):
 def run(args):
     from vllm import LLM
 
+    tp = args.tp
     graph = args.mode == "graph"
     kwargs = {}
     if graph:
@@ -156,7 +157,7 @@ def run(args):
     llm = LLM(
         model=args.model,
         dtype="bfloat16",
-        tensor_parallel_size=1,
+        tensor_parallel_size=tp,
         worker_extension_cls="tools.profiling.mxfp8_audit.MxAudit",
         enforce_eager=not graph,
         max_model_len=512,
@@ -170,17 +171,18 @@ def run(args):
         seed=42,
         **kwargs,
     )
-    audit = json.loads(llm.collective_rpc("mx_inspect")[0])
+    audits = [json.loads(raw) for raw in llm.collective_rpc("mx_inspect", args=(tp,))]
+    if [x["rank"] for x in audits] != list(range(tp)) or any(len(x["rows"]) != 146 for x in audits):
+        raise RuntimeError("Incomplete Qwen3 audit")
     report = dict(
-        benchmark_version=2,
+        benchmark_version=2 if tp == 1 else 3,
         source=args.source,
         mode=args.mode,
         device=os.environ.get("ASCEND_RT_VISIBLE_DEVICES"),
-        audit=audit,
     )
-    print("AUDIT", len(audit["rows"]), audit["total"], audit["captured"], audit["graph_mode"])
-    if len(audit["rows"]) != 146:
-        raise RuntimeError("Incomplete Qwen3 audit")
+    for audit in audits:
+        print("AUDIT", audit["rank"], len(audit["rows"]), audit["total"], audit["captured"], audit["graph_mode"])
+    calls = [{} for _ in audits]
     if graph:
         llm.collective_rpc("mx_trace_start")
     try:
@@ -190,13 +192,20 @@ def run(args):
                 run_batch(llm, batch, 128, 8, 1)
     finally:
         if graph:
-            counts = llm.collective_rpc("mx_trace_stop")[0]
-            print("REPLAY", counts)
-            if any(not counts.get(i, counts.get(str(i), 0)) for i in GRAPH_SIZES):
+            calls = llm.collective_rpc("mx_trace_stop")
+            print("REPLAY", calls)
+            if any(not counts.get(i, counts.get(str(i), 0)) for counts in calls for i in GRAPH_SIZES):
                 raise RuntimeError("Graph replay missing at a tested batch size")
-            report["replays"] = counts
-    report["bench"] = [run_batch(llm, batch, 128, 64, args.repeats) for batch in BATCHES]
-    report["stable"] = llm.collective_rpc("mx_check_stability")[0]
+    report["bench"] = [run_batch(llm, batch, 128, 64, args.repeats, check_tokens=tp > 1) for batch in BATCHES]
+    stable = llm.collective_rpc("mx_check_stability")
+    workers = [
+        dict(audit=audit, replays={str(k): v for k, v in counts.items()}, stable=count)
+        for audit, counts, count in zip(audits, calls, stable, strict=True)
+    ]
+    if tp == 1:
+        report.update(workers[0])
+    else:
+        report.update(tp=tp, workers=workers)
     args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     print("PASS", args.output)
 
@@ -206,6 +215,7 @@ if __name__ == "__main__":
     parser.add_argument("model")
     parser.add_argument("--source", choices=["online", "offline", "bf16"], required=True)
     parser.add_argument("--mode", choices=["eager", "graph"], required=True)
+    parser.add_argument("--tp", type=int, choices=(1, 2), default=1)
     parser.add_argument("--repeats", type=int, default=9)
     parser.add_argument("--output", type=Path, required=True)
     run(parser.parse_args())

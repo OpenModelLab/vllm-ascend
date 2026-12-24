@@ -109,3 +109,68 @@ def test_reject_invalid_scale_shape():
     run["audit"]["rows"]["model.layers.0.mlp.down_proj"]["scale_shape"] = [64, 4096, 2]
     with pytest.raises(ValueError, match="Wrong MXFP8"):
         validate(run)
+
+
+def parallel(source="online"):
+    data = report(source)
+    data.update(benchmark_version=3, device="0,1", tp=2, workers=[])
+    for key in ("audit", "stable", "replays"):
+        del data[key]
+    for rank in range(2):
+        run = report(source)
+        audit = run["audit"]
+        audit["rank"] = rank
+        for name in ("model.embed_tokens", "lm_head"):
+            audit["rows"][name].update(weight=str(rank) * 64, shape=[75968, 4096])
+        for key in SHAPES:
+            row = audit["rows"][key]
+            dim = 0 if key.endswith(("down_proj", "o_proj")) else 1
+            row["shape"][dim] //= 2
+            row["scale_shape"][dim] //= 2
+            row["weight"] = str(rank) * 64
+            row["scale"] = "b" * 64
+        data["workers"].append(dict(audit=audit, stable=144, replays=run["replays"]))
+    for case in data["bench"]:
+        case["token_digest"] = "f" * 64
+    return data
+
+
+def test_tp2_comparison_tracks_rank_local_scales():
+    ref, online = parallel("offline"), parallel()
+    assert compare(ref, online)["different_layers"] == []
+    key = "model.layers.1.mlp.down_proj"
+    online["workers"][1]["audit"]["rows"][key]["scale"] = "c" * 64
+    assert compare(ref, online)["different_layers"] == ["rank1:" + key]
+
+
+@pytest.mark.parametrize(
+    "fault",
+    ["missing", "duplicate", "device", "hash", "vocab", "shape", "unstable", "replay", "counts", "tokens", "repeats"],
+)
+def test_tp2_rejects_incomplete_or_unmatched_runs(fault):
+    online = parallel()
+    rank = online["workers"][1]
+    if fault == "missing":
+        online["workers"].pop()
+    elif fault == "duplicate":
+        rank["audit"]["rank"] = 0
+    elif fault == "device":
+        online["device"] = "0,0"
+    elif fault == "hash":
+        rank["audit"]["rows"]["model.layers.0.self_attn.o_proj"]["weight"] = ""
+    elif fault == "vocab":
+        rank["audit"]["rows"]["lm_head"]["shape"] = [151936, 4096]
+    elif fault == "shape":
+        rank["audit"]["rows"]["model.layers.0.self_attn.qkv_proj"]["shape"] = [4096, 6144]
+    elif fault == "unstable":
+        rank["stable"] = 143
+    elif fault == "replay":
+        del rank["replays"]["4"]
+    elif fault == "counts":
+        rank["replays"]["4"] = 2
+    elif fault == "tokens":
+        online["bench"][1]["token_digest"] = "a" * 64
+    elif fault == "repeats":
+        online["bench"][0]["elapsed"].pop()
+    with pytest.raises(ValueError):
+        compare(parallel("offline"), online)

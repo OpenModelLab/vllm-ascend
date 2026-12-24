@@ -3,6 +3,7 @@
 import argparse
 import json
 import math
+import re
 from pathlib import Path
 from statistics import median
 
@@ -21,7 +22,7 @@ SHAPES = {
 }
 
 
-def validate_model(run, sizes=SIZES):
+def validate_model(run, sizes=SIZES, *, tp=1):
     audit = run["audit"]
     rows = audit["rows"]
     graph = run["mode"] == "graph"
@@ -38,9 +39,20 @@ def validate_model(run, sizes=SIZES):
     if rows.keys() != SHAPES.keys() | {"model.embed_tokens", "lm_head"} or run["stable"] != expected:
         raise ValueError("Missing layers or unstable storage")
     for name, row in rows.items():
+        if tp > 1:
+            if not re.fullmatch("[0-9a-f]{64}", row.get("weight") or ""):
+                raise ValueError(f"Missing TP weight hash for {name}")
+            if name in ("model.embed_tokens", "lm_head") and row["shape"] != [151936 // tp, 4096]:
+                raise ValueError(f"Unexpected vocabulary shard for {name}")
+            if name in SHAPES and quant and not re.fullmatch("[0-9a-f]{64}", row.get("scale") or ""):
+                raise ValueError(f"Missing TP scale hash for {name}")
         mx = quant and name not in ("model.embed_tokens", "lm_head")
         if mx:
             k, n = SHAPES[name]
+            if name.endswith(("o_proj", "down_proj")):
+                k //= tp
+            else:
+                n //= tp
             if (
                 row["shape"] != [k, n]
                 or row["scale_shape"] != [k // 64, n, 2]
@@ -54,10 +66,35 @@ def validate_model(run, sizes=SIZES):
             raise ValueError(f"Expected BF16 for {name}")
 
 
-def validate(run):
-    if run["benchmark_version"] != 2:
+def workers(run):
+    if run["benchmark_version"] == 2 and run.get("tp", 1) == 1 and "workers" not in run:
+        return [run]
+    if run["benchmark_version"] != 3 or run.get("tp") != 2:
         raise ValueError("Unsupported run")
-    validate_model(run)
+    cards = run["device"].split(",")
+    parts = run["workers"]
+    if len(cards) != 2 or not all(x.isdecimal() for x in cards) or len(set(map(int, cards))) != 2:
+        raise ValueError("Expected two distinct devices")
+    if [w["audit"]["rank"] for w in parts] != [0, 1]:
+        raise ValueError("Missing or unordered rank")
+    return parts
+
+
+def validate(run):
+    parts = workers(run)
+    for part in parts:
+        validate_model(
+            dict(
+                audit=part["audit"],
+                stable=part["stable"],
+                replays=part.get("replays", {}),
+                mode=run["mode"],
+                source=run["source"],
+            ),
+            tp=len(parts),
+        )
+    if len(parts) > 1 and parts[0]["replays"] != parts[1]["replays"]:
+        raise ValueError("Inconsistent replay counts")
     if len(run["answers"]) != 60 or sum(a["target"] is not None for a in run["answers"]) != 48:
         raise ValueError("Incomplete accuracy suite")
     for a in run["answers"]:
@@ -68,6 +105,7 @@ def validate(run):
     for x in run["bench"]:
         if (
             (x["input_len"], x["output_len"]) != (128, 64)
+            or (len(parts) > 1 and not re.fullmatch("[0-9a-f]{64}", x.get("token_digest") or ""))
             or not x["elapsed"]
             or any(t <= 0 or not math.isfinite(t) for t in x["elapsed"])
         ):
@@ -121,13 +159,23 @@ def summarize(run):
 def compare(reference, candidate):
     for run in (reference, candidate):
         validate(run)
-    if reference["device"] != candidate["device"] or reference["audit"]["device"] != candidate["audit"]["device"]:
+    if reference["device"] != candidate["device"] or len(workers(reference)) != len(workers(candidate)):
         raise ValueError("Different devices")
-    a, b = reference["audit"]["rows"], candidate["audit"]["rows"]
-    if a.keys() != b.keys():
-        raise ValueError("Different layers")
+    tp = len(workers(reference))
+    if tp > 1 and reference["mode"] != candidate["mode"]:
+        raise ValueError("Different TP benchmark modes")
+    mismatches = []
     fields = ("weight", "scale", "dtype", "shape", "scale_dtype", "scale_shape")
-    mismatches = [name for name in a if any(a[name][k] != b[name][k] for k in fields)]
+    for rank, (left, right) in enumerate(zip(workers(reference), workers(candidate), strict=True)):
+        if left["audit"]["device"] != right["audit"]["device"]:
+            raise ValueError("Different devices")
+        a, b = left["audit"]["rows"], right["audit"]["rows"]
+        prefix = f"rank{rank}:" if tp > 1 else ""
+        mismatches.extend(prefix + name for name in a if any(a[name][k] != b[name][k] for k in fields))
+    if tp > 1 and "bf16" not in (reference["source"], candidate["source"]):
+        for x, y in zip(reference["bench"], candidate["bench"], strict=True):
+            if x["token_digest"] != y["token_digest"] or len(x["elapsed"]) != len(y["elapsed"]):
+                raise ValueError("Unmatched TP benchmark tokens or sample count")
     r, c = summarize(reference), summarize(candidate)
     ratios = {batch: c["perf"][batch]["tps"] / v["tps"] for batch, v in r["perf"].items()}
     return dict(

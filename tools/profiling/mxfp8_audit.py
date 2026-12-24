@@ -1,4 +1,4 @@
-"""Worker-side consistency checks for a single-card Qwen3-8B comparison."""
+"""Worker-side consistency checks for a dense Qwen3-8B comparison."""
 
 import hashlib
 import json
@@ -39,11 +39,11 @@ class MxAudit:
         del self.original_execute
         return self.batch_steps
 
-    def mx_inspect(self):
+    def mx_inspect(self, tp=1):
         import torch
 
-        if torch.npu.device_count() != 1:
-            raise RuntimeError("Expose one NPU per run")
+        if torch.npu.device_count() != tp or self.vllm_config.parallel_config.tensor_parallel_size != tp:
+            raise RuntimeError("Expose exactly the configured tensor parallel group")
         manager = self.model_runner.cudagraph_manager
         captured = manager.captured_token_counts() if manager is not None else []
         model = self.model_runner.model
@@ -83,7 +83,8 @@ class MxAudit:
             dict(
                 rows=rows,
                 captured=captured,
-                device=torch.npu.get_device_name(0),
+                rank=self.rank,
+                device=torch.npu.get_device_name(torch.npu.current_device()),
                 total=sum(p.nbytes for p in model.parameters()),
                 graph_mode=str(self.vllm_config.compilation_config.cudagraph_mode),
             )
