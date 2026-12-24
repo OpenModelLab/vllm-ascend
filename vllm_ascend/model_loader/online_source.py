@@ -67,9 +67,12 @@ def ordered_weights(
     quantized: set[str] = set()
     fp32: set[str] = set()
     if config.model_type == "glm5_next":
-        from .glm5_source import glm5_shapes
+        from .glm5_source import glm5_fp8_shapes, glm5_shapes
 
-        shapes, fp32 = glm5_shapes(config)
+        if getattr(config, "quantization_config", None):
+            shapes, fp32, quantized = glm5_fp8_shapes(config)
+        else:
+            shapes, fp32 = glm5_shapes(config)
     elif config.model_type == "qwen3_5_moe":
         from .qwen35_source import qwen35_fp8_shapes, qwen35_shapes
 
@@ -109,10 +112,10 @@ def ordered_weights(
                 raise ValueError(f"{name}: checkpoint index points to the wrong shard")
             view = handles[owners[name]].get_slice(name)
             types = ("BF16", "F16")
-            if config.model_type == "glm5_next":
-                types = ("F32",) if name in fp32 else ("BF16",)
-            elif name in quantized:
+            if name in quantized:
                 types = ("F8_E4M3",)
+            elif config.model_type == "glm5_next":
+                types = ("F32",) if name in fp32 or name.endswith(".weight_scale_inv") else ("BF16",)
             elif name.endswith(".weight_scale_inv"):
                 types = ("BF16", "F32")
             elif name.endswith((".linear_attn.A_log", ".linear_attn.norm.weight")):

@@ -34,7 +34,7 @@ class AscendOnlineLoader(DefaultModelLoader):
         if getattr(config, "model_type", None) not in ("qwen3_5_moe", "glm5_next"):
             config = model_config.hf_text_config
         block_source = (
-            config.model_type == "qwen3_5_moe"
+            config.model_type in ("qwen3_5_moe", "glm5_next")
             and model_config.quantization == "fp8"
             and getattr(config, "quantization_config", None)
             and getattr(model_config, "quantization_config", None) is not None

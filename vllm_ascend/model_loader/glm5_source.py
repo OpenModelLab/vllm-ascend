@@ -81,13 +81,12 @@ def _vision(c):
     return shapes
 
 
-def glm5_shapes(config) -> tuple[Shapes, set[str]]:
+def _glm5_layout(config) -> tuple[Shapes, set[str]]:
     """Keep the 3*E matrices of each routed layer adjacent, even if the index is interleaved."""
     c = config.text_config
     n, h = c.num_hidden_layers, c.hidden_size
     if (
         c.model_type != "glm5_next_text"
-        or getattr(config, "quantization_config", None)
         or getattr(c, "quantization_config", None)
         or not c.mhc
         or c.attention_bias
@@ -99,7 +98,7 @@ def glm5_shapes(config) -> tuple[Shapes, set[str]]:
         or not c.n_shared_experts
         or not c.n_routed_experts
     ):
-        raise ValueError("Unsupported GLM-5.3-Flash layout, expected BF16 with NoPE, mHC and KPool")
+        raise ValueError("Unsupported GLM-5.3-Flash layout, expected NoPE, mHC and KPool")
     e, m = c.n_routed_experts, c.moe_intermediate_size
     root = "model.language_model."
     shapes = {root + "embed_tokens.weight": (c.vocab_size, h)}
@@ -138,3 +137,75 @@ def glm5_shapes(config) -> tuple[Shapes, set[str]]:
     shapes["lm_head.weight"] = (c.vocab_size, h)
     shapes.update({"model.visual." + k: v for k, v in _vision(config.vision_config).items()})
     return experts | shapes, fp32
+
+
+def glm5_shapes(config) -> tuple[Shapes, set[str]]:
+    if getattr(config, "quantization_config", None):
+        raise ValueError("Unsupported GLM BF16 layout with quantization metadata")
+    return _glm5_layout(config)
+
+
+def glm5_fp8_shapes(config) -> tuple[Shapes, set[str], set[str]]:
+    """Derive the GLM-5.3-Flash FP8 pairs independently of the shard index."""
+    recipe = config.quantization_config
+    if (
+        not isinstance(recipe, dict)
+        or recipe.get("quant_method") != "fp8"
+        or recipe.get("activation_scheme") != "dynamic"
+        or recipe.get("fmt") != "e4m3"
+        or recipe.get("weight_block_size") != [128, 128]
+        or recipe.get("weight_per_tensor")
+        or recipe.get("act_per_tensor")
+    ):
+        raise ValueError("Expected GLM-5.3-Flash dynamic E4M3 block FP8 with 128x128 weights")
+    ignore = recipe.get("modules_to_not_convert")
+    if not isinstance(ignore, list) or not all(isinstance(k, str) for k in ignore):
+        raise ValueError("Expected GLM FP8 checkpoint exclusions")
+    raw, fp32 = _glm5_layout(config)
+    shapes: Shapes = {}
+    paired = set()
+    excluded = set()
+    # The release lists flat projection names and extra fused runtime aliases.
+    aliases = {
+        "attn_mha",
+        "attn_mqa",
+        "dt_bias",
+        "hyper_connection",
+        "mapping_proj",
+        "model.visual",
+        "router",
+        "visual",
+        "weights_proj",
+    }
+    for i, kind in enumerate(config.text_config.layer_types):
+        if kind == "linear_attention":
+            aliases.update(f"model.layers.{i}.self_attn.{name}" for name in ("qkv_proj", "fused_qkvbfg_a_proj"))
+    for key, dims in raw.items():
+        shapes[key] = dims
+        name = key.removeprefix("model.").replace("language_model.", "model.", 1).removesuffix(".weight")
+        # Dense, shared and routed MLPs, and four NoPE attention projections.
+        # An o_proj in linear attention is floating-point.
+        mlp = (
+            name.startswith("model.layers.")
+            and ".mlp." in name
+            and name.endswith((".gate_proj", ".up_proj", ".down_proj"))
+        )
+        attention = (
+            name.endswith(
+                (".self_attn.q_a_proj", ".self_attn.kv_a_proj_with_mqa", ".self_attn.q_b_proj", ".self_attn.o_proj")
+            )
+            and key.rsplit(".", 2)[0] + ".q_a_proj.weight" in raw
+        )
+        if not (mlp or attention):
+            excluded.add(name)
+            continue
+        n, k = dims
+        paired.add(key)
+        shapes[key + "_scale_inv"] = ((n + 127) // 128, (k + 127) // 128)
+    skipped = set(ignore)
+    if excluded - skipped or skipped - excluded - aliases:
+        raise ValueError(
+            f"GLM FP8 exclusions: missing {sorted(excluded - skipped)[:3]}, "
+            f"unexpected {sorted(skipped - excluded - aliases)[:3]}"
+        )
+    return shapes, fp32, paired

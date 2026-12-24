@@ -6,7 +6,7 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
-from vllm_ascend.model_loader.glm5_source import glm5_shapes
+from vllm_ascend.model_loader.glm5_source import glm5_fp8_shapes, glm5_shapes
 from vllm_ascend.model_loader.online_source import ordered_weights
 
 
@@ -57,18 +57,26 @@ def config():
     )
 
 
-def write(root, c, *, missing=None, malformed=None):
-    shapes, full = glm5_shapes(c)
+def write(root, c, *, missing=None, malformed=None, wrong_shape=None):
+    quantized = set()
+    if getattr(c, "quantization_config", None):
+        shapes, full, quantized = glm5_fp8_shapes(c)
+    else:
+        shapes, full = glm5_shapes(c)
     groups = [{}, {}]
     index = {}
     for i, (name, shape) in enumerate(reversed(list(shapes.items()))):
         if name == missing:
             continue
-        dtype = torch.float32 if name in full else torch.bfloat16
+        dtype = torch.float32 if name in full or name.endswith("_scale_inv") else torch.bfloat16
+        if name in quantized:
+            dtype = torch.float8_e4m3fn
+        if name == wrong_shape:
+            shape = (2, 1)
         if name == malformed:
             dtype = torch.bfloat16 if dtype == torch.float32 else torch.float32
         index[name] = f"{i % 2}.safetensors"
-        groups[i % 2][name] = torch.full(shape, i, dtype=dtype)
+        groups[i % 2][name] = torch.full(shape, i, dtype=torch.float32).to(dtype)
     (root / "model.safetensors.index.json").write_text(json.dumps({"weight_map": index}))
     for i, group in enumerate(groups):
         save_file(group, root / f"{i}.safetensors")
@@ -136,3 +144,118 @@ def test_unsupported_variants(key, value):
     setattr(c.text_config, key, value)
     with pytest.raises(ValueError, match="Unsupported GLM"):
         glm5_shapes(c)
+
+
+def fp8_config():
+    c = config()
+    shapes, _ = glm5_shapes(c)
+    # Build the expected projection set independently of configuration exclusions.
+    paired = set()
+    for i in range(4):
+        stem = f"model.language_model.layers.{i}."
+        modules = ["mlp"] if i == 0 else ["mlp.shared_experts", "mlp.experts.0", "mlp.experts.1"]
+        for module in modules:
+            for proj in ("gate", "up", "down"):
+                paired.add(f"{stem}{module}.{proj}_proj.weight")
+        if i > 0:
+            for proj in ("q_a_proj", "q_b_proj", "kv_a_proj_with_mqa", "o_proj"):
+                paired.add(stem + "self_attn." + proj + ".weight")
+    assert paired <= shapes.keys()
+    skipped = [
+        k.replace("model.language_model.", "model.").removesuffix(".weight")
+        if not k.startswith("model.visual.")
+        else k[6:].removesuffix(".weight")
+        for k in shapes
+        if k not in paired
+    ]
+    c.quantization_config = dict(
+        quant_method="fp8",
+        fmt="e4m3",
+        activation_scheme="dynamic",
+        weight_block_size=[128, 128],
+        modules_to_not_convert=skipped + ["visual", "weights_proj", "model.layers.0.self_attn.fused_qkvbfg_a_proj"],
+    )
+    return c, paired
+
+
+def test_glm_block_order(tmp_path):
+    from vllm.config.load import LoadConfig
+
+    from vllm_ascend.model_loader.online_loader import AscendOnlineLoader
+
+    c, paired = fp8_config()
+    write(tmp_path, c)
+    cfg = SimpleNamespace(model=str(tmp_path), quantization="fp8", hf_config=c, quantization_config={"linear": "mxfp8"})
+    loader = AscendOnlineLoader(LoadConfig(load_format="ascend_online"))
+    stream = list(loader.get_all_weights(cfg, SimpleNamespace()))
+    assert {k for k, v in stream if v.dtype == torch.float8_e4m3fn} == paired
+    for i, (name, t) in enumerate(stream):
+        if name in paired:
+            scale, s = stream[i + 1]
+            assert scale == name + "_scale_inv"
+            assert s.dtype == torch.float32 and s.shape == (1, 1)
+    assert dict(stream)["model.language_model.layers.0.self_attn.o_proj.weight"].dtype == torch.bfloat16
+    cfg.quantization_config = None
+    with pytest.raises(ValueError, match="online model"):
+        next(loader.get_all_weights(cfg, SimpleNamespace()))
+
+
+@pytest.mark.parametrize(
+    "fault", ["missing_scale", "missing_pair", "scale_dtype", "scale_shape", "weight_dtype", "wrong_shard"]
+)
+def test_glm_fp8_preflight(tmp_path, fault):
+    c, _ = fp8_config()
+    key = "model.language_model.layers.3.mlp.experts.1.down_proj.weight"
+    scale = key + "_scale_inv"
+    write(
+        tmp_path,
+        c,
+        malformed=scale if fault == "scale_dtype" else key if fault == "weight_dtype" else None,
+        wrong_shape=scale if fault == "scale_shape" else None,
+    )
+    index = tmp_path / "model.safetensors.index.json"
+    meta = json.loads(index.read_text())
+    mapping = meta["weight_map"]
+    if fault.startswith("missing"):
+        del mapping[scale]
+        if fault == "missing_pair":
+            del mapping[key]
+    if fault == "wrong_shard":
+        mapping[scale] = mapping[key]
+    index.write_text(json.dumps(meta))
+    called = []
+    with pytest.raises(ValueError, match="missing|wrong shard|expected"):
+        next(ordered_weights(tmp_path, c, prefetch=called.append))
+    assert not called
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("fmt", "e5m2"),
+        ("activation_scheme", "static"),
+        ("quant_method", "mxfp8"),
+        ("weight_block_size", [64, 128]),
+        ("weight_per_tensor", True),
+        ("act_per_tensor", True),
+        ("modules_to_not_convert", ["model.layers.*"]),
+        ("modules_to_not_convert", None),
+    ],
+)
+def test_reject_bad_glm_fp8_recipe(field, value):
+    c, _ = fp8_config()
+    c.quantization_config[field] = value
+    with pytest.raises(ValueError, match="GLM"):
+        glm5_fp8_shapes(c)
+
+
+def test_glm_fp8_exclusion_contract():
+    c, _ = fp8_config()
+    ignored = c.quantization_config["modules_to_not_convert"]
+    ignored.remove("model.layers.0.self_attn.o_proj")
+    with pytest.raises(ValueError, match="missing"):
+        glm5_fp8_shapes(c)
+    ignored.append("model.layers.0.self_attn.o_proj")
+    ignored.append("model.layers.1.self_attn.o_proj")
+    with pytest.raises(ValueError, match="unexpected"):
+        glm5_fp8_shapes(c)
