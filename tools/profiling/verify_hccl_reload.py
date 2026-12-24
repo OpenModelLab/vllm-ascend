@@ -417,7 +417,7 @@ def validate_profile(profiles, tp, expected_bytes):
             raise ValueError("invalid phase duration")
 
 
-def build_rollout(args):
+def build_rollout(args, *, worker_extension_cls="tools.profiling.verify_hccl_reload.HcclAudit"):
     from vllm import LLM
 
     moe = getattr(args, "qwen35_moe", False)
@@ -431,7 +431,7 @@ def build_rollout(args):
         language_model_only=moe,
         weight_transfer_config={"backend": "hccl"},
         additional_config={"rl_config": {"enabled": True}},
-        worker_extension_cls="tools.profiling.verify_hccl_reload.HcclAudit",
+        worker_extension_cls=worker_extension_cls,
         enforce_eager=args.eager,
         compilation_config={}
         if args.eager
