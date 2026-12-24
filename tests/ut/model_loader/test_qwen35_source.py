@@ -93,6 +93,14 @@ class TestQwen35Source(TestBase):
         stream = dict(ordered_weights(self.root, self.cfg))
         self.assertEqual(stream[self.first + "linear_attn.A_log"].dtype, torch.float32)
         names = list(stream)
+        self.assertEqual(
+            names[:4],
+            [
+                prefix + "mlp.experts." + field
+                for prefix in (self.first, self.second)
+                for field in ("gate_up_proj", "down_proj")
+            ],
+        )
         for prefix, parts in (
             (self.experts, ["gate_up_proj", "down_proj"]),
             (

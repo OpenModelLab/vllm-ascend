@@ -101,10 +101,16 @@ def qwen35_shapes(config) -> Shapes:
     ):
         raise ValueError("Unsupported Qwen3.5 MoE checkpoint layout")
     h = c.hidden_size
+    # Do not leave a 1.5 GiB BF16 expert pair until after all the smaller
+    # projections have become resident. Process each pair together, before
+    # the linears. Only reorder metadata, never retain a tensor here.
+    experts: Shapes = {}
     shapes = {"model.language_model.embed_tokens.weight": (c.vocab_size, h)}
     for i, kind in enumerate(c.layer_types):
         prefix = f"model.language_model.layers.{i}."
-        shapes.update({prefix + name: shape for name, shape in _layer(c, kind, stacked=True).items()})
+        for name, shape in _layer(c, kind, stacked=True).items():
+            group = experts if name.startswith("mlp.experts.") else shapes
+            group[prefix + name] = shape
     shapes["model.language_model.norm.weight"] = (h,)
     if not c.tie_word_embeddings:
         shapes["lm_head.weight"] = (c.vocab_size, h)
@@ -117,4 +123,4 @@ def qwen35_shapes(config) -> Shapes:
             prefix = f"mtp.layers.{i}."
             shapes.update({prefix + name: shape for name, shape in _layer(c, "full_attention", stacked=False).items()})
         shapes["mtp.norm.weight"] = (h,)
-    return shapes
+    return experts | shapes
