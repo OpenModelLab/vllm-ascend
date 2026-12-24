@@ -28,11 +28,11 @@ from tools.profiling.verify_async_mxfp8 import (
     rejected,
     request,
 )
-from tools.profiling.verify_hccl_reload import Rejected
+from tools.profiling.verify_hccl_reload import Rejected, validate_profile
 
 # Use the same temperature for sampling and the two-action policy loss.
 # With temperature 1, later steps can saturate and yield identical MXFP8 probes.
-TEMPERATURE = 4.0
+TEMPERATURE = 2.0
 
 
 def examples(step):
@@ -83,7 +83,18 @@ class Trainer:
             .to("npu:2")
             .train()
         )
-        self.optim = torch.optim.SGD(self.model.parameters(), lr=0.05, foreach=False)
+        # Exercise scale changes on both TP shards even when a nearly certain
+        # action yields a tiny gradient. Limit L2 regularization to one matrix.
+        target = self.model.model.layers[0].mlp.down_proj.weight
+        self.target = target
+        self.optim = torch.optim.SGD(
+            [
+                {"params": [target], "weight_decay": 0.5},
+                {"params": [p for p in self.model.parameters() if p is not target]},
+            ],
+            lr=0.015625,
+            foreach=False,
+        )
         self.tokenizer = AutoTokenizer.from_pretrained(root, local_files_only=True)
         choices = [self.tokenizer.encode(t, add_special_tokens=False) for t in ("A", "B")]
         if any(len(t) != 1 for t in choices) or choices[0] == choices[1]:
@@ -94,6 +105,7 @@ class Trainer:
     def advance(self, step, batch, path):
         import torch
 
+        start = perf_counter()
         self.optim.zero_grad(set_to_none=True)
         losses = []
         for text, sample in zip(examples(step), batch, strict=True):
@@ -108,9 +120,12 @@ class Trainer:
         norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0, foreach=False, error_if_nonfinite=True)
         if not norm.item() > 0:
             raise ValueError("no policy gradient")
+        if self.target.grad is None:
+            raise ValueError("target projection received no gradient")
         self.optim.step()
         self.optim.zero_grad(set_to_none=True)
         torch.npu.synchronize()
+        self.optimizer_seconds = perf_counter() - start
         # Hold an immutable checkpoint before the sender enumerates live parameters.
         path.mkdir()
         for name in (
@@ -135,7 +150,7 @@ class Trainer:
             self.session = None
             self.client.shutdown_weight_transfer_engine()
 
-    def send(self, bridge, fault):
+    def send(self, bridge, fault, profile=False):
         import torch
         from vllm.distributed.weight_transfer.base import ModuleSource
         from vllm.distributed.weight_transfer.clients import LLMWeightSyncClient
@@ -178,6 +193,8 @@ class Trainer:
             )
             self.session = HCCLTrainerWeightTransferEngine.trainer_init(info, client=self.client, source=self.source)
         self.client.llm = bridge
+        if profile:
+            bridge.collective_rpc("start_reload_profile")
         before = bridge.collective_rpc("reset_update_peak")
         start = perf_counter()
         try:
@@ -191,6 +208,9 @@ class Trainer:
             raise ValueError("incomplete policy committed")
         elapsed = perf_counter() - start
         memory = bridge.collective_rpc("update_memory")
+        if profile:
+            self.profiles = bridge.collective_rpc("stop_reload_profile")
+            validate_profile(self.profiles, 2, self.source.total)
         return dict(
             tensors=self.source.sent,
             nbytes=self.source.total,
@@ -256,19 +276,55 @@ async def snapshot(engine, step, generation):
     )
 
 
+def round_timing(clock, optimizer):
+    """All timestamps are from the parent process monotonic clock."""
+    return dict(
+        actions=clock["sampled"] - clock["begin"],
+        optimizer=optimizer,
+        staging=clock["streams"] - clock["sampled"] - optimizer,
+        stream_start=clock["pause"] - clock["streams"],
+        drain=clock["drained"] - clock["pause"],
+        paused_after_drain=clock["resumed"] - clock["drained"],
+        pause=clock["resumed"] - clock["pause"],
+        total=clock["resumed"] - clock["begin"],
+    )
+
+
+def check_timing(row):
+    u = row["update"]
+    validate_profile(row["profiles"], 2, u["nbytes"])
+    t = row["timing"]
+    if not all(0 < d < math.inf for d in t.values()):
+        raise ValueError("invalid duration")
+    if not math.isclose(t["drain"] + t["paused_after_drain"], t["pause"]):
+        raise ValueError("inconsistent pause")
+    expected = sum(t[k] for k in ("actions", "optimizer", "staging", "stream_start", "pause"))
+    if (
+        not math.isclose(t["total"], expected)
+        or u["seconds"] > t["paused_after_drain"]
+        or t["stream_start"] + t["drain"] > row["drain_window"]
+        or t["stream_start"] + t["pause"] > row["window"]
+    ):
+        raise ValueError("inconsistent round timing")
+
+
 async def train(engine, args, stack, root):
     loop = asyncio.get_running_loop()
     cards = os.environ["ASCEND_RT_VISIBLE_DEVICES"].split(",")
     report = dict(cards=cards, steps=args.steps, changes=[], rounds=[await snapshot(engine, 0, 0)], cold=[])
+    report["profile"] = args.profile
     with ThreadPoolExecutor(max_workers=1) as pool:
         trainer = await loop.run_in_executor(pool, Trainer, args.model, stack)
         try:
             for step in range(1, args.steps + 1):
                 old, new = f"policy-{step - 1}", f"policy-{step}"
+                clock = {"begin": perf_counter()}
                 batch = await rollout(engine, old, step, trainer.choices)
+                clock["sampled"] = perf_counter()
                 training = await loop.run_in_executor(pool, trainer.advance, step, batch, root / new)
                 start = perf_counter()
-                row = await drain(engine, old, new)
+                clock["streams"] = start
+                row = await drain(engine, old, new, clock=clock if args.profile else None)
                 row["training"] = training
                 row["drain_window"] = perf_counter() - start
                 if step == 2:
@@ -280,15 +336,20 @@ async def train(engine, args, stack, root):
                     row["retries"].extend(bad.checked)
                     row["retries"].append(await rejected(engine, "failed-" + new))
                 bridge = HcclBridge(engine, new)
-                row["update"] = await loop.run_in_executor(pool, trainer.send, bridge, False)
+                row["update"] = await loop.run_in_executor(pool, trainer.send, bridge, False, args.profile)
                 row["retries"].extend(bridge.checked)
                 if await engine.get_weight_version() != new:
                     raise ValueError("new version not published")
                 row["retries"].append(await rejected(engine, "published-" + new))
                 await engine.resume_generation()
+                clock["resumed"] = perf_counter()
                 if await engine.is_paused():
                     raise ValueError("resume failed")
                 row["window"] = perf_counter() - start
+                if args.profile:
+                    row["profiles"] = trainer.profiles
+                    row["timing"] = round_timing(clock, trainer.optimizer_seconds)
+                    print("TIMING", new, row["timing"], flush=True)
                 print("TRANSFER", new, row["update"], flush=True)
                 report["changes"].append(row)
                 report["rounds"].append(await snapshot(engine, step, step))
@@ -298,8 +359,10 @@ async def train(engine, args, stack, root):
 
 
 async def run(args, stack, root):
-    from vllm import AsyncEngineArgs
+    from vllm import AsyncEngineArgs, SamplingParams
     from vllm.v1.engine.async_llm import AsyncLLM
+
+    SamplingParams(temperature=TEMPERATURE, max_tokens=1)
 
     class Engine(ShutdownOnce, AsyncLLM):
         pass
@@ -390,6 +453,11 @@ def validate(report):
                 or not s["ids"]
             ):
                 raise ValueError("stale policy or incorrect reward")
+        profile = report.get("profile", False)
+        if ("profiles" in change) != profile or ("timing" in change) != profile:
+            raise ValueError("incomplete profiling")
+        if profile:
+            check_timing(change)
         check_drain(change, old)
         expected = ["draining-" + new, "drained-" + new]
         if ("fault" in change) != (step == 2) or change["trace_ranks"] != 2:
@@ -483,7 +551,11 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("model", type=Path)
     p.add_argument("output", type=Path)
+    p.add_argument("--profile", action="store_true", help="Time the live round and trace each successful HCCL update")
     group = p.add_mutually_exclusive_group()
     group.add_argument("--steps", type=int, choices=range(3, 9), default=3)
     group.add_argument("--cold", type=int, choices=range(1, 9))
-    main(p.parse_args())
+    args = p.parse_args()
+    if args.cold and args.profile:
+        p.error("--profile needs live training")
+    main(args)

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import pytest
 
-from tools.profiling.verify_async_train import check_devices, digest, validate
+from tools.profiling.verify_async_train import check_devices, digest, round_timing, validate
 
 
 def snapshot(step, generation):
@@ -48,7 +48,7 @@ def example():
                 drained=[dict(name=name, version=old, tokens=96, spans=[[old, 0, 96]]) for name in names],
                 training=dict(
                     step=i,
-                    temperature=4.0,
+                    temperature=2.0,
                     loss=0.3,
                     norm=1.1,
                     samples=[dict(action=k, reward=1, spans=[[old, 0, 1]], ids=[i, k]) for k in (0, 1)],
@@ -146,3 +146,60 @@ def test_device_order():
     for bad in ("4,5,2", "0,0,3", "-1,0,1", "1,2"):
         with pytest.raises(ValueError):
             check_devices(bad, False)
+
+
+def profiled():
+    data = example()
+    data["profile"] = True
+    for row in data["changes"]:
+        row["profiles"] = [
+            dict(
+                received=row["update"]["nbytes"],
+                broadcast={"calls": 120, "ms": 7.0},
+                quantize={"calls": 144, "ms": 2.0},
+                layout={"calls": 144, "ms": 1.0},
+                sync_calls=1,
+                sync_ms=8.0,
+            )
+            for _ in (0, 1)
+        ]
+        clock = dict(begin=0.0, sampled=0.2, streams=2.0, pause=2.1, drained=2.4, resumed=4.6)
+        row["timing"] = round_timing(clock, 0.7)
+    return data
+
+
+def test_profiled_steps():
+    report = profiled()
+    validate(report)
+    t = report["changes"][0]["timing"]
+    assert t["staging"] == pytest.approx(1.1)
+    assert t["pause"] == pytest.approx(2.5)
+    assert t["drain"] == pytest.approx(0.3)
+    assert t["paused_after_drain"] == pytest.approx(2.2)
+    assert t["total"] == pytest.approx(4.6)
+
+
+@pytest.mark.parametrize(
+    "path,value",
+    [
+        (("profiles",), []),
+        (("profiles", 1, "quantize", "calls"), 143),
+        (("profiles", 0, "layout", "calls"), 0),
+        (("profiles", 1, "received"), 16_381_470_719),
+        (("profiles", 0, "broadcast", "ms"), float("nan")),
+        (("timing", "actions"), -1),
+        (("timing", "pause"), 0.3),
+        (("timing", "total"), 4.1),
+        (("window",), 2.3),
+        (("drain_window",), 0.2),
+        (("update", "seconds"), 2.4),
+    ],
+)
+def test_profile_rejects_inconsistent_measurements(path, value):
+    data = profiled()
+    item = data["changes"][1]
+    for key in path[:-1]:
+        item = item[key]
+    item[path[-1]] = value
+    with pytest.raises(ValueError):
+        validate(data)

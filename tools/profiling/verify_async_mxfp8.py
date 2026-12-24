@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from time import perf_counter
 
 from tools.profiling.reload_qwen3_mxfp8 import send
 
@@ -119,7 +120,7 @@ class Bridge:
         return result
 
 
-async def drain(engine, old, new):
+async def drain(engine, old, new, *, clock=None):
     progress = {}
     names = [f"stream-{old}-{i}" for i in (0, 1)]
     await engine.collective_rpc("mx_trace_start")
@@ -139,6 +140,8 @@ async def drain(engine, old, new):
         started = dict(progress)
         if any(n <= 0 or n >= 96 for n in started.values()):
             raise ValueError("two streams must be running before pause")
+        if clock is not None:
+            clock["pause"] = perf_counter()
         pause = asyncio.create_task(engine.pause_generation(mode="wait", clear_cache=True))
         try:
             async with asyncio.timeout(30):
@@ -153,6 +156,8 @@ async def drain(engine, old, new):
                 raise ValueError("missed in-flight rejection window")
         finally:
             await pause
+        if clock is not None:
+            clock["drained"] = perf_counter()
         drained = await asyncio.gather(*tasks)
     finally:
         for task in tasks:
