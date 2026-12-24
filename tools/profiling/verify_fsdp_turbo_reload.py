@@ -304,6 +304,12 @@ def worker(rank, args, port, ready):
     import torch.distributed as dist
     import torch_npu  # noqa: F401
 
+    # Make all training devices visible to the shared host's scheduler before
+    # the slow rollout load. The inference engine uses its own spawned process.
+    device = torch.device("npu", args.tp + rank)
+    torch.npu.set_device(device)
+    torch.npu.init()
+    print("TRAINER_DEVICE", rank, device, flush=True)
     report = dict(transfers=[], rounds=[])
     with ExitStack() as stack:
         llm = None
@@ -315,7 +321,7 @@ def worker(rank, args, port, ready):
                 ready.set()
             elif not ready.wait(timeout=720):
                 raise TimeoutError("rollout startup did not finish")
-            device = torch.device("npu", args.tp + rank)
+
             torch.npu.set_device(device)
             torch.manual_seed(42)
             dist.init_process_group(
