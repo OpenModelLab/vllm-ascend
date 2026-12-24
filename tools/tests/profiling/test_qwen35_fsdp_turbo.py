@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+import math
+
 import pytest
 
 from tools.profiling.eval_qwen35_mxfp8 import expected_shapes
@@ -171,3 +173,54 @@ def test_only_routed_experts_have_decay():
     names[0] = "lm_head.weight"
     with pytest.raises(ValueError, match="routed"):
         optimizer_groups(module)
+
+
+def parallel_workers(ep):
+    n, k = (128, 512) if ep else (256, 256)
+    out = []
+    for rank in range(2):
+        ids = list(range(n * rank, n * (rank + 1))) if ep else list(range(256))
+        tensors = {
+            "w13_weight": [n, 2048, 2 * k],
+            "w2_weight": [n, k, 2048],
+            "w13_weight_scale": [n, 32, 2 * k, 2],
+            "w2_weight_scale": [n, k // 64, 2048, 2],
+        }
+        methods = {"AscendOnlineLinearMethod": 190, "AscendOnlineFusedMoEMethod": 40}
+        rows = {}
+        for i in range(40):
+            attrs = {
+                key: [shape[:], "torch.uint8" if key.endswith("_scale") else "torch.float8_e4m3fn", math.prod(shape)]
+                for key, shape in tensors.items()
+            }
+            rows[f"language_model.model.layers.{i}.mlp.experts.routed_experts"] = dict(
+                ids=ids[:],
+                tp_rank=0 if ep else rank,
+                ep_rank=rank if ep else 0,
+                attrs=attrs,
+                method="AscendOnlineFusedMoEMethod",
+            )
+        out.append(dict(rank=rank, device=rank, experts=dict(methods=methods, rows=rows)))
+    return out
+
+
+@pytest.mark.parametrize("ep", [True, False])
+def test_parallel_expert_layout(ep):
+    from tools.profiling.qwen35_fsdp_turbo import validate_parallel
+
+    workers = parallel_workers(ep)
+    validate_parallel(workers, ep)
+    workers[1]["device"] = 0
+    with pytest.raises(ValueError, match="two-rank"):
+        validate_parallel(workers, ep)
+    workers[1]["device"] = 1
+    layer = workers[1]["experts"]["rows"]["language_model.model.layers.39.mlp.experts.routed_experts"]
+    layer["attrs"]["w2_weight_scale"][0][1] += 1
+    with pytest.raises(ValueError, match="w2_weight_scale"):
+        validate_parallel(workers, ep)
+    layer["attrs"]["w2_weight_scale"][0][1] -= 1
+    layer["ids"][-1] = 0
+    with pytest.raises(ValueError, match="expert"):
+        validate_parallel(workers, ep)
+    with pytest.raises(ValueError):
+        validate_parallel(parallel_workers(ep), not ep)

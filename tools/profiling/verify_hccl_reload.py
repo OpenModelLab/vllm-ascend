@@ -102,9 +102,17 @@ class HcclAudit(ReloadAudit):
 
     def inspect_rank(self):
         import torch
-        from vllm.distributed import get_tensor_model_parallel_rank
+        from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
 
         data = json.loads(self.snapshot_revision())
+        if (
+            get_tensor_model_parallel_world_size() == 2
+            and self.vllm_config.model_config.hf_config.model_type == "qwen3_5_moe"
+        ):
+            from tools.profiling.verify_qwen35_mxfp8_moe import ExpertAudit
+
+            audit = json.loads(ExpertAudit.inspect_experts(self))
+            data["experts"] = {key: audit[key] for key in ("methods", "rows")}
         data.update(
             graph_mode=str(self.vllm_config.compilation_config.cudagraph_mode),
             rank=get_tensor_model_parallel_rank(),
@@ -395,6 +403,7 @@ def build_rollout(args):
         dtype="bfloat16",
         seed=42,
         tensor_parallel_size=args.tp,
+        enable_expert_parallel=getattr(args, "ep", False),
         quantization_config={"linear": "mxfp8", "moe": "mxfp8", "ignore": ["visual.*"]} if moe else {"linear": "mxfp8"},
         language_model_only=moe,
         weight_transfer_config={"backend": "hccl"},
@@ -422,7 +431,7 @@ def run(args):
     llm = build_rollout(args)
     try:
         initial = capture(llm, "A" if args.revision else "B", args.tp, args.eager)
-        report = dict(cards=cards, tp=args.tp, rounds=[initial], eager=args.eager)
+        report = dict(cards=cards, tp=args.tp, rounds=[initial], eager=args.eager, ep=args.ep)
         if args.revision:
             reference = json.loads(args.reference.read_text())
             if (
@@ -454,6 +463,7 @@ if __name__ == "__main__":
     p.add_argument("--unpacked", action="store_true")
     p.add_argument("--faults", action="store_true")
     p.add_argument("--fault-after", type=int, default=0, help="Complete this many updates before injecting faults")
+    p.add_argument("--ep", action="store_true", help="Shard the Qwen3.5 experts across both rollout ranks")
     p.add_argument("--qwen35-moe", action="store_true", help="Load a cold Qwen3.5-35B-A3B reference")
     p.add_argument("--eager", action="store_true")
     p.add_argument("--profile", action="store_true", help="Trace HCCL and MXFP8 phases using NPU events")
@@ -464,8 +474,10 @@ if __name__ == "__main__":
         or (not args.revision and (args.faults or args.profile or args.unpacked))
     ):
         p.error("fault injection needs a live run and a subsequent complete update")
-    if args.qwen35_moe and (args.revision or args.tp != 1):
-        p.error("Qwen3.5 only supports a TP1 cold reference here")
+    if args.ep and (not args.qwen35_moe or args.tp != 2):
+        p.error("expert parallel verification requires Qwen3.5 TP2")
+    if args.qwen35_moe and args.revision:
+        p.error("Qwen3.5 only supports a cold reference here")
     if bool(args.revision) != bool(args.reference) or args.cycles < 1:
         p.error("provide --revision and --reference together and a positive cycle count")
     report = run(args)

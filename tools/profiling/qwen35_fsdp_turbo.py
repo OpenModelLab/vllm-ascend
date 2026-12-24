@@ -155,3 +155,25 @@ def validate_change(a, b):
     for suffix in ("weight", "weight_scale"):
         if not any(".experts." in name and name.endswith(suffix) and value != b[name] for name, value in a.items()):
             raise ValueError(f"no changed expert {suffix}")
+
+
+def validate_parallel(workers, ep):
+    """Require each physical TP shard or disjoint EP partition on all 40 layers."""
+    from tools.profiling.verify_qwen35_mxfp8_moe import validate_rank
+
+    if [worker["rank"] for worker in workers] != [0, 1] or sorted(worker["device"] for worker in workers) != [0, 1]:
+        raise ValueError("incomplete two-rank rollout")
+    for rank, worker in enumerate(workers):
+        audit = worker["experts"]
+        validate_rank(dict(source="mixed", world=2, ep=ep), audit)
+        for name, row in audit["rows"].items():
+            if row["ep_rank" if ep else "tp_rank"] != rank:
+                raise ValueError(f"wrong parallel rank at {name}")
+            if not ep and row["ids"] != list(range(256)):
+                raise ValueError(f"wrong TP expert order at {name}")
+            if ep and len(row["ids"]) != 128:
+                raise ValueError(f"wrong EP shard size at {name}")
+    if ep:
+        for name, row in workers[0]["experts"]["rows"].items():
+            if sorted(row["ids"] + workers[1]["experts"]["rows"][name]["ids"]) != list(range(256)):
+                raise ValueError(f"missing or duplicate expert at {name}")

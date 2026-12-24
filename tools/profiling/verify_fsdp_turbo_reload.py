@@ -461,6 +461,8 @@ def worker(rank, args, port, ready):
             ]
             if args.qwen35_moe:
                 cmd.append("--qwen35-moe")
+            if args.ep:
+                cmd.append("--ep")
             if args.eager:
                 cmd.append("--eager")
             env = dict(os.environ, ASCEND_RT_VISIBLE_DEVICES=",".join(args.cards[: args.tp]))
@@ -478,6 +480,7 @@ def validate(report):
     is_moe = report.get("qwen35_moe", False)
     n, count, full_bytes = dimensions(is_moe)
     ranks = report["trainers"]
+    ep = report.get("ep", False)
     # Initial no-fault records predate the optional rejection test.
     reject = report.get("reject", False)
     if not reject and any("rejection" in r or "partial_count" in r for r in ranks):
@@ -497,6 +500,8 @@ def validate(report):
     cards = report["cards"]
     if tp not in (1, 2) or len(cards) != tp + n or len(set(map(int, cards))) != len(cards):
         raise ValueError("invalid device allocation")
+    if ep and (not is_moe or tp != 2):
+        raise ValueError("expected Qwen3.5 TP2 for EP")
     expected_mode = "NONE" if report["eager"] else "FULL_DECODE_ONLY"
     for revision, snap in [(0, cold), *enumerate(rounds)]:
         if (
@@ -505,6 +510,13 @@ def validate(report):
             or len(snap["outputs"]) != 4
         ):
             raise ValueError("missing inference coverage")
+        if is_moe and tp == 2:
+            moe.validate_parallel(snap["ranks"], ep)
+            if any(
+                w["experts"] != base["experts"] or w["constants"] != base["constants"]
+                for w, base in zip(snap["ranks"], cold["ranks"], strict=True)
+            ):
+                raise ValueError("expert layout or generated constants changed")
         for rank, worker in enumerate(snap["ranks"]):
             if (
                 worker["rank"] != rank
@@ -588,7 +600,12 @@ def run(args):
             mp.spawn(worker, args=(args, open_port(), ready), nprocs=n, join=True)
         trainers = [json.loads((args.temp / f"{i}.json").read_text()) for i in range(n)]
         cold = json.loads((args.temp / "cold.json").read_text())
-        if cold["cards"] != args.cards[: args.tp] or cold["eager"] != args.eager:
+        if (
+            cold["cards"] != args.cards[: args.tp]
+            or cold["eager"] != args.eager
+            or cold.get("ep", False) != args.ep
+            or cold["tp"] != args.tp
+        ):
             raise ValueError("cold launch mismatch")
         report = dict(
             trainers=trainers,
@@ -600,6 +617,7 @@ def run(args):
             cycles=args.cycles,
             reject=args.reject,
             qwen35_moe=args.qwen35_moe,
+            ep=args.ep,
         )
         validate(report)
         args.output.write_text(json.dumps(report, allow_nan=False))
@@ -616,8 +634,9 @@ if __name__ == "__main__":
         "--reject", action="store_true", help="Omit the head when returning to A, then retry all weights"
     )
     parser.add_argument(
-        "--qwen35-moe", action="store_true", help="Use Qwen3.5-35B-A3B, TP1 rollout and four FSDPTurbo ranks"
+        "--qwen35-moe", action="store_true", help="Use Qwen3.5-35B-A3B, TP1 or TP2 rollout and four FSDPTurbo ranks"
     )
+    parser.add_argument("--ep", action="store_true", help="Use expert parallelism on the two rollout ranks")
     parser.add_argument("--eager", action="store_true")
     args = parser.parse_args()
     args.cards = os.environ["ASCEND_RT_VISIBLE_DEVICES"].split(",")
@@ -626,7 +645,9 @@ if __name__ == "__main__":
         len(args.cards) != args.tp + n
         or sorted(set(map(int, args.cards))) != list(map(int, args.cards))
         or args.cycles < 1
-        or (args.qwen35_moe and args.tp != 1)
+        or (args.ep and (not args.qwen35_moe or args.tp != 2))
     ):
-        parser.error(f"expose rollout ranks then {n} trainers in ascending order, use positive cycles and TP1 for MoE")
+        parser.error(
+            f"expose rollout ranks then {n} trainers in ascending order, use positive cycles and Qwen3.5 TP2 for EP"
+        )
     run(args)
