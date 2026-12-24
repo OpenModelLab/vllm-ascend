@@ -155,3 +155,19 @@ def test_reference_owns_trimmed_rows_after_staging_reuse():
     window.zero_()
     assert torch.equal(first, data[:1])
     assert torch.equal(second, data + 16)
+
+
+def test_only_routed_experts_have_decay():
+    from types import SimpleNamespace
+
+    from tools.profiling.qwen35_fsdp_turbo import COUNT, optimizer_groups
+
+    names = [f"layers.{i}.mlp.experts.gate_up_proj" for i in range(80)]
+    names.extend(f"layers.{i}.mlp.shared_expert.weight" for i in range(COUNT - 80))
+    module = SimpleNamespace(named_parameters=lambda: zip(names, range(COUNT), strict=True))
+    routed, other = optimizer_groups(module)
+    assert routed == {"params": list(range(80)), "weight_decay": 0.1}
+    assert other == {"params": list(range(80, COUNT)), "weight_decay": 0.0}
+    names[0] = "lm_head.weight"
+    with pytest.raises(ValueError, match="routed"):
+        optimizer_groups(module)

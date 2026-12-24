@@ -1,6 +1,7 @@
 """Compare Qwen3-8B BF16 trainer updates with cold online MXFP8 loads under ACL Graph."""
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 from time import perf_counter
@@ -43,6 +44,27 @@ class ReloadAudit(MxAudit):
             key = (p.data_ptr(), str(p.dtype), tuple(p.shape), p.stride(), torch_npu.get_npu_format(p))
             ptrs[name] = key
             rows[name] = _digest(p)
+        # These modules are restored via the loader's no-weight fallback.
+        # Check generated constants separately from checkpoint parameters.
+        constants = {}
+        for prefix, module in model.named_modules():
+            kind = type(module).__name__
+            if kind not in ("AscendMRotaryEmbedding", "FusedMMInputNorm"):
+                continue
+            for key, buf in module.named_buffers(recurse=False):
+                name = f"{kind}.{prefix}.{key}"
+                if key not in module._non_persistent_buffers_set or buf.is_meta:
+                    raise ValueError(f"unexpected generated buffer {name}")
+                ptrs[name] = (buf.data_ptr(), str(buf.dtype), tuple(buf.shape), buf.stride(), str(buf.device))
+                constants[name] = (
+                    hashlib.sha256(buf.detach().contiguous().view(torch.uint8).numpy()).hexdigest()
+                    if buf.device.type == "cpu"
+                    else _digest(buf)
+                )
+        if not hasattr(self, "initial_constants"):
+            self.initial_constants = constants
+        elif constants != self.initial_constants:
+            raise RuntimeError("generated buffers changed during reload")
         if not hasattr(self, "initial_layout"):
             self.initial_layout = ptrs
         elif self.initial_layout != ptrs:
@@ -60,6 +82,7 @@ class ReloadAudit(MxAudit):
         return json.dumps(
             dict(
                 rows=rows,
+                constants=constants,
                 scales=scales,
                 allocated=torch.npu.memory_allocated(),
                 peak=torch.npu.max_memory_allocated(),

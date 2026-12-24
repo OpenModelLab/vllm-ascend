@@ -38,6 +38,17 @@ def local_shards(module, device):
     return shards
 
 
+def optimizer_groups(module):
+    # One clipped step changes expert bytes but can leave every E8M0
+    # exponent untouched. Exercise scale refresh via a real SGD L2 term.
+    routed, other = [], []
+    for name, param in module.named_parameters():
+        (routed if ".experts." in name else other).append(param)
+    if len(routed) != 80 or len(other) != COUNT - 80:
+        raise ValueError("invalid routed expert parameter group")
+    return [{"params": routed, "weight_decay": 0.1}, {"params": other, "weight_decay": 0.0}]
+
+
 def train(args, rank, device):
     import torch
     from fsdp_turbo.fsdp_turbo import FSDPTurbo
@@ -76,7 +87,7 @@ def train(args, rank, device):
         torch.npu.max_memory_allocated(),
         flush=True,
     )
-    optimizer = torch.optim.SGD(trainer.parameters(), lr=0.05, foreach=False)
+    optimizer = torch.optim.SGD(optimizer_groups(trainer.model), lr=0.05, foreach=False)
     prompts = [
         "Next after 41? A: 42. B: 40. Answer:",
         "Next after 17? A: 16. B: 18. Answer:",
@@ -106,6 +117,7 @@ def train(args, rank, device):
         local_bytes=sum(x.nbytes for x in shard_b.values()),
         params=len(shard_b),
         changed=sum(changed),
+        expert_weight_decay=optimizer.param_groups[0]["weight_decay"],
         experts_changed=sum(flag for k, flag in zip(shard_b, changed, strict=True) if ".experts." in k),
         empty=sum(x.numel() == 0 for x in shard_b.values()),
         peak=torch.npu.max_memory_allocated(),
