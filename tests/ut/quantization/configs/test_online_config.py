@@ -18,6 +18,40 @@ from vllm_ascend.quantization.methods.online.moe import AscendOnlineFusedMoEMeth
 
 
 class TestOnlineLinear(TestBase):
+    @patch("vllm_ascend.quantization.methods.online.linear.AscendW8A8MXFP8DynamicLinearMethod")
+    @patch("vllm.model_executor.layers.quantization.online.fp8.get_current_vllm_config")
+    def test_reload_repacks_into_original_graph_buffers(self, config, scheme):
+        from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
+
+        config.return_value.model_config.dtype = torch.bfloat16
+        scheme.return_value.group_size = 32
+        scheme.return_value.dynamic_mx_quant_scale_alg = 0
+        scheme.return_value.process_weights_after_loading.side_effect = lambda layer: (
+            AscendW8A8MXFP8DynamicLinearMethod.process_weights_after_loading(scheme.return_value, layer)
+        )
+        method = AscendOnlineLinearMethod()
+        layer = torch.nn.Module()
+        layer.prefix = "model.qkv_proj"
+        layer.skip_weight_nz_conversion = True
+        ptrs = None
+        for version in (1, 2, 1):
+            # Upstream resets its own flag and installs a fresh BF16 source.
+            layer._already_called_process_weights_after_loading = False
+            if hasattr(layer, "weight_scale"):
+                # restore_layer_on_meta removes generated kernel parameters.
+                del layer.weight_scale
+            layer.weight = torch.nn.Parameter(torch.ones(96, 64, dtype=torch.bfloat16), requires_grad=False)
+            q = torch.full((96, 64), version).to(torch.float8_e4m3fn)
+            s = torch.full((96, 2), 127 + version, dtype=torch.uint8)
+            with patch("vllm_ascend.quantization.methods.online.linear._mx_quantize", return_value=(q, s)):
+                method.process_weights_after_loading(layer)
+            current = (layer.weight.data_ptr(), layer.weight_scale.data_ptr())
+            if ptrs is None:
+                ptrs = current
+            self.assertEqual(current, ptrs)
+            torch.testing.assert_close(layer.weight.float(), q.T.float())
+            torch.testing.assert_close(layer.weight_scale, s.reshape(1, 96, 2))
+
     def test_dispatch(self):
         self.assertIs(get_quantization_config("online"), AscendOnlineQuantizationConfig)
         self.assertIs(get_quantization_config("mxfp8"), AscendModelOptMxFp8Config)

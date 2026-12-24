@@ -92,6 +92,10 @@ class AscendOnlineLinearMethod(OnlineLinearBase):
         # Rebind instead of reusing the larger BF16 storage. Preserve loader attributes.
         layer.weight.data = qweight
         replace_parameter(layer, "weight_scale", scale)
+        # The upstream layerwise loader replaces the source tensors but
+        # retains the scheme's attributes between rounds. These new tensors
+        # are in checkpoint order. Repack into the existing graph buffers.
+        layer._mxfp8_transformed = False
         self.adapter.process_weights_after_loading(layer)
         layer._already_called_process_weights_after_loading = True
 
