@@ -101,10 +101,10 @@ def correct(result):
     return [g == p for g, p in zip(result["gold"], predictions(result), strict=True)]
 
 
-def validate(report):
+def validate(report, model_check=validate_model):
     if report["version"] != 1 or report["mode"] != "graph":
         raise ValueError("Expected an extended ACL Graph report")
-    validate_model(report, SIZES)
+    model_check(report, SIZES)
     if len(report["gpqa"]["labels"]) != 4 or len(set(report["gpqa"]["labels"])) != 4:
         raise ValueError("Expected four distinct label tokens")
     predictions(report["gpqa"])
@@ -120,6 +120,12 @@ def validate(report):
 
 
 def run(args):
+    kwargs = {"quantization_config": {"linear": "mxfp8"}} if args.source == "online" else {}
+    evaluate(args, "tools.profiling.mxfp8_audit.MxAudit", validate_model, **kwargs)
+
+
+def evaluate(args, worker, model_check, *, utilization=0.45, **kwargs):
+    """Run the same GPQA, replay and timing protocol for either model."""
     from vllm import LLM
 
     llm = LLM(
@@ -128,7 +134,7 @@ def run(args):
         tensor_parallel_size=1,
         enforce_eager=False,
         compilation_config={"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": list(SIZES)},
-        worker_extension_cls="tools.profiling.mxfp8_audit.MxAudit",
+        worker_extension_cls=worker,
         max_model_len=8448,
         max_num_seqs=32,
         max_num_batched_tokens=8192,
@@ -136,9 +142,9 @@ def run(args):
         disable_log_stats=False,
         logprobs_mode="raw_logits",
         kv_cache_memory_bytes=6 * 1024**3,
-        gpu_memory_utilization=0.45,
+        gpu_memory_utilization=utilization,
         seed=SEED,
-        **({"quantization_config": {"linear": "mxfp8"}} if args.source == "online" else {}),
+        **kwargs,
     )
     report = dict(
         version=1,
@@ -148,6 +154,7 @@ def run(args):
         affinity=sorted(os.sched_getaffinity(0)),
         audit=json.loads(llm.collective_rpc("mx_inspect")[0]),
     )
+    print("AUDIT", len(report["audit"]["rows"]), report["audit"]["total"], flush=True)
     report["gpqa"] = score(llm, args.data.read_bytes())
     llm.collective_rpc("mx_trace_start")
     try:
@@ -164,17 +171,17 @@ def run(args):
         report["replays"] = {str(k): v for k, v in counts.items()}
     print("REPLAY", counts, flush=True)
     report["stable"] = llm.collective_rpc("mx_check_stability")[0]
-    validate_model(report, SIZES)
+    model_check(report, SIZES)
     report["bench"] = [run_batch(llm, b, n, 64, args.repeats, check_tokens=True) for b, n in CASES]
     report["stable"] = llm.collective_rpc("mx_check_stability")[0]
-    validate(report)
+    validate(report, model_check)
     args.output.write_text(json.dumps(report, indent=2, allow_nan=False), encoding="utf-8")
     print("PASS", args.output)
 
 
-def compare(ref, trial):
+def compare(ref, trial, model_check=validate_model):
     for report in (ref, trial):
-        validate(report)
+        validate(report, model_check)
     a, b = ref["gpqa"], trial["gpqa"]
     if any(a[k] != b[k] for k in ("dataset", "prompt_hash", "labels", "gold")):
         raise ValueError("Mismatched evaluation inputs")
@@ -184,6 +191,8 @@ def compare(ref, trial):
     ):
         raise ValueError("Mismatched environment")
     ra, rb = ref["audit"]["rows"], trial["audit"]["rows"]
+    if ra.keys() != rb.keys():
+        raise ValueError("Mismatched model layers")
     changed = [k for k in ra if any(ra[k][field] != rb[k][field] for field in ("weight", "scale"))]
     ratios = []
     for x, y in zip(ref["bench"], trial["bench"], strict=True):
