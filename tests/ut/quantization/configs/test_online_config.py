@@ -69,7 +69,7 @@ class TestOnlineLinear(TestBase):
         for key in ("fp8_per_tensor", "fp8_per_block"):
             with self.subTest(key=key):
                 cfg = AscendOnlineQuantizationConfig(QuantizationConfigArgs(linear=key))
-                with self.assertRaisesRegex(NotImplementedError, "only MXFP8 Linear"):
+                with self.assertRaisesRegex(NotImplementedError, "OQ_CAPABILITY:.*MXFP8, dynamic INT8 and HiF8"):
                     cfg.resolve_quant_method_cls(LinearBase, "model.layer")
         with self.assertRaisesRegex(ValueError, "dynamic MXFP8"):
             AscendOnlineLinearMethod.resolve_activation_quant_key(None, explicit=True)

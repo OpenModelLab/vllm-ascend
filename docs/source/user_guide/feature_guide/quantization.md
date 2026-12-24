@@ -134,6 +134,98 @@ Layers the checkpoint left unquantized, such as `visual.merger.*` on multimodal 
 
 Only the block-wise flavour is supported. A native FP8 checkpoint without `weight_block_size` (per-tensor or per-channel scales) has no Ascend execution path yet; re-quantize it with ModelSlim or LLM-Compressor instead.
 
+## Online weight quantization on Ascend
+
+Use `quantization_config` to select projections to convert during loading.
+This is independent of whether you call `LLM.generate` or serve an HTTP endpoint.
+The examples below require a matching vLLM build with the online configuration
+frontend and the Ascend plugin. HiFloat8 also requires the two HiF8 keys shown
+below, Ascend 950 (A5) and native HiFloat8 support in torch-npu.
+
+### Choose a recipe
+
+| Source and target | Select in `quantization_config` | Scope and limits |
+| --- | --- | --- |
+| BF16 to MXFP8 | `{"linear": "mxfp8", "moe": "mxfp8"}` | A5. For K-sharded Linear, align each shard to 32 elements. MoE needs local hidden and intermediate dimensions divisible by 64. |
+| BF16 to dynamic INT8 | Use the explicit weight and activation pair below | Linear and routed experts. Validate on the target device before deploying on A2 or A3. |
+| BF16 to HiF8 | Use the explicit HiF8 pair below | A5. The MoE path needs stacked experts and native grouped matmul. Disable fused MC2 and quantized communication. |
+| Block FP8 to MXFP8 | Select MXFP8 for the required projections | Reuses the checkpoint backend's repack. An explicit MXFP8 target conflicts with `fp8_mode=native`. |
+| Block FP8 to HiF8 | Use the HiF8 example below | Qwen3.5-35B-A3B-FP8 text path on A5. Decode the source blocks with their scales and encode HiF8 directly. Mixed FP4/FP8 models need separate validation. |
+| Main output head | Add `"lm_head": "mxfp8"` or the INT8 pair | Opt in explicitly. Requires untied floating-point weights. Exclude the head from checkpoint quantization. Classification, speculative decoding and HiF8 heads are unsupported here. |
+
+The ordered loader in these examples accepts local indexed safetensors for
+Qwen3 dense and Qwen3.5 MoE. It checks the source layout and groups tensors by
+loading unit. Keep lazy loading enabled, use one source, and disable file
+shuffling, multithreaded loading and page cache release. The loader does
+not create an offline model directory. Activation quantization runs at inference time.
+
+### Load a BF16 Qwen3 dense model
+
+Choose one recipe for this run. The INT8 recipe uses per-output-channel
+weight scales and per-token activation scales. To quantize the independent
+output head too, add `"lm_head": int8` to the recipe.
+
+```python
+from vllm import LLM, SamplingParams
+
+int8 = {"weight": "int8_per_channel_static", "activation": "int8_per_token_dynamic"}
+recipe = {"linear": int8}
+# On A5, use recipe = {"linear": "mxfp8"} for MXFP8.
+llm = LLM(
+    model="/models/Qwen3-8B",
+    dtype="bfloat16",
+    quantization_config=recipe,
+    load_format="ascend_online",
+    max_model_len=1024,
+)
+print(llm.generate("The capital of France is", SamplingParams(temperature=0, max_tokens=8))[0].outputs[0].text)
+```
+
+### Convert Qwen3.5 block FP8 directly to HiF8
+
+The same recipe works with the BF16 Qwen3.5-35B-A3B source. This example
+selects the language model only. Leave the checkpoint quantization metadata
+in place so the loader can associate each FP8 projection with its original scale.
+
+```python
+from vllm import LLM, SamplingParams
+
+hif8 = {"weight": "hif8_per_channel_static", "activation": "hif8_per_tensor_dynamic"}
+llm = LLM(
+    model="/models/Qwen3.5-35B-A3B-FP8",
+    language_model_only=True,
+    dtype="bfloat16",
+    quantization_config={"linear": hif8, "moe": hif8, "ignore": ["visual.*"]},
+    load_format="ascend_online",
+    max_model_len=1024,
+    max_num_seqs=4,
+    max_num_batched_tokens=2048,
+    enable_prefix_caching=False,
+    compilation_config={"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1, 2, 3, 4]},
+)
+print(llm.generate("What is 6 times 7?", SamplingParams(temperature=0, max_tokens=8))[0].outputs[0].text)
+```
+
+HiF8 dynamic activations share a scale across a tensor. Changing the other
+requests in a batch can change the result. The V2 decode graph path falls
+back to eager execution if replay would add padding. Include common decode
+batch sizes in the capture list. For example, a batch of three misses
+`[1, 2, 4]`. Compare outputs under the same schedule and check actual replay
+counts before attributing a throughput difference to the conversion.
+
+### Diagnose configuration errors
+
+| Symptom | Action |
+| --- | --- |
+| `OQ_CAPABILITY` with a HiF8 recipe | Set both explicit keys as shown. Check device support and the installed vLLM and torch-npu versions. |
+| Block FP8 rejects an INT8 target | Use a floating-point source for INT8. For block FP8, select MXFP8 repacking or direct HiF8 conversion. |
+| `ascend_online requires a local indexed safetensors checkpoint` | Point the model path to a supported local directory containing `model.safetensors.index.json` and its shards. |
+| `requires untied embeddings` | Remove the output-head recipe on models that share embedding and output weights. |
+
+Check the quantized layer summary at startup. To disable online quantization,
+remove the online recipe and restore the default loader. A checkpoint with its
+own quantization metadata then follows the existing checkpoint backend.
+
 ## Running Quantized Models
 
 Once you have a quantized model which is generated by **ModelSlim**, you can use vLLM Ascend for inference by specifying the `--quantization ascend` parameter to enable quantization features, while for models quantized by **LLM-Compressor**, it is not necessary to add this parameter.

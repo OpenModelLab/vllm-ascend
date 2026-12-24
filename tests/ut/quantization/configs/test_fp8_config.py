@@ -168,8 +168,19 @@ class TestAscendFp8Config(TestBase):
         ):
             resolve_quant_method(cfg, layer, "model.proj")
         cfg.online_quantization_config = OnlineQuantizationConfig(QuantizationConfigArgs(linear="fp8_per_tensor"))
-        with self.assertRaisesRegex(NotImplementedError, "only MXFP8"):
+        with self.assertRaisesRegex(NotImplementedError, "OQ_CAPABILITY:.*MXFP8, dynamic INT8 and HiF8"):
             resolve_quant_method(cfg, layer, "model.proj")
+
+        int8 = dict(weight="int8_per_channel_static", activation="int8_per_token_dynamic")
+        cfg.online_quantization_config = OnlineQuantizationConfig(QuantizationConfigArgs(linear=int8, moe=int8))
+        for cls in (LinearBase, RoutedExperts):
+            with (
+                self.subTest(cls=cls),
+                self.assertRaisesRegex(
+                    NotImplementedError, "model.proj: block FP8 supports MXFP8 repacking or direct HiF8 conversion"
+                ),
+            ):
+                cfg.online_quantization_config.resolve_quant_method_cls(cls, "model.proj")
 
     def test_ignored_linear_falls_back_to_unquantized(self):
         # visual.merger.linear_fc1 is the layer that used to crash: the

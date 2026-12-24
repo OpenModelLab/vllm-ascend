@@ -114,7 +114,9 @@ class AscendOnlineQuantizationConfig(OnlineQuantizationConfig):
         if method is Mxfp8OnlineMoEMethod:
             return AscendOnlineFusedMoEMethod
         raise NotImplementedError(
-            f"Ascend supports only MXFP8 Linear and MoE or dynamic INT8 Linear and MoE online, got {method.__name__}."
+            f"OQ_CAPABILITY: unsupported Ascend online method {method.__name__}. "
+            "Linear and MoE recipes include MXFP8, dynamic INT8 and HiF8. "
+            "An untied main lm_head accepts MXFP8 or dynamic INT8."
         )
 
     def resolve_quant_method_cls(self, layer_cls: type[torch.nn.Module], prefix: str):
@@ -163,7 +165,10 @@ class BlockFp8OnlineConfig(AscendOnlineQuantizationConfig):
             # skip_checkpoint_backend_selection and gives it to the target.
             return resolved
         if method not in (AscendOnlineLinearMethod, AscendOnlineFusedMoEMethod):
-            raise NotImplementedError(f"{prefix}: block FP8 supports only MXFP8 repacking")
+            raise NotImplementedError(
+                f"OQ_CAPABILITY: {prefix}: block FP8 supports MXFP8 repacking or direct HiF8 conversion "
+                f"for Linear and routed experts, got {method.__name__}"
+            )
         # Upstream otherwise sets a requantization source and constructs
         # a second set of target parameters. Preserve its coverage report.
         self.quantized_layers[prefix] = ("existing_repack", key, pattern)
