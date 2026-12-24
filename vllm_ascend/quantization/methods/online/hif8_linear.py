@@ -17,10 +17,16 @@ from vllm_ascend.quantization.methods.w8a8.w8a8_hif8 import AscendW8A8HIF8Linear
 def encode_linear(weight, prefix, group=None):
     # Maxima are reduced once per matrix. Avoid synchronizing for every band.
     maxima = reduced_row_maxima(weight, f"HiF8/{weight.dtype}/{prefix}", group, allow_fp16=True)
+    return encode_with_maxima(weight, maxima)
+
+
+def encode_with_maxima(weight, maxima):
+    """Encode a matrix with prevalidated full-K row maxima."""
     scale = maxima.clamp_min_(1e-12).div_(16.0)
     codes = torch.empty(weight.shape, device=weight.device, dtype=torch.uint8)
-    for start in range(0, len(weight), 128):
-        rows = slice(start, start + 128)
+    step = max(1, (4 * 1024 * 1024) // weight.shape[-1])
+    for start in range(0, len(weight), step):
+        rows = slice(start, start + step)
         codes[rows].copy_(_cast_hif8((weight[rows].float() / scale[rows]).bfloat16()))
     return codes, scale
 

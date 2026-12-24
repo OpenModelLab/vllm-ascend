@@ -33,6 +33,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 
 from vllm_ascend.quantization.methods.online.hif8_linear import AscendOnlineHiF8LinearMethod
+from vllm_ascend.quantization.methods.online.hif8_moe import AscendOnlineHiF8MoEMethod
 from vllm_ascend.quantization.methods.online.int8 import AscendOnlineInt8LinearMethod
 from vllm_ascend.quantization.methods.online.int8_moe import AscendOnlineInt8MoEMethod
 from vllm_ascend.quantization.methods.online.linear import AscendOnlineLinearMethod
@@ -66,7 +67,7 @@ class AscendOnlineQuantizationConfig(OnlineQuantizationConfig):
             if not isinstance(spec, QuantSpec) or not (spec.weight in hif8_keys or spec.activation in hif8_keys):
                 continue
             if (
-                kind not in ("linear", "target")
+                kind not in ("linear", "moe", "target")
                 or spec.hadamard_size is not None
                 or spec.weight is None
                 or spec.weight != QUANT_KEY_NAMES.get("hif8_per_channel_static")
@@ -74,7 +75,7 @@ class AscendOnlineQuantizationConfig(OnlineQuantizationConfig):
                 or spec.activation != AscendOnlineHiF8LinearMethod.activation_quant_key
             ):
                 raise ValueError(
-                    "OQ_CAPABILITY: HiF8 requires Linear with static channel weights and dynamic tensor activations"
+                    "OQ_CAPABILITY: HiF8 Linear/MoE requires static channel weights and dynamic tensor activations"
                 )
         super().__init__(args)
 
@@ -86,8 +87,10 @@ class AscendOnlineQuantizationConfig(OnlineQuantizationConfig):
             and spec.weight is not None
             and spec.weight == QUANT_KEY_NAMES.get("hif8_per_channel_static")
         ):
-            if not issubclass(layer_cls, LinearBase) or issubclass(layer_cls, (ParallelLMHead, RoutedExperts)):
-                raise ValueError("OQ_CAPABILITY: HiF8 targets must be Linear projections")
+            if issubclass(layer_cls, RoutedExperts):
+                return AscendOnlineHiF8MoEMethod
+            if not issubclass(layer_cls, LinearBase) or issubclass(layer_cls, ParallelLMHead):
+                raise ValueError("OQ_CAPABILITY: HiF8 targets must be Linear or routed experts")
             return AscendOnlineHiF8LinearMethod
         if (
             spec is not None
@@ -155,7 +158,7 @@ class BlockFp8OnlineConfig(AscendOnlineQuantizationConfig):
         _, key, pattern, _, method = resolved
         if issubclass(layer_cls, ParallelLMHead):
             raise NotImplementedError(f"{prefix}: block FP8 requires an explicitly excluded floating-point lm_head")
-        if method is AscendOnlineHiF8LinearMethod:
+        if method in (AscendOnlineHiF8LinearMethod, AscendOnlineHiF8MoEMethod):
             raise ValueError(f"OQ_CAPABILITY: {prefix} block FP8 to HiF8 requires direct source conversion")
         if method not in (AscendOnlineLinearMethod, AscendOnlineFusedMoEMethod):
             raise NotImplementedError(f"{prefix}: block FP8 supports only MXFP8 repacking")

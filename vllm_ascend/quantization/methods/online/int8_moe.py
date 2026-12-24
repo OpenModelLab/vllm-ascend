@@ -33,7 +33,7 @@ def _local_ids(layer: torch.nn.Module) -> tuple[int, ...]:
     return tuple(idx for _, idx in local)
 
 
-def _prepare(layer, group, zero_padding):
+def _prepare(layer, group, zero_padding, *, target="INT8", source_dtype=torch.bfloat16):
     cfg = layer.moe_config
     name = layer.layer_name
     hidden = cfg.hidden_dim
@@ -50,11 +50,11 @@ def _prepare(layer, group, zero_padding):
         ids = _local_ids(layer)
         for key, shape in shapes.items():
             w = getattr(layer, key)
-            if w.is_meta or w.dtype != torch.bfloat16 or w.shape != shape or not w.is_contiguous():
-                raise ValueError(f"expected materialized, contiguous BF16 {key} with shape {shape}")
+            if w.is_meta or w.dtype != source_dtype or w.shape != shape or not w.is_contiguous():
+                raise ValueError(f"expected materialized, contiguous {source_dtype} {key} with shape {shape}")
         zero_padding(layer)
         for key in shapes:
-            maxima[key] = row_maxima(getattr(layer, key).flatten(0, 1), name)
+            maxima[key] = row_maxima(getattr(layer, key).flatten(0, 1), name, allow_fp16=source_dtype == torch.float16)
             if not torch.isfinite(maxima[key]).all():
                 raise ValueError(f"non-finite {key}")
     except ValueError as exc:
@@ -68,6 +68,8 @@ def _prepare(layer, group, zero_padding):
         width,
         cfg.hidden_dim_unpadded,
         cfg.intermediate_size_per_partition_unpadded,
+        target,
+        source_dtype,
     )
     state = (spec, ids, error)
     peers = [state]
@@ -76,9 +78,9 @@ def _prepare(layer, group, zero_padding):
         dist.all_gather_object(peers, state, group=group.cpu_group)
     for peer_spec, _, failure in peers:
         if failure:
-            raise ValueError(f"{name}: invalid INT8 expert shard: {failure}")
+            raise ValueError(f"{name}: invalid {target} expert shard: {failure}")
         if peer_spec != spec:
-            raise ValueError(f"{name}: inconsistent INT8 expert shapes or load order")
+            raise ValueError(f"{name}: inconsistent {target} expert shapes, format or load order")
     if layer.use_ep:
         if sorted(idx for _, slots, _ in peers for idx in slots) != list(range(cfg.num_experts)):
             raise ValueError(f"{name}: incomplete or overlapping EP ownership")
@@ -105,6 +107,17 @@ def quantize_experts(layer, group, zero_padding):
     return counts
 
 
+def validate_expert_layout(method, layer, num_experts, hidden_size, intermediate_size_per_partition):
+    cfg = method.moe
+    if cfg.has_bias or cfg.w13_num_shards != 2 or min(num_experts, hidden_size, intermediate_size_per_partition) <= 0:
+        raise ValueError("Ascend online MoE requires nonempty gated experts without bias")
+    if (cfg.tp_size > 1 and cfg.ep_size > 1) or layer.use_ep != (cfg.ep_size > 1):
+        raise ValueError("Unsupported nested or inconsistent TP/EP expert layout")
+    if method.quant_method.use_expert_weight_list or cfg.num_experts != cfg.num_logical_experts:
+        raise ValueError("Ascend online MoE does not support EPLB or redundant experts")
+    method.quant_method.validate_weight_shapes(layer, intermediate_size_per_partition)
+
+
 class AscendOnlineInt8MoEMethod(AscendFusedMoEMethod, OnlineMoEMethodBase):
     accepts_activation_override = True
     activation_quant_key = kInt8DynamicTokenSym
@@ -122,20 +135,9 @@ class AscendOnlineInt8MoEMethod(AscendFusedMoEMethod, OnlineMoEMethodBase):
     def create_weights(
         self, layer, num_experts, hidden_size, intermediate_size_per_partition, params_dtype, **extra_weight_attrs
     ):
-        cfg = self.moe
         if params_dtype != torch.bfloat16 or self.requantization_source is not None:
             raise ValueError("Ascend online INT8 MoE requires a BF16 checkpoint")
-        if (
-            cfg.has_bias
-            or cfg.w13_num_shards != 2
-            or min(num_experts, hidden_size, intermediate_size_per_partition) <= 0
-        ):
-            raise ValueError("Ascend online INT8 MoE requires nonempty gated experts without bias")
-        if (cfg.tp_size > 1 and cfg.ep_size > 1) or layer.use_ep != (cfg.ep_size > 1):
-            raise ValueError("Unsupported nested or inconsistent TP/EP expert layout")
-        if self.quant_method.use_expert_weight_list or cfg.num_experts != cfg.num_logical_experts:
-            raise ValueError("Ascend online INT8 MoE does not support EPLB or redundant experts")
-        self.quant_method.validate_weight_shapes(layer, intermediate_size_per_partition)
+        validate_expert_layout(self, layer, num_experts, hidden_size, intermediate_size_per_partition)
         OnlineMoEMethodBase.create_weights(
             self, layer, num_experts, hidden_size, intermediate_size_per_partition, params_dtype, **extra_weight_attrs
         )

@@ -14,10 +14,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-"""W8A8 HiFloat8 linear scheme for Ascend 950 (A5).
+"""W8A8 HiFloat8 Linear and gated expert schemes for Ascend 950 (A5).
 
 Adapted from the Apache-2.0 RFC 27688 prototype, yghjn/vllm-ascend
-64e6b1a861ab204a7109b65e1c5d5647443e0648. Keep the Linear path only,
+64e6b1a861ab204a7109b65e1c5d5647443e0648. Support stacked ND experts,
 check hardware and installed APIs at construction and defer dtype lookup.
 
 HiFloat8 is an Ascend-specific 8-bit float format. Neither torch nor
@@ -48,11 +48,15 @@ import torch_npu
 from vllm.config import get_current_vllm_config
 from vllm.logger import logger
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.hardware_profile import WeightFormat, get_current_hardware_profile
+from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
+from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import is_internal_npu_format, maybe_trans_nz
 
 from ..base import AscendLinearScheme, PreparedLinearInput
 from ..registry import register_scheme
+from .w8a8_dynamic import AscendW8A8DynamicFusedMoEMethod
 
 # Checkpoint-level metadata keys, read from ``quant_model_description.json``
 # next to ``kv_cache_type``/``fa_quant_type``. The activation recipe is a
@@ -78,7 +82,7 @@ def require_hif8_weight_format() -> None:
     if not get_current_hardware_profile().supports_weight_format(WeightFormat.HIF8) or not all(
         hasattr(torch_npu, name) for name in required
     ):
-        raise ValueError("OQ_CAPABILITY: HiF8 Linear requires Ascend 950 and native HiFloat8 APIs")
+        raise ValueError("OQ_CAPABILITY: HiF8 requires Ascend 950 and native HiFloat8 APIs")
 
 
 def _resolve_hif8_options() -> tuple[str, float]:
@@ -279,3 +283,88 @@ class AscendW8A8HIF8LinearMethod(_HiF8Activation, AscendLinearScheme):
         # Quantized shared experts read weight_scale_fp32 from gate_up_proj.
         layer.weight_scale_fp32 = layer.weight_scale.data.to(torch.float32)
         layer.weight_offset.data = layer.weight_offset.data.flatten()
+
+
+@register_scheme("W8A8_HIF8", "moe")
+class AscendW8A8HIF8FusedMoEMethod(_HiF8Activation, AscendW8A8DynamicFusedMoEMethod):
+    """Stacked ND experts with independent rank-local scaling at each GMM."""
+
+    quant_type = QuantType.W8A8_HIF8
+    supports_eplb = False
+    fused_activations = frozenset()
+
+    def __init__(self):
+        require_hif8_weight_format()
+        if not hasattr(torch_npu, "npu_grouped_matmul"):
+            raise ValueError("OQ_CAPABILITY: HiF8 MoE requires native grouped matmul")
+        self.act_quant_type = torch_npu.hifloat8
+        super().__init__()
+        config = get_ascend_config()
+        if self.use_expert_weight_list or config.enable_fused_mc2 or config.combine_quant_mode:
+            raise ValueError(
+                "OQ_CAPABILITY: HiF8 MoE requires stacked experts, non-fused MC2 and unquantized communication"
+            )
+        self.act_quant_mode, self.dst_type_max = _resolve_hif8_options()
+
+    def get_weight(
+        self, num_experts: int, intermediate_size_per_partition: int, hidden_sizes: int, params_dtype: torch.dtype
+    ) -> dict[str, torch.Tensor]:
+        return {
+            "w13_weight": torch.empty(
+                num_experts, 2 * intermediate_size_per_partition, hidden_sizes, dtype=torch.uint8
+            ),
+            "w2_weight": torch.empty(num_experts, hidden_sizes, intermediate_size_per_partition, dtype=torch.uint8),
+        }
+
+    def get_dynamic_quant_param(
+        self, num_experts: int, intermediate_size_per_partition: int, hidden_sizes: int, params_dtype: torch.dtype
+    ) -> dict[str, torch.Tensor]:
+        params = {}
+        for name, width in (("w13", 2 * intermediate_size_per_partition), ("w2", hidden_sizes)):
+            params[f"{name}_weight_scale"] = torch.empty(num_experts, width, 1, dtype=torch.float32)
+            params[f"{name}_weight_offset"] = torch.empty(num_experts, width, 1, dtype=params_dtype)
+        return params
+
+    def _gmm(
+        self,
+        inputs: MoEMlpComputeInput,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        scale: torch.Tensor,
+        act_scale: torch.Tensor | None,
+    ) -> torch.Tensor:
+        if act_scale is not None:
+            scale = scale * self._per_tensor_scale(act_scale).to(scale.dtype)
+        return torch_npu.npu_grouped_matmul(
+            x=[x],
+            weight=[weight],
+            scale=[scale],
+            x_dtype=torch_npu.hifloat8,
+            weight_dtype=torch_npu.hifloat8,
+            group_list=inputs.group_list,
+            group_list_type=inputs.group_list_type,
+            split_item=2,
+            group_type=0,
+            output_dtype=self.in_dtype,
+        )[0]
+
+    def apply_gmm1(self, mlp_compute_input: MoEMlpComputeInput):
+        layer = mlp_compute_input.layer
+        x = mlp_compute_input.hidden_states
+        if x.dtype not in (torch.bfloat16, torch.float16) or mlp_compute_input.dynamic_scale is not None:
+            raise ValueError("HiF8 experts require unquantized BF16/FP16 dispatch")
+        if x.shape[0] == 0:
+            return x.new_empty((0, layer.w13_weight.shape[-1]))
+        codes, scale = self._quantize_activation(x)
+        return self._gmm(mlp_compute_input, codes, layer.w13_weight, layer.w13_weight_scale_fp32, scale)
+
+    def apply_act_quant(self, mlp_compute_input: MoEMlpComputeInput, hidden_states: torch.Tensor):
+        if hidden_states.shape[0] == 0:
+            return hidden_states, None
+        return self._quantize_activation(hidden_states)
+
+    def apply_gmm2(self, mlp_compute_input: MoEMlpComputeInput, hidden_states, act_out_scale):
+        layer = mlp_compute_input.layer
+        if hidden_states.shape[0] == 0:
+            return hidden_states.new_empty((0, layer.w2_weight.shape[-1]), dtype=self.in_dtype)
+        return self._gmm(mlp_compute_input, hidden_states, layer.w2_weight, layer.w2_weight_scale, act_out_scale)

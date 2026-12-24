@@ -17,7 +17,7 @@ class TestHiF8Preparation(TestBase):
         hif8 = dict(weight="hif8_per_channel_static", activation="hif8_per_tensor_dynamic")
         for spec in (
             dict(linear={"weight": hif8["weight"]}),
-            dict(moe=hif8),
+            dict(moe=dict(hif8, activation="mxfp8")),
             dict(lm_head=hif8),
             dict(linear="mxfp8", draft_lm_head=hif8),
             dict(targets={"*.missing": dict(hif8, activation=None)}),
