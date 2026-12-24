@@ -128,7 +128,12 @@ class LoadPeakWorker(NPUWorker):
                 torch.npu.synchronize()
                 elapsed = perf_counter() - start
                 after = _stats()
-                self.report = {"before": before, "after": after, "load_seconds": elapsed}
+                self.report = {
+                    "before": before,
+                    "after": after,
+                    "load_seconds": elapsed,
+                    "loader": type(instance).__name__,
+                }
                 if observer:
                     self.report.update(observer.finish())
             self.report["bf16"] = {name: p.nbytes for name, p in model.named_parameters() if p.dtype == torch.bfloat16}

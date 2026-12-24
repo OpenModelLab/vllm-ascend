@@ -127,7 +127,11 @@ def main():
     parser.add_argument("model")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--control", action="store_true")
+    parser.add_argument("--ordered", action="store_true", help="Use the strict Ascend online checkpoint loader")
+    parser.add_argument("--bf16", action="store_true", help="Time the original unquantized model as a control")
     args = parser.parse_args()
+    if args.bf16 and (args.ordered or not args.control):
+        parser.error("--bf16 requires --control and the default loader")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     worker = "LoadPeakWorker" if args.control else "LayerwiseTraceWorker"
     # Keep trace replay and unit tests independent of the accelerator runtime.
@@ -135,10 +139,11 @@ def main():
 
     llm = LLM(
         model=args.model,
+        load_format="ascend_online" if args.ordered else "auto",
         dtype="bfloat16",
         tensor_parallel_size=1,
         enforce_eager=True,
-        quantization_config={"linear": "mxfp8"},
+        quantization_config=None if args.bf16 else {"linear": "mxfp8"},
         worker_cls="tools.profiling.online_quant_worker." + worker,
         max_model_len=512,
         max_num_seqs=2,
@@ -147,10 +152,31 @@ def main():
         gpu_memory_utilization=0.35,
         seed=42,
     )
-    report = json.loads(llm.collective_rpc("online_load_report")[0])
-    report.update(visible=os.environ.get("ASCEND_RT_VISIBLE_DEVICES"), model=args.model, control=args.control)
+    report = {}
     try:
-        validate(report)
+        report = json.loads(llm.collective_rpc("online_load_report")[0])
+        report.update(visible=os.environ.get("ASCEND_RT_VISIBLE_DEVICES"), model=args.model, control=args.control)
+        if args.ordered:
+            if report["loader"] != "AscendOnlineLoader":
+                raise RuntimeError("Ordered loader was not selected")
+            if not args.control:
+                expected = [
+                    f"model.layers.{i}.{p}"
+                    for i in range(36)
+                    for p in ("self_attn.qkv_proj", "self_attn.o_proj", "mlp.gate_up_proj", "mlp.down_proj")
+                ]
+                if list(report["units"]) != expected:
+                    raise RuntimeError("Incorrect materialization order")
+        if args.bf16:
+            expected_bf = expected_bf16()
+            for i in range(36):
+                for key, (k, rows) in PROJECTIONS.items():
+                    expected_bf[f"model.layers.{i}.{key}.weight"] = 2 * k * sum(rows.values())
+            if report["converted"] or report["bf16"] != expected_bf:
+                raise ValueError("Unexpected BF16 baseline")
+            report["baseline"] = "bf16"
+        else:
+            validate(report)
         prompt = llm.get_tokenizer().apply_chat_template(
             [{"role": "user", "content": "What is the capital of France? Respond with just the city name."}],
             tokenize=False,
@@ -162,6 +188,7 @@ def main():
         if "Paris" not in text:
             raise RuntimeError(f"Unexpected generation: {text!r}")
     finally:
+        llm.llm_engine.engine_core.shutdown(timeout=30)
         args.output.write_text(json.dumps(report, indent=2), encoding="utf-8")
         print({k: v for k, v in report.items() if k not in {"units", "bf16", "converted"}})
     print("PASS", args.output)
