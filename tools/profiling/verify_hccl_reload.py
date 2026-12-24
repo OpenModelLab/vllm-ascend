@@ -12,6 +12,74 @@ from tools.profiling.reload_qwen3_mxfp8 import ReloadAudit, check_match
 
 
 class HcclAudit(ReloadAudit):
+    def start_reload_profile(self):
+        """Time only the worker handling one refresh. No stream waits inside event probes."""
+        from contextlib import ExitStack
+        from unittest.mock import patch
+
+        import torch
+
+        from vllm_ascend.quantization.methods.online import linear
+
+        self.timings = {"broadcast": [], "quantize": [], "layout": []}
+        self.sync_seconds = []
+        self.received = 0
+
+        def watch(key, fn):
+            def wrapped(*args, **kwargs):
+                stream = torch.npu.current_stream()
+                if key == "broadcast":
+                    if kwargs.get("stream", stream) != stream:
+                        raise RuntimeError("unexpected transfer stream")
+                    self.received += args[0].nbytes
+                begin = torch.npu.Event(enable_timing=True)
+                end = torch.npu.Event(enable_timing=True)
+                begin.record(stream)
+                value = fn(*args, **kwargs)
+                end.record(stream)
+                self.timings[key].append((begin, end))
+                return value
+
+            return wrapped
+
+        group = self.weight_transfer_engine.model_update_group
+        scheme = linear.AscendW8A8MXFP8DynamicLinearMethod
+        original_sync = self.synchronize_device
+
+        def sync():
+            start = perf_counter()
+            value = original_sync()
+            self.sync_seconds.append(perf_counter() - start)
+            return value
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(group, "broadcast", watch("broadcast", group.broadcast)))
+            stack.enter_context(patch.object(linear, "_mx_quantize", watch("quantize", linear._mx_quantize)))
+            stack.enter_context(
+                patch.object(
+                    scheme, "process_weights_after_loading", watch("layout", scheme.process_weights_after_loading)
+                )
+            )
+            stack.enter_context(patch.object(self, "synchronize_device", sync))
+            self.probes = stack.pop_all()
+
+    def stop_reload_profile(self):
+        import torch
+
+        self.clear_reload_probes()
+        torch.npu.synchronize()
+        stats = {
+            key: dict(calls=len(events), ms=sum(a.elapsed_time(b) for a, b in events))
+            for key, events in self.timings.items()
+        }
+        stats.update(sync_ms=sum(self.sync_seconds) * 1000, sync_calls=len(self.sync_seconds), received=self.received)
+        del self.timings, self.sync_seconds
+        return stats
+
+    def clear_reload_probes(self):
+        self.probes.close()
+        del self.probes
+
     def probe_rejection(self):
         from vllm.distributed import get_tensor_model_parallel_rank
 
@@ -38,6 +106,7 @@ class HcclAudit(ReloadAudit):
 
         data = json.loads(self.snapshot_revision())
         data.update(
+            graph_mode=str(self.vllm_config.compilation_config.cudagraph_mode),
             rank=get_tensor_model_parallel_rank(),
             device=torch.npu.current_device(),
             incomplete=bool(self._incomplete_weight_updates),
@@ -46,7 +115,7 @@ class HcclAudit(ReloadAudit):
         return json.dumps(data)
 
 
-def capture(llm, tag, tp):
+def capture(llm, tag, tp, eager=False):
     from vllm import SamplingParams
 
     prompts = [
@@ -55,28 +124,36 @@ def capture(llm, tag, tp):
         "The capital of France is",
         "北京是",
     ]
-    llm.collective_rpc("mx_trace_start")
+    if not eager:
+        llm.collective_rpc("mx_trace_start")
+    generate_seconds = 0
     outputs = []
     try:
         for prompt in prompts:
             params = SamplingParams(temperature=0, max_tokens=8, logprobs=1, ignore_eos=True)
+            start = perf_counter()
             response = llm.generate([prompt], params, use_tqdm=False)[0].outputs[0]
+            generate_seconds += perf_counter() - start
             ids = list(response.token_ids)
             outputs.append(dict(ids=ids, logits=[p[t].logprob for p, t in zip(response.logprobs, ids, strict=True)]))
     finally:
-        calls = llm.collective_rpc("mx_trace_stop")
+        calls = [{} for _ in range(tp)] if eager else llm.collective_rpc("mx_trace_stop")
     replays = [{str(k): v for k, v in r.items()} for r in calls]
     ranks = sorted(map(json.loads, llm.collective_rpc("inspect_rank")), key=lambda r: r["rank"])
-    if replays != [{"1": 28}] * tp or [r["rank"] for r in ranks] != list(range(tp)):
+    if len(outputs) != 4 or any(len(out["ids"]) != 8 for out in outputs):
+        raise RuntimeError("expected four complete eight-token generations")
+    if any(r["graph_mode"] != ("NONE" if eager else "FULL_DECODE_ONLY") for r in ranks):
+        raise RuntimeError("worker graph mode differs from request")
+    if replays != [{} if eager else {"1": 28}] * tp or [r["rank"] for r in ranks] != list(range(tp)):
         raise RuntimeError(f"incomplete TP/graph coverage {replays}")
     if any(r["active"] or r["incomplete"] for r in ranks):
         raise RuntimeError("invalid worker state after successful generation")
     print("ROUND", tag, [(r["rank"], r["device"], r["generation"], len(r["rows"])) for r in ranks], replays, flush=True)
-    return dict(tag=tag, outputs=outputs, ranks=ranks, replays=replays)
+    return dict(tag=tag, outputs=outputs, ranks=ranks, replays=replays, generate_seconds=generate_seconds)
 
 
 def check_round(ref, got, version):
-    if got["tag"] != ref["tag"] or got["replays"] != ref["replays"]:
+    if not ref["ranks"] or got["tag"] != ref["tag"] or got["replays"] != ref["replays"]:
         raise ValueError("wrong revision or replay count")
     for a, b in zip(ref["ranks"], got["ranks"], strict=True):
         if a["rank"] != b["rank"] or b["generation"] != version or b["incomplete"] or b["active"]:
@@ -138,15 +215,24 @@ def transfer(args, llm, report, cold):
         fault = None
         version = 0
 
+        def start_weight_update(self):
+            start = perf_counter()
+            super().start_weight_update()
+            self.start_seconds = perf_counter() - start
+
         def update_weights(self, update_info):
             self.metadata_count = len(update_info.get("names") or [])
-            return super().update_weights(inject_fault(update_info, self.fault))
+            start = perf_counter()
+            super().update_weights(inject_fault(update_info, self.fault))
+            self.update_seconds = perf_counter() - start
 
         def finish_weight_update(self, weight_version=None):
             if self.fault:
                 self.rejected = self.llm.collective_rpc("probe_rejection")
                 raise Rejected(self.fault)
+            start = perf_counter()
             super().finish_weight_update(f"revision-{self.version}")
+            self.finish_seconds = perf_counter() - start
 
     trainer = args.tp
     torch.npu.set_device(trainer)
@@ -181,7 +267,8 @@ def transfer(args, llm, report, cold):
     )
     print("SENDER", trainer, info.world_size, info.packed, flush=True)
     report["faults"] = []
-    if args.faults:
+
+    def reject_invalid(generation):
         for fault, expected in (
             ("missing", "missing 1 tensors"),
             ("duplicate", "duplicate tensor"),
@@ -202,48 +289,101 @@ def transfer(args, llm, report, cold):
                 errors = sorted(failing.rejected, key=lambda row: row["rank"])
                 if (
                     [r["rank"] for r in errors] != list(range(args.tp))
-                    or any(expected not in r["reason"] or r["generation"] != 0 or not r["blocked"] for r in errors)
+                    or any(
+                        expected not in r["reason"] or r["generation"] != generation or not r["blocked"] for r in errors
+                    )
                     or llm.get_weight_version() != prior
                     or bad.sent != (398 if fault == "missing" else 399)
                 ):
                     raise RuntimeError(f"unexpected rejection {errors}") from None
-                report["faults"].append(dict(fault=fault, tensors=bad.sent, errors=errors))
+                report["faults"].append(dict(fault=fault, tensors=bad.sent, errors=errors, previous=prior))
                 print("REJECTED", fault, bad.sent, len(errors), flush=True)
             else:
                 raise RuntimeError("malformed transfer was committed")
             finally:
                 session.shutdown()
                 llm.shutdown_weight_transfer_engine()
-    engine = HCCLTrainerWeightTransferEngine.trainer_init(info, client=client, source=source)
-    print("CONNECTED", engine.device.index, flush=True)
+
+    engine = None
     try:
-        if engine.device.index != trainer:
-            raise RuntimeError("wrong sender device")
         for tag, ref in [("B", cold), ("A", report["rounds"][0])] * args.cycles:
-            source._module = models[tag]
             version = len(report["rounds"])
+            if args.faults and version == args.fault_after + 1:
+                if engine is not None:
+                    engine.shutdown()
+                    llm.shutdown_weight_transfer_engine()
+                    engine = None
+                reject_invalid(version - 1)
+            fresh = engine is None
+            if fresh:
+                engine = HCCLTrainerWeightTransferEngine.trainer_init(
+                    replace(info, master_port=get_open_port()), client=client, source=source
+                )
+                print("CONNECTED", engine.device.index, flush=True)
+                if engine.device.index != trainer:
+                    raise RuntimeError("wrong sender device")
+            source._module = models[tag]
             client.version = version
             client.metadata_count = None
-            before = llm.collective_rpc("reset_update_peak")
-            start = perf_counter()
-            engine.send_weights()
-            seconds = perf_counter() - start
-            memory = llm.collective_rpc("update_memory")
+            if args.profile:
+                llm.collective_rpc("start_reload_profile")
+            try:
+                before = llm.collective_rpc("reset_update_peak")
+                start = perf_counter()
+                engine.send_weights()
+                seconds = perf_counter() - start
+                memory = llm.collective_rpc("update_memory")
+            except Exception:
+                if args.profile:
+                    llm.collective_rpc("clear_reload_probes")
+                raise
+            profiles = llm.collective_rpc("stop_reload_profile") if args.profile else []
+            if args.profile:
+                print("PROFILE", version, profiles, flush=True)
+                validate_profile(profiles, args.tp, sum(p.nbytes for p in models[tag].parameters()))
             print("UPDATED", version, tag, source.sent, client.metadata_count, seconds, flush=True)
-            if source.sent != 399 or client.metadata_count != (399 if version == 1 else 0):
+            if source.sent != 399 or client.metadata_count != (399 if fresh else 0):
                 raise ValueError("unexpected tensor or metadata count")
-            result = capture(llm, tag, args.tp)
+            result = capture(llm, tag, args.tp, args.eager)
             result["published"] = llm.get_weight_version()
             if result["published"] != f"revision-{version}":
                 raise RuntimeError("coordinator and ranks disagree on revision")
             check_round(ref, result, version)
             result.update(
-                seconds=seconds, tensors=source.sent, metadata_count=client.metadata_count, before=before, memory=memory
+                profiles=profiles,
+                start_seconds=client.start_seconds,
+                update_seconds=client.update_seconds,
+                finish_seconds=client.finish_seconds,
+                seconds=seconds,
+                tensors=source.sent,
+                metadata_count=client.metadata_count,
+                before=before,
+                memory=memory,
             )
             report["rounds"].append(result)
     finally:
-        engine.shutdown()
-        llm.shutdown_weight_transfer_engine()
+        if engine is not None:
+            engine.shutdown()
+            llm.shutdown_weight_transfer_engine()
+
+
+def validate_profile(profiles, tp, expected_bytes):
+    import math
+
+    if len(profiles) != tp:
+        raise ValueError("missing worker profile")
+    for rank in profiles:
+        if (
+            rank["received"] != expected_bytes
+            or rank["broadcast"]["calls"] < 1
+            or rank["quantize"]["calls"] != 144
+            or rank["layout"]["calls"] != 144
+            or rank["sync_calls"] < 1
+        ):
+            raise ValueError("unexpected profile coverage")
+        times = [rank[key]["ms"] for key in ("broadcast", "quantize", "layout")] + [rank["sync_ms"]]
+        if any(not math.isfinite(t) or t < 0 for t in times):
+            raise ValueError("invalid phase duration")
 
 
 def run(args):
@@ -262,7 +402,10 @@ def run(args):
         weight_transfer_config={"backend": "hccl"},
         additional_config={"rl_config": {"enabled": True}},
         worker_extension_cls="tools.profiling.verify_hccl_reload.HcclAudit",
-        compilation_config={"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1, 2, 4]},
+        enforce_eager=args.eager,
+        compilation_config={}
+        if args.eager
+        else {"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1, 2, 4]},
         max_model_len=512,
         max_num_seqs=4,
         max_num_batched_tokens=1024,
@@ -272,11 +415,15 @@ def run(args):
         gpu_memory_utilization=0.45,
     )
     try:
-        initial = capture(llm, "A" if args.revision else "B", args.tp)
-        report = dict(cards=cards, tp=args.tp, rounds=[initial])
+        initial = capture(llm, "A" if args.revision else "B", args.tp, args.eager)
+        report = dict(cards=cards, tp=args.tp, rounds=[initial], eager=args.eager)
         if args.revision:
             reference = json.loads(args.reference.read_text())
-            if reference["cards"] != cards[:-1] or len(reference["rounds"]) != 1:
+            if (
+                reference["cards"] != cards[:-1]
+                or len(reference["rounds"]) != 1
+                or reference.get("eager", False) != args.eager
+            ):
                 raise ValueError("expected a matching independent cold run")
             cold = reference["rounds"][0]
             if cold["outputs"] == initial["outputs"] or cold["tag"] != "B":
@@ -300,7 +447,16 @@ if __name__ == "__main__":
     p.add_argument("--cycles", type=int, default=3)
     p.add_argument("--unpacked", action="store_true")
     p.add_argument("--faults", action="store_true")
+    p.add_argument("--fault-after", type=int, default=0, help="Complete this many updates before injecting faults")
+    p.add_argument("--eager", action="store_true")
+    p.add_argument("--profile", action="store_true", help="Trace HCCL and MXFP8 phases using NPU events")
     args = p.parse_args()
+    if (
+        not 0 <= args.fault_after < 2 * args.cycles
+        or (args.fault_after and not args.faults)
+        or (not args.revision and (args.faults or args.profile or args.unpacked))
+    ):
+        p.error("fault injection needs a live run and a subsequent complete update")
     if bool(args.revision) != bool(args.reference) or args.cycles < 1:
         p.error("provide --revision and --reference together and a positive cycle count")
     report = run(args)

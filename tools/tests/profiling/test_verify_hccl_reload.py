@@ -8,7 +8,7 @@ from copy import deepcopy
 import pytest
 
 from tools.profiling.stage_qwen3_revision import save_anonymous
-from tools.profiling.verify_hccl_reload import check_round, inject_fault
+from tools.profiling.verify_hccl_reload import check_round, inject_fault, validate_profile
 
 
 def test_anonymous_revision(tmp_path):
@@ -73,3 +73,29 @@ def test_bad_update(field):
         got["ranks"][1][field] = 3
     with pytest.raises(ValueError):
         check_round(ref, got, 2)
+
+
+@pytest.mark.parametrize(
+    "field", ["received", "broadcast", "quantize", "layout", "sync_calls", "sync_ms", "nan", "rank"]
+)
+def test_profile_coverage(field):
+    sample = dict(
+        received=4321,
+        broadcast=dict(calls=64, ms=3.4),
+        quantize=dict(calls=144, ms=2.1),
+        layout=dict(calls=144, ms=2.5),
+        sync_calls=1,
+        sync_ms=0.1,
+    )
+    profiles = [sample, deepcopy(sample)]
+    validate_profile(profiles, 2, 4321)
+    if field == "nan":
+        profiles[1]["layout"]["ms"] = math.nan
+    elif field == "rank":
+        profiles.pop()
+    elif field in ("received", "sync_calls", "sync_ms"):
+        profiles[1][field] = -1
+    else:
+        profiles[1][field]["calls"] = 0
+    with pytest.raises(ValueError):
+        validate_profile(profiles, 2, 4321)
