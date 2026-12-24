@@ -149,6 +149,10 @@ def run(args):
 
     tp = args.tp
     graph = args.mode == "graph"
+    if getattr(args, "diagnose_schedule", False) and (
+        tp != 2 or not graph or args.source == "bf16" or args.repeats < 2
+    ):
+        raise ValueError("Schedule diagnostics require TP2, MXFP8, graph mode and at least two repeats")
     kwargs = {}
     if graph:
         kwargs["compilation_config"] = {"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": GRAPH_SIZES}
@@ -206,6 +210,12 @@ def measure(llm, args):
             if any(not counts.get(i, counts.get(str(i), 0)) for counts in calls for i in GRAPH_SIZES):
                 raise RuntimeError("Graph replay missing at a tested batch size")
     report["bench"] = [run_batch(llm, batch, 128, 64, args.repeats, check_tokens=tp > 1) for batch in BATCHES]
+    if args.diagnose_schedule:
+        from tools.profiling.diagnose_mxfp8_schedule import measure_schedule
+
+        report["schedule"] = measure_schedule(
+            llm, workload(llm.get_tokenizer(), 8, 128), args.repeats, report["bench"][1]["token_digest"]
+        )
     stable = llm.collective_rpc("mx_check_stability")
     workers = [
         dict(audit=audit, replays={str(k): v for k, v in counts.items()}, stable=count)
@@ -224,6 +234,11 @@ if __name__ == "__main__":
     parser.add_argument("model")
     parser.add_argument("--source", choices=["online", "offline", "bf16"], required=True)
     parser.add_argument("--mode", choices=["eager", "graph"], required=True)
+    parser.add_argument(
+        "--diagnose-schedule",
+        action="store_true",
+        help="Compare TP2 default and fixed admission with separate worker traces",
+    )
     parser.add_argument("--tp", type=int, choices=(1, 2), default=1)
     parser.add_argument("--repeats", type=int, default=9)
     parser.add_argument("--output", type=Path, required=True)

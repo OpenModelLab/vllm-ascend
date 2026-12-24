@@ -22,6 +22,11 @@ def _digest(tensor):
 
 
 class MxAudit:
+    def mx_affinity(self):
+        import os
+
+        return sorted(os.sched_getaffinity(0))
+
     def start_batch_trace(self):
         self.batch_steps = []
         original = self.model_runner.execute_model
