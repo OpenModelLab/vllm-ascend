@@ -12,6 +12,7 @@ from vllm_ascend.quantization.methods.online.block_hif8 import BlockLinearSource
 from vllm_ascend.quantization.methods.online.hif8 import _cast_hif8
 from vllm_ascend.quantization.methods.online.int8 import _k_group, reduced_row_maxima
 from vllm_ascend.quantization.methods.w8a8.w8a8_hif8 import AscendW8A8HIF8LinearMethod
+from vllm_ascend.quantization.online_report import report_conversion
 
 
 @torch.no_grad()
@@ -74,6 +75,7 @@ class AscendOnlineHiF8LinearMethod(OnlineLinearBase):
             **extra_weight_attrs,
         )
 
+    @report_conversion
     def process_weights_after_loading(self, layer):
         if getattr(layer, "_already_called_process_weights_after_loading", False):
             return

@@ -299,6 +299,36 @@ The audit checks projection coverage, shapes and short continuations.
 It reports differences on the common token prefix. Evaluate task quality
 on the intended dataset before rollout.
 
+### Check conversion coverage on each worker
+
+At INFO level, look for `OQ_SUMMARY` followed by one JSON object per rank.
+Each worker reports its cold load and each guarded online weight update.
+Use the rank and phase to separate the workers in a combined log.
+The device number is local to the worker. The version fields identify the
+installed distributions. Record the Git revisions separately for local builds.
+
+1. Check `status` and `error_type` on every rank before serving. A missing
+   output head can abort the whole update after all selected projections
+   have converted. Recover with a complete update of a known good version.
+2. Compare `targets` with `converted` and `existing_repack`. The last field
+   counts selections delegated to the checkpoint path. Verify those layers
+   with the checkpoint loader. A fused expert group counts once even when
+   it owns two projections. `ignored` counts distinct prefixes matched by
+   explicit ignore rules. `failed` counts conversion callbacks that raised.
+3. Check `stats_errors` before using the measurements. A nonzero value
+   indicates missing telemetry. `source_bytes` and `target_bytes` sum the
+   local storage of completed conversions, counting aliases once within
+   each module. They exclude unrelated parameters, the KV cache and
+   workspace. For the device allocation sampled at conversion and operation
+   boundaries, use `sampled_peak_allocated_bytes`. Short-lived peaks between
+   samples require separate memory profiling.
+4. `elapsed_ms` covers the worker call or the span from starting an update
+   through completion or failure, including time between chunks. For
+   per-layer details, enable DEBUG logging and filter for `OQ_LAYER`.
+   These entries give source and target dtypes, group size when available,
+   scale shapes and the selected scheme. Use a device trace to confirm
+   which kernels ran.
+
 ### Diagnose configuration errors
 
 | Symptom | Action |

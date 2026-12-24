@@ -126,6 +126,7 @@ from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
 from vllm_ascend.platform import NPUPlatform, _force_fx_aot_cache
 from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
+from vllm_ascend.quantization.online_report import report_operation
 from vllm_ascend.utils import (
     check_ascend_device_type,
     enable_custom_op,
@@ -530,6 +531,7 @@ class NPUWorker(GPUWorker):
                 "(enabled: true) which disables NZ automatically."
             )
 
+    @report_operation("start")
     def _start_weight_update(self, is_draft: bool = False) -> None:
         self._check_nz_disabled()
         # TODO: remove this local preflight when the pinned vLLM includes
@@ -558,6 +560,7 @@ class NPUWorker(GPUWorker):
             self._online_reload.discard_pending(self.get_model())
             self.weight_transfer_engine.finish_weight_update()
 
+    @report_operation("update")
     def update_weights(self, update_info: dict | list[dict]) -> None:
         if getattr(self, "_online_reload", None) is None or not self._weight_update_active:
             return super().update_weights(update_info)
@@ -569,6 +572,7 @@ class NPUWorker(GPUWorker):
             self._discard_online_update()
             raise
 
+    @report_operation("finish")
     def finish_weight_update(self) -> None:
         guard = getattr(self, "_online_reload", None)
         if guard is None or not self._weight_update_active:
@@ -1147,6 +1151,7 @@ class NPUWorker(GPUWorker):
             output.__class__ = AscendAsyncOutput
         return output
 
+    @report_operation("load")
     def load_model(self) -> None:
         if self.vllm_config.model_config.enable_sleep_mode:
             allocator = CaMemAllocator.get_instance()

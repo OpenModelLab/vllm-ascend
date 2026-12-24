@@ -24,6 +24,7 @@ from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import Un
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
 from vllm.model_executor.layers.quantization import register_quantization_config
 from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
+from vllm.model_executor.layers.quantization.compressed_tensors.utils import should_ignore_layer
 from vllm.model_executor.layers.quantization.online.base import OnlineQuantizationConfig
 from vllm.model_executor.layers.quantization.online.mxfp8 import Mxfp8OnlineLinearMethod, Mxfp8OnlineMoEMethod
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
@@ -78,6 +79,7 @@ class AscendOnlineQuantizationConfig(OnlineQuantizationConfig):
                     "OQ_CAPABILITY: HiF8 Linear/MoE requires static channel weights and dynamic tensor activations"
                 )
         super().__init__(args)
+        self.ignored_prefixes: set[str] = set()
 
     def _get_method_cls(
         self, spec: QuantSpec | None, table: dict[QuantKey, type], layer_cls: type[torch.nn.Module]
@@ -128,7 +130,17 @@ class AscendOnlineQuantizationConfig(OnlineQuantizationConfig):
             and prefix.rsplit(".", 1)[-1] != "lm_head"
         ):
             return None
-        return super().resolve_quant_method_cls(layer_cls, prefix)
+        resolved = super().resolve_quant_method_cls(layer_cls, prefix)
+        if (
+            resolved is None
+            and self.ignored_layers
+            and issubclass(layer_cls, (LinearBase, RoutedExperts, ParallelLMHead))
+            and should_ignore_layer(
+                prefix, ignore=self.ignored_layers, fused_mapping=self.packed_modules_mapping, use_fnmatch=True
+            )
+        ):
+            self.ignored_prefixes.add(prefix)
+        return resolved
 
     def get_quant_method(self, layer: torch.nn.Module, prefix: str) -> QuantizeMethodBase | None:
         method = super().get_quant_method(layer, prefix)

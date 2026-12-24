@@ -10,6 +10,7 @@ from vllm.model_executor.utils import is_weights_pre_processed, replace_paramete
 from vllm_ascend.quantization.method_adapters import AscendFusedMoEMethod
 from vllm_ascend.quantization.methods.w8a8.fp8_block import _mx_quantize
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicFusedMoEMethod
+from vllm_ascend.quantization.online_report import report_conversion
 
 
 class AscendOnlineFusedMoEMethod(AscendFusedMoEMethod, OnlineMoEMethodBase):
@@ -54,6 +55,7 @@ class AscendOnlineFusedMoEMethod(AscendFusedMoEMethod, OnlineMoEMethodBase):
             self, layer, num_experts, hidden_size, intermediate_size_per_partition, params_dtype, **extra_weight_attrs
         )
 
+    @report_conversion
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if getattr(layer, "_already_called_process_weights_after_loading", False):
             return

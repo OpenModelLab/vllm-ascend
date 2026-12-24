@@ -10,6 +10,7 @@ from vllm.model_executor.utils import is_weights_pre_processed, replace_paramete
 
 from vllm_ascend.quantization.method_adapters import AscendLinearMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLinearMethod
+from vllm_ascend.quantization.online_report import report_conversion
 
 # Bound a float32 tile to 16 MiB. The collective operates on the full
 # vector of per-row maxima, so its shape is independent of the tile size.
@@ -130,6 +131,7 @@ class AscendOnlineInt8LinearMethod(OnlineLinearBase):
             **extra_weight_attrs,
         )
 
+    @report_conversion
     def process_weights_after_loading(self, layer):
         if getattr(layer, "_already_called_process_weights_after_loading", False):
             return
