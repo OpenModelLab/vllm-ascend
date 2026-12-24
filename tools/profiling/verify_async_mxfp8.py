@@ -119,7 +119,7 @@ class Bridge:
         return result
 
 
-async def switch(engine, source, old, new, fault):
+async def drain(engine, old, new):
     progress = {}
     names = [f"stream-{old}-{i}" for i in (0, 1)]
     await engine.collective_rpc("mx_trace_start")
@@ -159,8 +159,10 @@ async def switch(engine, source, old, new, fault):
             if not task.done():
                 task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-    calls = (await engine.collective_rpc("mx_trace_stop"))[0]
-    replays = {str(k): v for k, v in calls.items()}
+    calls = await engine.collective_rpc("mx_trace_stop")
+    if not calls or any(peer != calls[0] for peer in calls):
+        raise ValueError("inconsistent graph replay across ranks")
+    replays = {str(k): v for k, v in calls[0].items()}
     if not replays.get("2"):
         raise ValueError(f"no two-stream graph replay {replays}")
     print("DRAIN", old, new, started, replays, flush=True)
@@ -168,6 +170,13 @@ async def switch(engine, source, old, new, fault):
     row = dict(
         at_refusal=at_refusal, replays=replays, in_flight=started, drained=drained, retries=failures, old=old, new=new
     )
+    row["trace_ranks"] = len(calls)
+    return row
+
+
+async def switch(engine, source, old, new, fault):
+    row = await drain(engine, old, new)
+    failures = row["retries"]
     if fault:
         bad = Bridge(engine, "failed-" + new)
         row["fault"] = await asyncio.to_thread(send, bad, source, "bad", "missing")
@@ -264,18 +273,22 @@ def validate(report, reference=None):
             and u["seconds"] > 0
         ):
             raise ValueError("unexpected IPC allocation or transfer")
-        if len(s["drained"]) != 2 or s["replays"].get("2", 0) <= 0:
-            raise ValueError("missing concurrent streams")
-        for k, out in enumerate(s["drained"]):
-            name = f"stream-{old}-{k}"
-            if (
-                out["name"] != name
-                or out["version"] != old
-                or out["tokens"] != 96
-                or out["spans"] != [[old, 0, 96]]
-                or not 0 < s["in_flight"][name] <= s["at_refusal"][name] < 96
-            ):
-                raise ValueError("mixed or already completed stream")
+        check_drain(s, old)
+
+
+def check_drain(s, old):
+    if len(s["drained"]) != 2 or s["replays"].get("2", 0) <= 0:
+        raise ValueError("missing concurrent streams")
+    for k, out in enumerate(s["drained"]):
+        name = f"stream-{old}-{k}"
+        if (
+            out["name"] != name
+            or out["version"] != old
+            or out["tokens"] != 96
+            or out["spans"] != [[old, 0, 96]]
+            or not 0 < s["in_flight"][name] <= s["at_refusal"][name] < 96
+        ):
+            raise ValueError("mixed or already completed stream")
 
 
 class ShutdownOnce:
