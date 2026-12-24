@@ -239,7 +239,7 @@ def test_hif8_reference_counts_transposed_expert_errors(monkeypatch):
 
     import torch
 
-    from tools.profiling.reference_glm5_hif8 import compare_chunks
+    from tools.profiling.reference_glm5_hif8 import compare_chunks, tensor_digest
 
     # The synthetic cast isolates chunk slicing and layout from NPU rounding.
     monkeypatch.setattr(torch.Tensor, "npu", lambda x: x, raising=False)
@@ -261,7 +261,7 @@ def test_hif8_reference_counts_transposed_expert_errors(monkeypatch):
         w_offset=torch.zeros_like(scales),
     )
     check = compare_chunks(layer, "w", chunks)
-    assert check["observed"] == check["reference"]
+    assert check["observed"] == check["reference"] == tensor_digest(layer, "w")
     assert check["matrices"] == 5 and check["elements"] == 30 and check["scales"] == 10
     layer.w[0, 1, 1] += 1
     layer.w_scale[4, 0] += 1
@@ -286,3 +286,169 @@ def test_hif8_bf16_margin_includes_boundary_and_ties():
     assert groups["gt_0.5"] == dict(total=196, flips=1, lost=0, gained=0)
     with pytest.raises(ValueError, match="targets"):
         by_bf16_margin(base, dict(online, gold=[1] * 198))
+
+
+@pytest.mark.parametrize(
+    ("suffix", "expected"),
+    [
+        ("0.mlp.down_proj.weight", True),
+        ("2.mlp.gate_proj.weight", True),
+        ("3.mlp.shared_experts.up_proj.weight", True),
+        ("44.mlp.experts.287.gate_proj.weight", True),
+        ("45.mlp.experts.1.up_proj.weight", False),
+        ("0.mlp.experts.0.down_proj.weight", False),
+        ("3.mlp.experts.288.gate_proj.weight", False),
+        ("3.mlp.down_proj.weight", False),
+        ("38.self_attn.q_proj.weight", False),
+        ("1.mlp.gate.weight", False),
+    ],
+)
+def test_hif8_offline_selection(suffix, expected):
+    from tools.profiling.export_glm5_hif8 import selected
+
+    assert selected("model.language_model.layers." + suffix) == expected
+
+
+def hif8_pair_fixture():
+    from tools.profiling.export_glm5_hif8 import INDEX, TARGETS, TOTAL
+
+    offline, online = example(True), example(True)
+    offline["source"] = "offline"
+    offline["checkpoint"] = {
+        "config.json": offline["hashes"]["config.json"],
+        INDEX: "f" * 64,
+        "quant_model_description.json": "c" * 64,
+        "file_bytes": TOTAL + 1024,
+        "total": TOTAL,
+        "projections": TARGETS,
+        "shards": 120,
+    }
+    reference = make_hif8_reconstruction()
+    for rec in (offline, online):
+        for r in rec["ranks"]:
+            r["source"] = rec["source"]
+            r["placement"] = {}
+            for row in r["rows"]:
+                expert = row["key"] != "weight"
+                if expert:
+                    layer = row["name"].split(".")[3]
+                    r["placement"][row["name"]] = reference[r["rank"]]["placement"][layer].copy()
+                if rec is offline:
+                    adapter = "AscendFusedMoEMethod" if expert else "AscendLinearMethod"
+                else:
+                    adapter = "AscendOnlineHiF8MoEMethod" if expert else "AscendOnlineHiF8LinearMethod"
+                row.update(
+                    digest="b" * 64,
+                    scheme="AscendW8A8HIF8FusedMoEMethod" if expert else "AscendW8A8HIF8LinearMethod",
+                    adapter=adapter,
+                    activation="dynamic_pertensor",
+                    maximum=16.0,
+                )
+    return offline, online, dict(source="online", hashes=online["hashes"].copy(), checks=reference)
+
+
+def test_hif8_dual_reference():
+    from tools.profiling.compare_glm5_hif8_pair import compare_weights
+
+    a, b, anchor = hif8_pair_fixture()
+    assert compare_weights(a, b, anchor) == dict(projections=1392, different=[], reference_differences=[])
+    assert compare_weights(a, b)["reference_differences"] is None
+    a["ranks"][5]["rows"][-1]["digest"] = "a" * 64
+    result = compare_weights(a, b, anchor)
+    assert len(result["different"]) == 1 and not result["reference_differences"]
+    b["ranks"][5]["rows"][-1]["digest"] = "a" * 64
+    result = compare_weights(a, b, anchor)
+    assert len(result["reference_differences"]) == 1 and not result["different"]
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["adapter", "activation", "scheme", "maximum", "duplicate", "source", "inventory", "order", "missing", "anchor"],
+)
+def test_hif8_pair_rejects_wrong_recipe(field):
+    from tools.profiling.compare_glm5_hif8_pair import compare_weights
+
+    a, b, anchor = hif8_pair_fixture()
+    rank = a["ranks"][1]
+    if field == "inventory":
+        a["checkpoint"]["total"] -= 1
+    elif field == "order":
+        next(iter(rank["placement"].values())).reverse()
+    elif field == "duplicate":
+        rank["rows"].append(rank["rows"][0])
+    elif field == "missing":
+        rank["rows"].pop()
+    elif field == "anchor":
+        anchor["hashes"]["config.json"] = "e" * 64
+    elif field == "source":
+        rank["source"] = "online"
+    else:
+        rank["rows"][0][field] = "wrong"
+    with pytest.raises(ValueError):
+        compare_weights(a, b, anchor)
+
+
+@pytest.mark.parametrize("fail", ["allocate", "writer", "none"])
+def test_hif8_memfd_lifetime(tmp_path, monkeypatch, fail):
+    import json
+    import os
+    from types import SimpleNamespace
+
+    from tools.profiling import export_glm5_hif8 as ex
+
+    if not hasattr(os, "memfd_create"):
+        pytest.skip("Linux memfd required")
+    root = tmp_path / "offline"
+    monkeypatch.setattr(ex, "check_memory", lambda _: None)
+    names = ["shard", "missing"] if fail == "allocate" else ["shard"]
+    monkeypatch.setattr(ex, "sources", lambda _: ({}, names))
+    created = []
+    allocate = os.memfd_create
+
+    def create(name, flags):
+        if created and fail == "allocate":
+            raise OSError("allocation failed")
+        created.append(allocate(name, flags))
+        return created[-1]
+
+    monkeypatch.setattr(ex.os, "memfd_create", create)
+    for name in (
+        "config.json",
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "processor_config.json",
+        "chat_template.jinja",
+        "generation_config.json",
+    ):
+        (tmp_path / name).write_text("{}")
+
+    def writer(args, *, pass_fds, input, check):
+        assert list(pass_fds) == json.loads(input) and check
+        os.write(pass_fds[0], b"abc")
+        if fail == "writer":
+            raise OSError("writer failed")
+        for name in (ex.INDEX, "quant_model_description.json"):
+            (root / name).write_text("{}")
+
+    def verify(_):
+        assert (root / "shard").read_bytes() == b"abc"
+        with pytest.raises(OSError):
+            (root / "shard").write_bytes(b"d")
+        assert json.loads((root / "ready").read_bytes())["file_bytes"] == 3
+        (root / "release").touch()
+
+    monkeypatch.setattr(ex, "subprocess", SimpleNamespace(run=writer))
+    monkeypatch.setattr(ex, "time", SimpleNamespace(sleep=verify, monotonic=lambda: 1))
+    if fail == "none":
+        ex.hold(tmp_path, root, 60)
+    else:
+        with pytest.raises(OSError, match="failed"):
+            ex.hold(tmp_path, root, 60)
+    assert len(created) == 1
+    with pytest.raises(OSError):
+        os.fstat(created[0])
+    assert not root.exists()
+    root.mkdir()
+    with pytest.raises(FileExistsError):
+        ex.hold(tmp_path, root, 60)
+    assert root.is_dir()

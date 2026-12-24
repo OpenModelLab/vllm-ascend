@@ -29,7 +29,7 @@ def layout(online):
 
 
 def validate_weights(data, source):
-    online = source == "online"
+    online = source in ("online", "offline")
     if data["source"] != source or sorted(data["cards"]) != list("01234567") or not 0 < data["ready"] < math.inf:
         raise ValueError("Unexpected source, cards or initialization")
     hashes = data["hashes"]

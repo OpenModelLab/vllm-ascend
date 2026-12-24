@@ -25,7 +25,7 @@ def normalize(full, rank, axis):
     return (local.float() / scale.unsqueeze(-1)).bfloat16(), scale
 
 
-def compare_chunks(layer, key, chunks):
+def logical_storage(layer, key):
     import torch
     import torch_npu
 
@@ -40,6 +40,70 @@ def compare_chunks(layer, key, chunks):
     if actual.ndim == 2:
         actual = actual.unsqueeze(0)
     scales = scale.view(*actual.shape[:2])
+    return actual, scales
+
+
+def tensor_digest(layer, key):
+    """Use the same per-chunk byte order as the BF16 reconstruction."""
+    actual, scales = logical_storage(layer, key)
+    digest = hashlib.sha256()
+    for i in range(0, len(actual), 4):
+        digest.update(actual[i : i + 4].contiguous().cpu().numpy())
+        digest.update(scales[i : i + 4].contiguous().cpu().numpy())
+    return digest.hexdigest()
+
+
+def inspect_hif8(model, rank, source):
+    import torch
+    from vllm.distributed import get_ep_group, get_tp_group
+
+    from tools.profiling.compare_glm5_arithmetic import layout
+
+    if get_tp_group().rank_in_group != rank or get_tp_group().world_size != 8 or get_ep_group().world_size != 8:
+        raise ValueError("Expected TP8 and EP8")
+    rows = []
+    placement = {}
+    expected = layout(True)
+    for name, key in expected:
+        layer = model.get_submodule(name)
+        method = layer.quant_method
+        scheme = method.quant_method
+        w = getattr(layer, key)
+        scale = getattr(layer, key + "_scale")
+        if w.device.type != "npu" or scale.device != w.device:
+            raise ValueError("Expected resident HiF8 tensors")
+        if key == "w13_weight":
+            placement[name] = expert_ids(layer)
+        rows.append(
+            dict(
+                name=name,
+                key=key,
+                shape=list(w.shape),
+                bytes=w.nbytes,
+                scales=scale.numel(),
+                adapter=type(method).__name__,
+                scheme=type(scheme).__name__,
+                activation=scheme.act_quant_mode,
+                maximum=scheme.dst_type_max,
+                digest=tensor_digest(layer, key),
+            )
+        )
+    return dict(
+        source=source,
+        rank=rank,
+        ep_rank=get_ep_group().rank_in_group,
+        allocated=torch.npu.memory_allocated(),
+        peak=torch.npu.max_memory_allocated(),
+        placement=placement,
+        rows=rows,
+    )
+
+
+def compare_chunks(layer, key, chunks):
+    import torch
+    import torch_npu
+
+    actual, scales = logical_storage(layer, key)
     observed = hashlib.sha256()
     reference = hashlib.sha256()
     count = 0
@@ -64,8 +128,8 @@ def compare_chunks(layer, key, chunks):
         raise ValueError("Missing HiF8 shard")
     return dict(
         matrices=count,
-        elements=w.numel(),
-        scales=scale.numel(),
+        elements=actual.numel(),
+        scales=scales.numel(),
         changed=different,
         scale_changes=scale_changes,
         observed=observed.hexdigest(),

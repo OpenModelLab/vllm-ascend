@@ -55,7 +55,7 @@ def check_runs(record, source):
     validate_weights(record, source)
     if record["cards"] != list("01234567") or record["config"] != settings(source):
         raise ValueError("Unexpected GLM configuration")
-    check_execution(record, True, parameters=348 if source == "online" else 174, world=8)
+    check_execution(record, True, parameters=174 if source == "bf16" else 348, world=8)
     if len(record["runs"]) != 2:
         raise ValueError("Missing GPQA repeat")
     for run in record["runs"]:
@@ -70,16 +70,20 @@ def public_results(bf16, online):
         check_runs(r, src)
     if bf16["hashes"] != online["hashes"]:
         raise ValueError("Different checkpoints")
+    return dict(benchmark=benchmark_rows(bf16, online, "bf16"), reference=check_reference(online["checks"]))
+
+
+def benchmark_rows(baseline, online, baseline_name):
     rows = []
     for i, b in enumerate(BATCHES):
-        a, c = [r["bench"][str(b)] for r in (bf16, online)]
+        a, c = [r["bench"][str(b)] for r in (baseline, online)]
         if a["inputs"] != c["inputs"]:
             raise ValueError("Unpaired benchmark prompts")
         base = stats(a, b)
         test = stats(c, b)
         match = sum(left["digest"] == right["digest"] for left, right in zip(a["samples"], c["samples"], strict=True))
-        same = sum(x == y for x, y in zip(bf16["trials"][i]["tokens"], online["trials"][i]["tokens"], strict=True))
-        for source, summary in (("bf16", base), ("online", test)):
+        same = sum(x == y for x, y in zip(baseline["trials"][i]["tokens"], online["trials"][i]["tokens"], strict=True))
+        for source, summary in ((baseline_name, base), ("online", test)):
             rows.append(
                 dict(
                     source=source,
@@ -90,7 +94,7 @@ def public_results(bf16, online):
                     ratio_pct=100 * summary["median_tps"] / base["median_tps"],
                 )
             )
-    return dict(benchmark=rows, reference=check_reference(online["checks"]))
+    return rows
 
 
 def by_bf16_margin(base, online):

@@ -40,14 +40,21 @@ def settings(source):
             load_format="ascend_online",
             quantization_config=dict(linear=SPEC, moe=SPEC, ignore=["*.self_attn.*", "visual.*", "*.visual.*"]),
         )
+    elif source == "offline":
+        cfg.update(quantization="ascend")
     elif source != "bf16":
-        raise ValueError("Expected BF16 or online HiF8")
+        raise ValueError("Expected BF16, offline or online HiF8")
     return cfg
 
 
 class PrecisionAudit(GlmGraphAudit):
-    def precision_weights(self, source):
-        result = json.loads(ArithmeticAudit.arithmetic_weights(self, source))
+    def precision_weights(self, source, digests=False):
+        if digests:
+            from tools.profiling.reference_glm5_hif8 import inspect_hif8
+
+            result = inspect_hif8(self.get_model(), self.rank, source)
+        else:
+            result = json.loads(ArithmeticAudit.arithmetic_weights(self, source))
         result["captured"] = sorted(self.model_runner.cudagraph_manager.captured_token_counts())
         return json.dumps(result)
 
@@ -57,12 +64,14 @@ class PrecisionAudit(GlmGraphAudit):
         return json.dumps(verify_rank(self.get_model(), Path(root), self.rank))
 
 
-def run(model, source, payload, reference=False, interim=None):
+def run(model, source, payload, reference=False, interim=None, offline=None, digests=False):
     from vllm import LLM, SamplingParams
 
     verify(**payload)
     cards = os.environ["ASCEND_RT_VISIBLE_DEVICES"].split(",")
-    if cards != list("01234567") or (source == "bf16" and reference):
+    if (source == "offline") != (offline is not None) or (offline is not None and not digests):
+        raise ValueError("Offline mode requires --offline and --digests")
+    if cards != list("01234567") or (source != "online" and reference) or (source == "bf16" and digests):
         raise ValueError("Expected TP8/EP8. Reference reconstruction requires online weights")
     hashes = {
         f: hashlib.sha256((model / f).read_bytes()).hexdigest()
@@ -74,21 +83,26 @@ def run(model, source, payload, reference=False, interim=None):
             "tokenizer_config.json",
         )
     }
+    checkpoint = None
+    if offline is not None:
+        from tools.profiling.export_glm5_hif8 import manifest
+
+        checkpoint = manifest(model, offline)
     cfg = settings(source)
     start = time.perf_counter()
-    llm = LLM(model=str(model), worker_extension_cls="tools.profiling.probe_glm5_hif8.PrecisionAudit", **cfg)
+    llm = LLM(model=str(offline or model), worker_extension_cls="tools.profiling.probe_glm5_hif8.PrecisionAudit", **cfg)
     try:
         ready = time.perf_counter() - start
         print("READY", source, ready, flush=True)
         ranks = sorted(
-            map(json.loads, llm.collective_rpc("precision_weights", args=(source,))), key=lambda r: r["rank"]
+            map(json.loads, llm.collective_rpc("precision_weights", args=(source, digests))), key=lambda r: r["rank"]
         )
         print("AUDIT", [(r["rank"], len(r["rows"]), r["captured"]) for r in ranks], flush=True)
         names = []
         for row in ranks[0]["rows"]:
             name = row["name"] + "." + row["key"]
             names.append(name)
-            if source == "online":
+            if source != "bf16":
                 names.append(name + "_scale")
         before = llm.collective_rpc("glm_addresses", args=(names,))
         params = SamplingParams(temperature=0, seed=42, ignore_eos=True, max_tokens=16)
@@ -120,6 +134,8 @@ def run(model, source, payload, reference=False, interim=None):
             runs=runs,
             bench=bench,
         )
+        if checkpoint is not None:
+            result["checkpoint"] = checkpoint
         if interim is not None:
             with interim.open("x") as snapshot:
                 interim.chmod(0o600)
@@ -136,16 +152,26 @@ def run(model, source, payload, reference=False, interim=None):
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("model", type=Path)
-    p.add_argument("source", choices=["bf16", "online"])
+    p.add_argument("source", choices=["bf16", "online", "offline"])
     p.add_argument("output", type=Path)
     p.add_argument("inputs", type=Path)
     p.add_argument("--reference", action="store_true", help="Check the HiF8 projections after measurement")
     p.add_argument("--interim", type=Path, help="Private snapshot of measurements before reconstruction")
+    p.add_argument("--offline", type=Path, help="Sealed temporary ModelSlim checkpoint")
+    p.add_argument("--digests", action="store_true", help="Record HiF8 dispatch, expert ownership and logical SHA-256")
     args = p.parse_args()
     with args.output.open("x") as f:
         args.output.chmod(0o600)
         json.dump(
-            run(args.model, args.source, json.loads(args.inputs.read_bytes()), args.reference, args.interim),
+            run(
+                args.model,
+                args.source,
+                json.loads(args.inputs.read_bytes()),
+                args.reference,
+                args.interim,
+                args.offline,
+                args.digests,
+            ),
             f,
             allow_nan=False,
         )

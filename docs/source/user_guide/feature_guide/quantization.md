@@ -489,7 +489,7 @@ umask 077
 export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 export VLLM_USE_V2_MODEL_RUNNER=1 HCCL_OP_EXPANSION_MODE=AIV
 export VLLM_WORKER_MULTIPROC_METHOD=spawn OMP_NUM_THREADS=4
-export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=4200 VLLM_RPC_TIMEOUT=4800000
+export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=4200
 src=/models/GLM-5.3-Flash-BF16
 python -m tools.profiling.probe_glm5_gpqa /models/GLM-5.3-Flash prepare inputs.json /data/gpqa_diamond/train.jsonl
 python -m tools.profiling.probe_glm5_hif8 "$src" bf16 base.json inputs.json
@@ -510,6 +510,48 @@ cast. It checks codes and FP32 scales after restoring logical layout.
 Any mismatch makes the comparison exit with a nonzero status. This check
 shares the hardware cast with the online method. A throughput comparison
 with an offline engine requires a separate run using the same recipe.
+
+#### Compare with a temporary ModelSlim HiF8 engine
+
+Use the same worker settings, source directory and private inputs as above.
+Reserve eight A5 devices. The writer uses one device, releases it and
+leaves a CPU process holding 120 sealed memory files. For this specific
+checkpoint, budget 315 GiB of host RAM for the payload plus conversion
+and engine headroom. Check host and container limits separately. Allow
+at least 6 GiB free in `/dev/shm` for staging a single shard. The source
+directory stays read-only. Use a new private output directory for each run.
+
+Start the holder in a separate terminal in the same container. Wait for its
+`EXPORTED` line before launching the engines. The timeout starts after export.
+
+```bash
+umask 077
+ASCEND_RT_VISIBLE_DEVICES=0 OMP_NUM_THREADS=4 \
+  python -m tools.profiling.export_glm5_hif8 /models/GLM-5.3-Flash-BF16 "$PWD/offline-glm" --seconds 7200
+```
+
+In the first terminal, check that all eight devices are free before each
+launch. Release the memory files after the offline engine exits.
+
+```bash
+python -m tools.profiling.probe_glm5_hif8 "$src" offline slim.json inputs.json \
+  --digests --offline "$PWD/offline-glm"
+touch "$PWD/offline-glm/release"
+python -m tools.profiling.probe_glm5_hif8 "$src" online fresh.json inputs.json --digests
+python -m tools.profiling.compare_glm5_hif8_pair slim.json fresh.json --anchor online.json > pair.json
+```
+
+The exporter converts the MLP projections in layers 0 through 44. It keeps
+attention, vision, the prediction layer and the output head unchanged.
+The offline engine uses `quantization="ascend"` and the ModelSlim description.
+The online engine starts from BF16. Both probes collect SHA-256 digests
+before measuring throughput. The optional `--anchor` compares the online
+digests with the independent reconstruction from the previous section.
+A shared deviation can survive a two-way comparison. Inspect paired scores,
+replay sequences and benchmark output digests separately. A throughput
+ratio of 100 means equal median throughput. The in-memory checkpoint and
+the source filesystem have different I/O costs, so compare steady-state
+performance separately from initialization time.
 
 ### Convert Qwen3.5 block FP8 directly to HiF8
 
