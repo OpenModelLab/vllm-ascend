@@ -1,9 +1,11 @@
 """CPU tests for MXFP8 comparison and graph replay checks."""
 
+import sys
 from types import SimpleNamespace
 
 import pytest
 
+from tools.profiling import bench_qwen3_mxfp8 as bench
 from tools.profiling.bench_qwen3_mxfp8 import questions
 from tools.profiling.compare_qwen3_mxfp8 import SHAPES, compare, compare_answers, validate
 from tools.profiling.mxfp8_audit import MxAudit
@@ -174,3 +176,26 @@ def test_tp2_rejects_incomplete_or_unmatched_runs(fault):
         online["bench"][0]["elapsed"].pop()
     with pytest.raises(ValueError):
         compare(parallel("offline"), online)
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_explicit_shutdown_after_benchmark(monkeypatch, failed):
+    events = []
+    core = SimpleNamespace(shutdown=lambda *, timeout: events.append(("shutdown", timeout)))
+    llm = SimpleNamespace(llm_engine=SimpleNamespace(engine_core=core))
+    monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace(LLM=lambda **kwargs: llm))
+
+    def measure(engine, args):
+        assert engine is llm
+        events.append(("measure", args.tp))
+        if failed:
+            raise RuntimeError("audit failed")
+
+    monkeypatch.setattr(bench, "measure", measure)
+    args = SimpleNamespace(tp=2, mode="graph", source="online", model="test")
+    if failed:
+        with pytest.raises(RuntimeError, match="audit failed"):
+            bench.run(args)
+    else:
+        bench.run(args)
+    assert events == [("measure", 2), ("shutdown", 30)]

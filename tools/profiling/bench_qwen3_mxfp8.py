@@ -171,6 +171,15 @@ def run(args):
         seed=42,
         **kwargs,
     )
+    try:
+        measure(llm, args)
+    finally:
+        llm.llm_engine.engine_core.shutdown(timeout=30)
+
+
+def measure(llm, args):
+    tp = args.tp
+    graph = args.mode == "graph"
     audits = [json.loads(raw) for raw in llm.collective_rpc("mx_inspect", args=(tp,))]
     if [x["rank"] for x in audits] != list(range(tp)) or any(len(x["rows"]) != 146 for x in audits):
         raise RuntimeError("Incomplete Qwen3 audit")
