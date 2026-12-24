@@ -3,6 +3,31 @@
 import pytest
 
 from tools.profiling.online_quant_memory import PROJECTIONS, expected_bf16, match_allocations, summarize, validate
+from tools.profiling.verify_qwen35_mxfp8_moe import summarize_trace
+
+
+def test_moe_load_counts_two_storages_as_one_layer():
+    units = {}
+    events = []
+    for i in range(40):
+        tag = f"layer.{i}"
+        for addr, param in enumerate(("w13_weight", "w2_weight"), 1):
+            units[f"{tag}.{param}"] = dict(
+                layer=tag,
+                address=addr,
+                size=100,
+                prior_read_done=True,
+                shards=[[None, "cpu", "torch.bfloat16", 50]],
+                conversion=100,
+            )
+            events.append(dict(action="alloc", addr=addr, size=128, stream=1, user_metadata=f"online:{tag}"))
+        events.extend(dict(action="free_completed", addr=addr) for addr in (1, 2))
+    match_allocations(units, events)
+    result = summarize_trace({"units": units}, 0)
+    assert result["peak_sources"] == 2 and result["peak_layers"] == 1
+    units["layer.0.w2_weight"]["free"] = len(events)
+    with pytest.raises(ValueError, match="Excess BF16"):
+        summarize_trace({"units": units}, 0)
 
 
 def test_pairs_completed_frees_across_address_reuse():

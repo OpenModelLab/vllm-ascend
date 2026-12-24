@@ -38,6 +38,10 @@ def expected_bf16() -> dict[str, int]:
 def match_allocations(units: dict, events: list) -> None:
     """Pair tagged addresses with free_completed in allocator order, including address reuse."""
     active = {}
+    # One expert layer materializes both w13 and w2 under the same tag.
+    by_storage = {(u.get("layer", name), u["address"]): name for name, u in units.items()}
+    if len(by_storage) != len(units):
+        raise ValueError("Ambiguous storage in the same layer")
     for index, event in enumerate(events):
         action = event["action"]
         addr = event.get("addr")
@@ -47,10 +51,10 @@ def match_allocations(units: dict, events: list) -> None:
                 raise ValueError("Storage reused before free_completed")
             if not tag.startswith("online:"):
                 continue
-            name = tag.removeprefix("online:")
-            unit = units[name]
-            if addr != unit["address"]:
+            name = by_storage.get((tag.removeprefix("online:"), addr))
+            if name is None:
                 continue
+            unit = units[name]
             if "alloc" in unit or event["size"] < unit["size"]:
                 raise ValueError(f"{name}: invalid allocator trace")
             active[addr] = unit

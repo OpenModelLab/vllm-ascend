@@ -17,14 +17,16 @@
 
 import torch
 from vllm.config.quantization import QuantSpec
+from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import UnquantizedFusedMoEMethod
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.layers.quantization import register_quantization_config
 from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
 from vllm.model_executor.layers.quantization.online.base import OnlineQuantizationConfig
-from vllm.model_executor.layers.quantization.online.mxfp8 import Mxfp8OnlineLinearMethod
+from vllm.model_executor.layers.quantization.online.mxfp8 import Mxfp8OnlineLinearMethod, Mxfp8OnlineMoEMethod
 from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
 
 from vllm_ascend.quantization.methods.online.linear import AscendOnlineLinearMethod
+from vllm_ascend.quantization.methods.online.moe import AscendOnlineFusedMoEMethod
 
 
 @register_quantization_config("online")
@@ -39,8 +41,10 @@ class AscendOnlineQuantizationConfig(OnlineQuantizationConfig):
             return None
         if method is Mxfp8OnlineLinearMethod:
             return AscendOnlineLinearMethod
+        if method is Mxfp8OnlineMoEMethod:
+            return AscendOnlineFusedMoEMethod
         raise NotImplementedError(
-            f"Ascend online quantization currently supports only MXFP8 Linear, got {method.__name__}."
+            f"Ascend online quantization currently supports only MXFP8 Linear and MoE, got {method.__name__}."
         )
 
     def get_quant_method(self, layer: torch.nn.Module, prefix: str) -> QuantizeMethodBase | None:
@@ -49,4 +53,8 @@ class AscendOnlineQuantizationConfig(OnlineQuantizationConfig):
             from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 
             return AscendUnquantizedLinearMethod()
+        if type(method) is UnquantizedFusedMoEMethod:
+            from vllm_ascend.ops.fused_moe.routed_experts import AscendUnquantizedFusedMoEMethod
+
+            return AscendUnquantizedFusedMoEMethod(layer.moe_config)
         return method

@@ -10,7 +10,7 @@ from vllm.model_executor.model_loader import default_loader
 from vllm.model_executor.model_loader.reload import layerwise
 
 from tools.profiling.online_quant_memory import match_allocations
-from vllm_ascend.quantization.methods.online import linear
+from vllm_ascend.quantization.methods.online import linear, moe
 from vllm_ascend.worker.worker import NPUWorker
 
 
@@ -34,19 +34,25 @@ class SourceTrace:
         self.quantize = linear._mx_quantize
 
     def materialize_source(self, layer, info):
-        if not isinstance(getattr(layer, "quant_method", None), linear.AscendOnlineLinearMethod):
+        method = getattr(layer, "quant_method", None)
+        if isinstance(method, linear.AscendOnlineLinearMethod):
+            name, keys = layer.prefix, ("weight",)
+        elif isinstance(method, moe.AscendOnlineFusedMoEMethod):
+            name, keys = layer.layer_name, ("w13_weight", "w2_weight")
+        else:
             return self.materialize(layer, info)
-        name = layer.prefix
-        if name in self.units or not layer.weight.is_meta:
+        if not all(getattr(layer, key).is_meta for key in keys):
             raise RuntimeError(f"{name}: repeated or non-meta source")
         shards = []
-        for _, bound in info.loaded_weights:
+        for param, bound in info.loaded_weights:
             args = bound.arguments
             w = args["loaded_weight"]
-            shards.append([args.get("loaded_shard_id"), str(w.device), str(w.dtype), w.numel()])
+            shards.append(
+                [param, args.get("loaded_shard_id", args.get("shard_id")), str(w.device), str(w.dtype), w.numel()]
+            )
         memory = torch.npu.memory
         previous = memory._get_memory_metadata()
-        self.current = name
+        self.current = {}
         # A logical free alone does not prove the last asynchronous read has finished.
         # Query without waiting, so an overlap cannot be hidden by a per-layer sync.
         prior_read_done = self.last_read is None or self.last_read.query()
@@ -55,21 +61,26 @@ class SourceTrace:
             self.materialize(layer, info)
         finally:
             memory._set_memory_metadata(previous)
-        w = layer.weight
-        if w.device.type != "npu" or w.dtype != torch.bfloat16 or not w.is_contiguous():
-            raise RuntimeError(f"{name}: expected a contiguous BF16 NPU source")
-        self.units[name] = dict(
-            address=w.data_ptr(),
-            size=w.untyped_storage().nbytes(),
-            shape=list(w.shape),
-            shards=shards,
-            prior_read_done=prior_read_done,
-        )
+        for key in keys:
+            w = getattr(layer, key)
+            unit = name if key == "weight" else f"{name}.{key}"
+            if unit in self.units or w.device.type != "npu" or w.dtype != torch.bfloat16 or not w.is_contiguous():
+                raise RuntimeError(f"{unit}: expected a unique contiguous BF16 NPU source")
+            self.current[w.data_ptr()] = unit
+            self.units[unit] = dict(
+                layer=name,
+                address=w.data_ptr(),
+                size=w.untyped_storage().nbytes(),
+                shape=list(w.shape),
+                shards=[s[1:] for s in shards if s[0] == key],
+                prior_read_done=prior_read_done,
+            )
 
     def observe_quantize(self, weight, scale_alg):
-        unit = self.units[self.current]
-        if weight.data_ptr() != unit["address"] or "conversion" in unit:
+        key = self.current.get(weight.data_ptr())
+        if key is None or "conversion" in self.units[key]:
             raise RuntimeError(f"{self.current}: extra BF16 copy or repeated conversion")
+        unit = self.units[key]
         result = self.quantize(weight, scale_alg)
         self.last_read = torch.npu.Event()
         self.last_read.record()
@@ -84,6 +95,7 @@ class SourceTrace:
         stack.callback(memory._record_memory_history, enabled=None)
         stack.enter_context(patch.object(layerwise, "materialize_layer", self.materialize_source))
         stack.enter_context(patch.object(linear, "_mx_quantize", self.observe_quantize))
+        stack.enter_context(patch.object(moe, "_mx_quantize", self.observe_quantize))
 
     def finish(self):
         events = torch.npu.memory._snapshot()["device_traces"][torch.npu.current_device()]

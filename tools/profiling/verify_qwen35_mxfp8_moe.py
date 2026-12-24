@@ -1,0 +1,236 @@
+"""Check Qwen3.5-35B-A3B expert layouts and generated tokens on a single A5."""
+
+import argparse
+import json
+from collections import Counter
+from pathlib import Path
+
+from tools.profiling.mxfp8_audit import MxAudit
+
+
+class ExpertAudit(MxAudit):
+    def verify_expert_sources(self, root):
+        """Read the original checkpoint independently from the model loader."""
+        import torch
+        import torch_npu
+        from safetensors import safe_open
+
+        root = Path(root)
+        index = json.loads((root / "model.safetensors.index.json").read_text())["weight_map"]
+        layers = dict(self.model_runner.model.named_modules())
+        checked = 0
+        for i in range(40):
+            prefix = f"language_model.model.layers.{i}.mlp.experts"
+            layer = layers[prefix + ".routed_experts"]
+            for name, projection in (("w13_weight", "gate_up_proj"), ("w2_weight", "down_proj")):
+                key = f"model.language_model.layers.{i}.mlp.experts.{projection}"
+                path = (root / index[key]).resolve()
+                if path.parent != root.resolve():
+                    raise ValueError("Invalid shard path")
+                weight = getattr(layer, name).detach()
+                scale = getattr(layer, name + "_scale").detach()
+                if torch_npu.get_npu_format(weight) not in (0, 2):
+                    weight = torch_npu.npu_format_cast(weight, 2, customize_dtype=torch.float8_e4m3fn)
+                with safe_open(path, framework="pt", device="cpu") as f:
+                    source = f.get_tensor(key)
+                    if source.shape != weight.transpose(1, 2).shape or source.dtype != torch.bfloat16:
+                        raise ValueError(f"Unexpected source {key}")
+                    for start in range(0, len(source), 32):
+                        sl = slice(start, start + 32)
+                        q, s = torch_npu.npu_dynamic_mx_quant(
+                            source[sl].npu(), dst_type=torch.float8_e4m3fn, scale_alg=0
+                        )
+                        if not torch.equal(q.view(torch.uint8), weight[sl].transpose(1, 2).view(torch.uint8)):
+                            raise ValueError(f"Weight mismatch at {key}, experts {sl}")
+                        if not torch.equal(s.view(torch.uint8), scale[sl].transpose(1, 2)):
+                            raise ValueError(f"Scale mismatch at {key}, experts {sl}")
+                        checked += len(q)
+        return checked
+
+    def inspect_experts(self):
+        import torch
+
+        rows = {}
+        methods = Counter()
+        model = self.model_runner.model
+        for name, layer in model.named_modules():
+            method = getattr(layer, "quant_method", None)
+            if method is None:
+                continue
+            methods[type(method).__name__] += 1
+            if not hasattr(layer, "w13_weight") or not hasattr(layer, "w2_weight"):
+                continue
+            attrs = {}
+            for key in ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale"):
+                weight = getattr(layer, key, None)
+                if weight is not None:
+                    attrs[key] = [list(weight.shape), str(weight.dtype), weight.nbytes]
+            rows[name] = dict(method=type(method).__name__, attrs=attrs)
+        return json.dumps(
+            dict(
+                rows=rows,
+                methods=methods,
+                device=torch.npu.get_device_name(0),
+                allocated=torch.npu.memory_allocated(),
+                peak=torch.npu.max_memory_allocated(),
+                parameters=sum(p.nbytes for p in model.parameters()),
+            )
+        )
+
+
+def validate(result):
+    source = result["source"]
+    audit = result["audit"]
+    expected = "AscendUnquantizedFusedMoEMethod" if source == "bf16" else "AscendOnlineFusedMoEMethod"
+    linear = audit["methods"].get("AscendOnlineLinearMethod", 0)
+    if (source == "mixed") != (linear > 0) or audit["methods"].get(expected) != 40:
+        raise ValueError("Unexpected quantization dispatch")
+    shapes = {"w13_weight": [256, 2048, 1024], "w2_weight": [256, 512, 2048]}
+    if source != "bf16":
+        shapes.update(w13_weight_scale=[256, 32, 1024, 2], w2_weight_scale=[256, 8, 2048, 2])
+    if len(audit["rows"]) != 40:
+        raise ValueError("Missing experts")
+    for i in range(40):
+        row = audit["rows"][f"language_model.model.layers.{i}.mlp.experts.routed_experts"]
+        if row["method"] != expected or row["attrs"].keys() != shapes.keys():
+            raise ValueError(f"Unexpected layer {i}")
+        for key, shape in shapes.items():
+            actual, dtype, _ = row["attrs"][key]
+            target = (
+                "torch.bfloat16"
+                if source == "bf16"
+                else ("torch.uint8" if key.endswith("_scale") else "torch.float8_e4m3fn")
+            )
+            if actual != shape or dtype != target:
+                raise ValueError(f"Invalid {key} at {i}")
+    answers = result["answers"]
+    if len(answers) != 4 or not all(a["tokens"] for a in answers):
+        raise RuntimeError("Empty output")
+    if [a["text"] for a in answers[:3]] != ["Paris", "42", "北京"]:
+        raise RuntimeError("Unexpected short answers")
+    if result["graph"] and any(result["replays"].get(str(n), 0) < 1 for n in (1, 2, 4)):
+        raise RuntimeError("Missing decode replay")
+
+
+def summarize_trace(report, linear_count):
+    from tools.profiling.online_quant_memory import summarize
+
+    units = report["units"]
+    summary = summarize(units)
+    layers = {}
+    for name, u in units.items():
+        if "conversion" not in u or not u["shards"] or not u["prior_read_done"]:
+            raise ValueError(f"Incomplete conversion or pending device read at {name}")
+        if any(s[1:3] != ["cpu", "torch.bfloat16"] for s in u["shards"]):
+            raise ValueError(f"Unexpected device staging at {name}")
+        layer = layers.setdefault(u["layer"], {})
+        layer[name] = u
+    spans = {}
+    experts = 0
+    for name, params in layers.items():
+        if set(params) == {name + ".w13_weight", name + ".w2_weight"}:
+            experts += 1
+        elif set(params) != {name}:
+            raise ValueError(f"Missing expert projection at {name}")
+        spans[name] = dict(
+            alloc=min(x["alloc"] for x in params.values()),
+            free=max(x["free"] for x in params.values()),
+            size=sum(x["size"] for x in params.values()),
+            block_bytes=sum(x["block_bytes"] for x in params.values()),
+        )
+    if experts != 40 or len(spans) != 40 + linear_count:
+        raise ValueError("Missing MoE or Linear loading units")
+    summary["peak_layers"] = summarize(spans)["peak_sources"]
+    summary["expert_layers"] = experts
+    if summary["peak_layers"] != 1 or summary["peak_source_bytes"] > 1536 * 1024**2:
+        raise ValueError(f"Excess BF16 residency: {summary}")
+    return summary
+
+
+def run(args):
+    from vllm import LLM, SamplingParams
+
+    kwargs = {}
+    if args.trace:
+        kwargs["worker_cls"] = "tools.profiling.online_quant_worker.LayerwiseTraceWorker"
+    if args.source != "bf16":
+        recipe = {"moe": "mxfp8"}
+        if args.source == "mixed":
+            recipe["linear"] = "mxfp8"
+        kwargs["quantization_config"] = recipe
+    if args.graph:
+        kwargs["compilation_config"] = {"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1, 2, 4]}
+    llm = LLM(
+        model=args.model,
+        language_model_only=True,
+        dtype="bfloat16",
+        tensor_parallel_size=1,
+        seed=42,
+        enforce_eager=not args.graph,
+        max_model_len=1024,
+        max_num_batched_tokens=2048,
+        max_num_seqs=4,
+        enable_prefix_caching=False,
+        kv_cache_memory_bytes=2 * 1024**3,
+        gpu_memory_utilization=0.92,
+        worker_extension_cls="tools.profiling.verify_qwen35_mxfp8_moe.ExpertAudit",
+        **kwargs,
+    )
+    audit = json.loads(llm.collective_rpc("inspect_experts")[0])
+    print("AUDIT", len(audit["rows"]), audit["methods"], audit["allocated"], audit["peak"], audit["parameters"])
+    print("SAMPLE", next(iter(audit["rows"].items()), None))
+    questions = [
+        "What is the capital of France? Just the city name.",
+        "请计算 17 + 25，只回答数字。",
+        "中国的首都是哪里？只回答城市名。",
+        "Explain what a binary tree is in a sentence.",
+    ]
+    prompts = [
+        llm.get_tokenizer().apply_chat_template(
+            [{"role": "user", "content": x}], tokenize=False, add_generation_prompt=True, enable_thinking=False
+        )
+        for x in questions
+    ]
+    if args.graph:
+        llm.collective_rpc("mx_trace_start")
+    counts = {}
+    try:
+        outputs = llm.generate(prompts, SamplingParams(temperature=0, max_tokens=48), use_tqdm=False)
+        if args.graph:
+            for n in (1, 2, 4):
+                llm.generate(prompts[:n], SamplingParams(temperature=0, max_tokens=5, ignore_eos=True), use_tqdm=False)
+    finally:
+        if args.graph:
+            counts = {str(k): v for k, v in llm.collective_rpc("mx_trace_stop")[0].items()}
+            print("REPLAY", counts)
+    answers = [dict(text=r.outputs[0].text.strip(), tokens=list(r.outputs[0].token_ids)) for r in outputs]
+    print("ANSWERS", [r["text"] for r in answers])
+    result = dict(source=args.source, graph=args.graph, audit=audit, answers=answers, replays=counts)
+    validate(result)
+    if args.trace:
+        trace = json.loads(llm.collective_rpc("online_load_report")[0])
+        args.output.with_suffix(".trace.json").write_text(json.dumps(trace), encoding="utf-8")
+        result["summary"] = summarize_trace(trace, audit["methods"].get("AscendOnlineLinearMethod", 0))
+        print("SUMMARY", result["summary"])
+    if args.verify_sources:
+        checked = llm.collective_rpc("verify_expert_sources", args=(args.model,))[0]
+        if checked != 40 * 256 * 2:
+            raise RuntimeError(f"Only checked {checked} projections")
+        print("CHECKED", checked)
+        result["verified_projections"] = checked
+    args.output.write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
+    print("PASS", args.output)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("model")
+    parser.add_argument("--source", choices=["bf16", "moe", "mixed"], required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--graph", action="store_true")
+    parser.add_argument("--verify-sources", action="store_true")
+    parser.add_argument("--trace", action="store_true")
+    args = parser.parse_args()
+    if (args.verify_sources or args.trace) and args.source == "bf16":
+        parser.error("--verify-sources and --trace need quantized experts")
+    run(args)
