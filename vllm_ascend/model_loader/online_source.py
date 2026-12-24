@@ -2,7 +2,7 @@
 """Preflight local, indexed model source weights before layerwise conversion."""
 
 import json
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -67,7 +67,7 @@ def ordered_weights(
     quantized: set[str] = set()
     fp32: set[str] = set()
     if config.model_type == "glm5_next":
-        from .glm5_source import glm5_fp8_shapes, glm5_shapes
+        from .glm5_source import glm5_fp8_order, glm5_fp8_shapes, glm5_shapes
 
         if getattr(config, "quantization_config", None):
             shapes, fp32, quantized = glm5_fp8_shapes(config)
@@ -124,10 +124,13 @@ def ordered_weights(
                 raise ValueError(
                     f"{name}: expected {'/'.join(types)} {expected}, got {view.get_dtype()} {view.get_shape()}"
                 )
+        order: Iterable[str] = shapes
+        if config.model_type == "glm5_next" and quantized:
+            order = glm5_fp8_order(shapes, owners)
         if prefetch is not None:
             # All ranks must derive the same file order, even when the JSON
             # index is shuffled. Read ahead only into the host page cache.
-            files = dict.fromkeys(owners[name] for name in shapes)
+            files = dict.fromkeys(owners[name] for name in order)
             prefetch([str(paths[file]) for file in files])
-        for name in shapes:
+        for name in order:
             yield name, handles[owners[name]].get_tensor(name)

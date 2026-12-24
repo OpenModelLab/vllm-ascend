@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Derive the complete GLM-5.3-Flash checkpoint contract without reading tensor payloads."""
 
+from collections.abc import Iterable
+from itertools import groupby
+
 Shapes = dict[str, tuple[int, ...]]
 
 
@@ -209,3 +212,28 @@ def glm5_fp8_shapes(config) -> tuple[Shapes, set[str], set[str]]:
             f"unexpected {sorted(skipped - excluded - aliases)[:3]}"
         )
     return shapes, fp32, paired
+
+
+def glm5_fp8_order(shapes: Shapes, owners: dict[str, str]) -> list[str]:
+    """Visit whole GLM layers by their first weight shard, independent of index order."""
+    # Published shards follow lexical tensor names, with MTP stored before the
+    # main model. Sorting just by filename would split an expert bank when a
+    # shard contains the end of one layer and the start of another.
+    layers: dict[str, list[str]] = {}
+    prefix = "model.language_model.layers."
+    for name in shapes:
+        key = name.removeprefix(prefix).partition(".")[0] if name.startswith(prefix) else name
+        layers.setdefault(key, []).append(name)
+
+    def first_weight(names: list[str]) -> tuple[str, str]:
+        return min((owners[k], k) for k in names if not k.endswith(".weight_scale_inv"))
+
+    # In this schema each scale is the immediate lexical successor of its
+    # weight, including when its actual owner is a different file.
+    planned = [k for names in sorted(layers.values(), key=first_weight) for k in sorted(names)]
+
+    def shard_runs(keys: Iterable[str]) -> int:
+        return sum(1 for _ in groupby(keys, key=owners.__getitem__))
+
+    # Re-sharded checkpoints can follow the original grouping more closely.
+    return planned if shard_runs(planned) <= shard_runs(shapes) else list(shapes)

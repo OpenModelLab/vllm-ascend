@@ -296,6 +296,14 @@ the original `modules_to_not_convert` list. The linear-attention output
 projection stays floating point while the indexed-attention output
 projection carries block scales.
 
+For this checkpoint, the ordered loader groups each language layer and
+visits layers by their first shard. It keeps each FP8 weight next to its
+scale, even if the two tensors are in different files. If a custom shard
+layout would cause more file switches, the loader retains the original
+model order. This optimization does not affect BF16 checkpoints or the
+default loader. A reduction in file switches does not guarantee a shorter
+startup. Compare repeated launches with the same page cache conditions.
+
 These options select the MLPs on four Ascend 950DT devices. The checkpoint
 configuration continues to handle attention. In particular, the fused Q/KV
 input projection, Q output projection and attention output projection use

@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 import json
+from itertools import groupby
 from types import SimpleNamespace
 
 import pytest
 import torch
 from safetensors.torch import save_file
 
-from vllm_ascend.model_loader.glm5_source import glm5_fp8_shapes, glm5_shapes
+from vllm_ascend.model_loader.glm5_source import glm5_fp8_order, glm5_fp8_shapes, glm5_shapes
 from vllm_ascend.model_loader.online_source import ordered_weights
 
 
@@ -57,7 +58,7 @@ def config():
     )
 
 
-def write(root, c, *, missing=None, malformed=None, wrong_shape=None):
+def write(root, c, *, missing=None, malformed=None, wrong_shape=None, shard=None):
     quantized = set()
     if getattr(c, "quantization_config", None):
         shapes, full, quantized = glm5_fp8_shapes(c)
@@ -75,8 +76,9 @@ def write(root, c, *, missing=None, malformed=None, wrong_shape=None):
             shape = (2, 1)
         if name == malformed:
             dtype = torch.bfloat16 if dtype == torch.float32 else torch.float32
-        index[name] = f"{i % 2}.safetensors"
-        groups[i % 2][name] = torch.full(shape, i, dtype=torch.float32).to(dtype)
+        owner = i % 2 if shard is None else shard(name)
+        index[name] = f"{owner}.safetensors"
+        groups[owner][name] = torch.full(shape, i, dtype=torch.float32).to(dtype)
     (root / "model.safetensors.index.json").write_text(json.dumps({"weight_map": index}))
     for i, group in enumerate(groups):
         save_file(group, root / f"{i}.safetensors")
@@ -259,3 +261,44 @@ def test_glm_fp8_exclusion_contract():
     ignored.append("model.layers.1.self_attn.o_proj")
     with pytest.raises(ValueError, match="unexpected"):
         glm5_fp8_shapes(c)
+
+
+@pytest.mark.parametrize("split,expected", [(False, [0, 1]), (True, [0, 1, 0, 1])])
+def test_glm_fp8_shard_locality_and_prefetch(tmp_path, split, expected):
+    c, paired = fp8_config()
+    # The first file holds MTP and the second holds the main model, except
+    # for the last MTP scale. JSON insertion order must not drive delivery.
+    mtp = "model.language_model.layers.3."
+    split_scale = mtp + "self_attn.q_b_proj.weight_scale_inv"
+
+    def shard(name):
+        return int(not name.startswith(mtp) or (split and name == split_scale))
+
+    write(tmp_path, c, shard=shard)
+    index = tmp_path / "model.safetensors.index.json"
+    mapping = json.loads(index.read_text())["weight_map"]
+    orders = []
+    for keys in (sorted(mapping), sorted(mapping, reverse=True)):
+        index.write_text(json.dumps({"weight_map": {name: mapping[name] for name in keys}}))
+        calls = []
+        names = [k for k, _ in ordered_weights(tmp_path, c, prefetch=calls.append)]
+        assert calls == [[str(tmp_path / f"{i}.safetensors") for i in (0, 1)]]
+        assert sorted(names) == sorted(mapping)
+        assert names[: sum(k.startswith(mtp) for k in names)] == sorted(k for k in names if k.startswith(mtp))
+        assert [k for k, _ in groupby(names, key=shard)] == expected
+        assert all(names[i + 1] == k + "_scale_inv" for i, k in enumerate(names) if k in paired)
+        orders.append(names)
+    assert orders[0] == orders[1]
+
+
+def test_glm_fp8_preserves_better_existing_order():
+    # Artificial export stored in model order, where lexical sorting would
+    # jump back and forth between gate and down projection shards.
+    keys = [
+        f"model.language_model.layers.3.mlp.experts.{i}.{proj}_proj.weight"
+        for i in (0, 1)
+        for proj in ("gate", "up", "down")
+    ]
+    shapes = {k + suffix: (1, 1) for k in keys for suffix in ("", "_scale_inv")}
+    owners = {k: "a" if i < 4 else "b" for i, k in enumerate(shapes)}
+    assert glm5_fp8_order(shapes, owners) == list(shapes)
