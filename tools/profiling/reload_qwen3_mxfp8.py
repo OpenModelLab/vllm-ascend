@@ -69,7 +69,13 @@ class ReloadAudit(MxAudit):
         torch.npu.reset_peak_memory_stats()
         return torch.npu.memory_allocated()
 
-    def receive_packed_bytes(self, meta, handles):
+    def update_memory(self):
+        import torch
+
+        torch.npu.synchronize()
+        return dict(peak=torch.npu.max_memory_allocated(), after=torch.npu.memory_allocated())
+
+    def receive_packed_bytes(self, meta, handles, interrupt=False):
         """Pass only builtin values over msgpack. Restore the fixed uint8 buffer types locally."""
         import torch
 
@@ -85,7 +91,25 @@ class ReloadAudit(MxAudit):
                 torch.uint8,
                 *rest,
             )
-        self.update_weights(dict(meta, ipc_handles=restored))
+        if not interrupt:
+            return self.update_weights(dict(meta, ipc_handles=restored))
+        # Simulate an incomplete payload at the real packed receiver. The
+        # size check must abort before accessing a truncated tensor.
+        before = self._online_reload.generation
+        meta["tensor_sizes"][0] -= 1
+        try:
+            self.update_weights(dict(meta, ipc_handles=restored))
+        except ValueError as exc:
+            if (
+                "metadata says" not in str(exc)
+                or self._weight_update_active
+                or False not in self._incomplete_weight_updates
+            ):
+                raise
+            if self._online_reload.generation != before:
+                raise RuntimeError("Interrupted revision was published") from exc
+            return str(exc)
+        raise RuntimeError("Truncated IPC batch was accepted")
 
 
 def check_match(cold, hot):
@@ -171,7 +195,11 @@ def send(llm, root, tag, fault=None):
                 if args[0] is not torch.Tensor or args[4] is not torch.storage.TypedStorage or args[5] != torch.uint8:
                     raise ValueError(f"Expected packed byte buffer, got {args[0]}, {args[4]}, {args[5]}")
                 handles[device] = [list(args[1]), list(args[2]), args[3], *args[6:]]
-            self.llm.collective_rpc("receive_packed_bytes", args=(meta, handles))
+            interrupt = fault == "truncated" and self.chunks == 2
+            result = self.llm.collective_rpc("receive_packed_bytes", args=(meta, handles, interrupt))[0]
+            if interrupt:
+                self.rejection = result
+                raise InterruptedError(result)
             self.chunks += 1
             self.tensors += len(meta["names"])
 
@@ -187,15 +215,20 @@ def send(llm, root, tag, fault=None):
     try:
         baseline = llm.collective_rpc("reset_update_peak")[0]
         start = perf_counter()
-        engine.send_weights()
+        try:
+            engine.send_weights()
+        except InterruptedError:
+            if fault != "truncated" or not client.rejection:
+                raise
         seconds = perf_counter() - start
+        memory = llm.collective_rpc("update_memory")[0]
         if fault:
             print("REJECTED", fault, client.tensors, client.rejection, flush=True)
-            return dict(fault=fault, tensors=client.tensors, rejection=client.rejection)
+            return dict(fault=fault, tensors=client.tensors, chunks=client.chunks, rejection=client.rejection, **memory)
         print("UPDATED", tag, client.chunks, client.tensors, seconds, flush=True)
         if client.tensors != 399:
             raise ValueError("Incomplete BF16 transfer")
-        return dict(seconds=seconds, chunks=client.chunks, tensors=client.tensors, baseline=baseline)
+        return dict(seconds=seconds, chunks=client.chunks, tensors=client.tensors, baseline=baseline, **memory)
     finally:
         llm.shutdown_weight_transfer_engine()
 
@@ -228,8 +261,10 @@ def main(args):
         if not any(k.endswith(".weight_scale") for k in changed) or b["outputs"] == initial["outputs"]:
             raise ValueError("B must change scales and outputs")
         if args.faults:
-            initial["rejected"] = [send(llm, args.revision, "B", fault) for fault in ("missing", "duplicate")]
-        for tag, src, ref in [("B", args.revision, b), ("A", args.model, initial)]:
+            initial["rejected"] = [
+                send(llm, args.revision, "B", fault) for fault in ("missing", "duplicate", "truncated")
+            ]
+        for tag, src, ref in [("B", args.revision, b), ("A", args.model, initial)] * args.cycles:
             timing = send(llm, src, tag)
             hot = snapshot(llm, tag)
             if hot["generation"] != len(rounds):
@@ -247,8 +282,11 @@ if __name__ == "__main__":
     p.add_argument("--revision")
     p.add_argument("--reference", type=Path)
     p.add_argument("--faults", action="store_true")
+    p.add_argument("--cycles", type=int, default=1)
     p.add_argument("--output", type=Path, required=True)
     args = p.parse_args()
     if bool(args.revision) != bool(args.reference):
         p.error("--revision requires --reference and vice versa")
+    if args.cycles < 1 or (not args.revision and (args.cycles != 1 or args.faults)):
+        p.error("Use at least one cycle and supply a revision for fault injection or repeated updates")
     main(args)
