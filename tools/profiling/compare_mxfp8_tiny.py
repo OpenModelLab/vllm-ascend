@@ -157,7 +157,7 @@ def check_answers(record):
     return record["config"]
 
 
-def summarize(base, trial):
+def answer_metrics(base, trial):
     ga, gb = base["gpqa"], trial["gpqa"]
     pred = [row.index(max(row)) for row in gb["scores"]]
     orig = [row.index(max(row)) for row in ga["scores"]]
@@ -166,10 +166,6 @@ def summarize(base, trial):
     scores = [abs(x - y) for p, q in zip(ga["scores"], gb["scores"], strict=True) for x, y in zip(p, q, strict=True)]
     logits = [abs(x - y) for a, b in same for x, y in zip(a["logits"], b["logits"], strict=True)]
     return dict(
-        mode=trial["change"]["mode"],
-        projections=len(trial["audit"]["projections"]),
-        recoded_bytes=trial["change"]["changed"],
-        replays=sum(trial["calls"].values()),
         correct48=sum(b["text"] == b["target"] for _, b in pairs if b["target"] is not None),
         equal_sequences=len(same),
         equal_text=sum(a["text"] == b["text"] for a, b in pairs),
@@ -180,6 +176,16 @@ def summarize(base, trial):
         changed_choices=sum(x != y for x, y in zip(orig, pred, strict=True)),
         changed_scores=sum(x > 0 for x in scores),
         max_score_delta=max(scores),
+    )
+
+
+def summarize(base, trial):
+    return dict(
+        mode=trial["change"]["mode"],
+        projections=len(trial["audit"]["projections"]),
+        recoded_bytes=trial["change"]["changed"],
+        replays=sum(trial["calls"].values()),
+        **answer_metrics(base, trial),
     )
 
 

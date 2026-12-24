@@ -1,4 +1,4 @@
-"""Count block FP8 weight transformations inside a single test worker."""
+"""Count block FP8 weight transformations inside each test worker."""
 
 import hashlib
 import json
@@ -111,3 +111,19 @@ class BlockAuditWorker(NPUWorker):
                 digests=digests,
             )
         )
+
+    def parallel_block_audit(self):
+        from vllm.distributed import get_ep_group, get_tp_group
+
+        result = json.loads(self.block_audit())
+        tp = get_tp_group()
+        ep = get_ep_group() if self.parallel_config.enable_expert_parallel else None
+        result.update(
+            rank=self.rank,
+            tp_rank=tp.rank_in_group,
+            tp_size=tp.world_size,
+            ep_rank=ep.rank_in_group if ep else 0,
+            ep_size=ep.world_size if ep else 1,
+            captured=sorted(self.model_runner.cudagraph_manager.captured_token_counts()),
+        )
+        return json.dumps(result)

@@ -228,6 +228,64 @@ Use `load_format="ascend_online"` when the deployment requires the checked
 loading order. Measure that configuration separately from the default
 loader above.
 
+### Use the same MXFP8 layer coverage with a published Qwen3.5 FP8 checkpoint
+
+For Qwen3.5-35B-A3B-FP8 with dynamic 128 × 128 block scales, the default
+loader already converts the published FP8 projections to MXFP8 on A5. To
+check the source index and enforce weight/scale ordering, enable the
+ordered loader and select the same projections explicitly. Leave the
+floating-point linear-attention B/A projections out of the recipe.
+Including them adds 30 online Linear modules and changes the comparison.
+
+The example uses two visible Ascend 950DT devices and the V2 model runner.
+Set `VLLM_WORKER_MULTIPROC_METHOD=spawn`, `VLLM_USE_V2_MODEL_RUNNER=1` and
+`HCCL_OP_EXPANSION_MODE=AIV` before starting Python.
+
+```python
+from vllm import LLM, SamplingParams
+
+
+def main():
+    llm = LLM(
+        model="/models/Qwen3.5-35B-A3B-FP8",
+        language_model_only=True,
+        dtype="bfloat16",
+        tensor_parallel_size=2,
+        enable_expert_parallel=False,
+        load_format="ascend_online",
+        safetensors_load_strategy="lazy",
+        quantization_config={
+            "linear": "mxfp8",
+            "moe": "mxfp8",
+            "ignore": [
+                "visual.*", "*.gate", "*.shared_expert_gate", "*.conv1d",
+                "*.in_proj_ba", "*.in_proj_a", "*.in_proj_b",
+            ],
+        },
+        enable_prefix_caching=False,
+        max_model_len=8192,
+        max_num_seqs=8,
+        max_num_batched_tokens=4096,
+        gpu_memory_utilization=0.50,
+        compilation_config={
+            "cudagraph_mode": "FULL_DECODE_ONLY",
+            "cudagraph_capture_sizes": [1, 2, 4, 8],
+        },
+    )
+    print(llm.generate("The capital of France is", SamplingParams(temperature=0, max_tokens=8))[0].outputs[0].text)
+
+
+if __name__ == "__main__":
+    main()
+```
+
+For this checkpoint, the startup summary should report 160 Linear modules
+and 40 expert groups as `existing_repack`. Each selected layer uses the
+current FP8 conversion path once. To run the default control, omit both
+`load_format` and `quantization_config`. Set `enable_expert_parallel=True`
+in both runs to distribute routed experts instead of slicing their
+intermediate dimensions. Compare outputs within the same parallel setup.
+
 ### Convert Qwen3.5 block FP8 directly to HiF8
 
 The same recipe works with the BF16 Qwen3.5-35B-A3B source. This example
