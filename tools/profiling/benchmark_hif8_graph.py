@@ -48,15 +48,22 @@ def measure(llm, size, mode):
     )
 
 
-def run(args):
+def run(args, root):
     from vllm import LLM
 
+    kwargs = (
+        dict(quantization="ascend")
+        if args.offline
+        else dict(
+            quantization_config=dict(linear=SPEC, moe=SPEC, ignore=["visual.*"]),
+            load_format="ascend_online",
+        )
+    )
     sizes = {"sparse": [1, 2, 4], "exact": [1, 2, 3, 4], "eager": []}[args.mode]
     llm = LLM(
-        model=str(args.root),
+        model=str(root),
         language_model_only=True,
-        quantization_config=dict(linear=SPEC, moe=SPEC, ignore=["visual.*"]),
-        load_format="ascend_online",
+        **kwargs,
         dtype="bfloat16",
         tensor_parallel_size=1,
         seed=42,
@@ -67,13 +74,25 @@ def run(args):
         max_num_seqs=4,
         enable_prefix_caching=False,
         kv_cache_memory_bytes=2 * 1024**3,
-        worker_extension_cls="tools.profiling.verify_qwen35_hif8_moe.ExpertAudit",
+        worker_extension_cls="tools.profiling.eval_qwen35_mxfp8.MoeAudit",
     )
     try:
         text = check_generation(llm)
         print("GENERATED", text, flush=True)
-        audit = json.loads(llm.collective_rpc("inspect_hif8", args=(str(args.root), False))[0])
-        assert audit["linear"] == 190 and len(audit["rows"]) == 80 and audit["total"] == 35894659456
+        audit = json.loads(llm.collective_rpc("mx_inspect")[0])
+        audit["linear"] = sum(name.endswith(".weight") for name in audit["rows"])
+        print("AUDIT parameters", audit["linear"], len(audit["rows"]), audit["total"], flush=True)
+        assert audit["linear"] == 190 and len(audit["rows"]) == 270 and audit["total"] == 35894659456
+        for key, row in audit["rows"].items():
+            linear = key.endswith(".weight")
+            expected = (
+                ("AscendLinearMethod" if linear else "AscendFusedMoEMethod")
+                if args.offline
+                else ("AscendOnlineHiF8LinearMethod" if linear else "AscendOnlineHiF8MoEMethod")
+            )
+            assert (
+                row["method"] == expected and row["dtype"] == "torch.uint8" and row["scale_dtype"] == "torch.float32"
+            ), (key, row)
         assert audit["graph_mode"] == ("FULL_DECODE_ONLY" if sizes else "NONE")
         trials = []
         for i in range(10):
@@ -82,10 +101,11 @@ def run(args):
                 trial.update(round=i, warmup=i < 2)
                 trials.append(trial)
                 print("AUDIT", args.mode, i, size, trial["calls"], round(trial["tps"], 3), flush=True)
-        assert llm.collective_rpc("check_expert_pointers") == [80]
+        assert llm.collective_rpc("mx_check_stability") == [270]
         return dict(
             card=os.environ["ASCEND_RT_VISIBLE_DEVICES"],
             model=args.root.name,
+            offline=args.offline,
             mode=args.mode,
             sizes=sizes,
             text=text,
@@ -101,7 +121,16 @@ if __name__ == "__main__":
     p.add_argument("root", type=Path)
     p.add_argument("mode", choices=("sparse", "exact", "eager"))
     p.add_argument("output", type=Path)
+    p.add_argument(
+        "--offline", action="store_true", help="Build a temporary independent HiFloat8 reference before timing"
+    )
     args = p.parse_args()
-    result = run(args)
+    if args.offline:
+        from tools.profiling.export_qwen35_hif8 import reference
+
+        with reference(args.root) as root:
+            result = run(args, root)
+    else:
+        result = run(args, args.root)
     args.output.write_text(json.dumps(result, ensure_ascii=False))
     print("PASS", args.output, args.mode)

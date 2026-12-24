@@ -40,6 +40,39 @@ def test_matched_and_different_tokens():
     assert rows[1]["matched_tokens"] == 1919 and rows[1]["stable_rounds"] == 9
 
 
+def test_compare_serialized_to_online():
+    from tools.profiling.eval_qwen35_mxfp8 import expected_shapes
+
+    runs = [sample("exact"), sample("exact")]
+    for offline, run in enumerate(runs):
+        run["offline"] = bool(offline)
+        run["audit"]["rows"] = {}
+        for k, shape in expected_shapes().items():
+            if k.endswith(".weight"):
+                name = "AscendLinearMethod" if offline else "AscendOnlineHiF8LinearMethod"
+            else:
+                name = "AscendFusedMoEMethod" if offline else "AscendOnlineHiF8MoEMethod"
+            run["audit"]["rows"][k] = dict(
+                method=name,
+                weight="a" * 64,
+                scale="b" * 64,
+                shape=shape,
+                scale_shape=shape[:-2] + shape[-1:],
+                dtype="torch.uint8",
+                scale_dtype="torch.float32",
+            )
+    assert len(compare(runs)) == 4
+    with pytest.raises(ValueError, match="mix"):
+        compare([runs[0], sample()])
+    row = next(iter(runs[1]["audit"]["rows"].values()))
+    row["scale"] = "f" * 64
+    with pytest.raises(ValueError, match="scale mismatch"):
+        compare(runs)
+    row["scale_shape"] = [1]
+    with pytest.raises(ValueError, match="invalid HiFloat8"):
+        compare(runs)
+
+
 @pytest.mark.parametrize(
     "key,value",
     [

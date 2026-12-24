@@ -4,8 +4,36 @@
 import argparse
 import json
 import math
+import re
 from pathlib import Path
 from statistics import median
+
+
+def check_parameters(run):
+    from tools.profiling.eval_qwen35_mxfp8 import expected_shapes
+
+    shapes = expected_shapes()
+    rows = run["audit"]["rows"]
+    if set(rows) != set(shapes) or type(run["offline"]) is not bool:
+        raise ValueError("incomplete HiFloat8 parameter inventory")
+    for key, shape in shapes.items():
+        row = rows[key]
+        linear = key.endswith(".weight")
+        method = (
+            ("AscendLinearMethod" if linear else "AscendFusedMoEMethod")
+            if run["offline"]
+            else ("AscendOnlineHiF8LinearMethod" if linear else "AscendOnlineHiF8MoEMethod")
+        )
+        if (
+            row["method"] != method
+            or row["dtype"] != "torch.uint8"
+            or row["shape"] != shape
+            or row["scale_dtype"] != "torch.float32"
+            or row["scale_shape"] != shape[:-2] + shape[-1:]
+            or not all(re.fullmatch("[0-9a-f]{64}", row[field] or "") for field in ("weight", "scale"))
+        ):
+            raise ValueError(f"invalid HiFloat8 parameter {key}")
+    return {k: (r["weight"], r["scale"]) for k, r in rows.items()}
 
 
 def validate(run):
@@ -14,8 +42,12 @@ def validate(run):
     audit = run["audit"]
     if run["sizes"] != sizes or audit["graph_mode"] != ("FULL_DECODE_ONLY" if sizes else "NONE"):
         raise ValueError("unexpected graph configuration")
-    if audit["linear"] != 190 or len(audit["rows"]) != 80 or audit["total"] != 35894659456:
+    if audit["linear"] != 190 or audit["total"] != 35894659456:
         raise ValueError("unexpected model layout")
+    if "offline" in run:
+        check_parameters(run)
+    elif len(audit["rows"]) != 80 or not isinstance(audit["rows"], list):
+        raise ValueError("unexpected legacy expert inventory")
     if run["text"] != ["Paris", "42", "北京"]:
         raise ValueError("short generation changed")
     groups = {}
@@ -47,6 +79,14 @@ def compare(runs):
     results = [validate(run) for run in runs]
     if not runs or len({r["card"] for r in runs}) != 1 or len({r["model"] for r in runs}) != 1:
         raise ValueError("expected the same physical device and model")
+    if any("offline" in r for r in runs):
+        if not all("offline" in r for r in runs):
+            raise ValueError("do not mix inventory-only and full hash reports")
+        baseline = check_parameters(runs[0])
+        for r in runs[1:]:
+            for name, pair in check_parameters(r).items():
+                if baseline[name] != pair:
+                    raise ValueError(f"weight or scale mismatch: {name}")
     summary = []
     for b in (3, 4):
         first = results[0][b][0]
@@ -66,6 +106,7 @@ def compare(runs):
                 dict(
                     size=b,
                     mode=experiment["mode"],
+                    offline=experiment.get("offline", False),
                     median_tps=median(speeds),
                     min_tps=min(speeds),
                     max_tps=max(speeds),
