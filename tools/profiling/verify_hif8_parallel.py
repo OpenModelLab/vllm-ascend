@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Audit Qwen3.5 BF16 to HiFloat8 TP2 and EP2 using independent full-K encoding."""
+"""Audit Qwen3.5 BF16 or block FP8 to HiFloat8 TP2 and EP2 with full-K encoding."""
 
 import argparse
 import json
 import os
+from contextlib import ExitStack
 from pathlib import Path
 
 from tools.profiling.benchmark_hif8_graph import PROMPTS
@@ -13,30 +14,69 @@ from tools.profiling.verify_qwen3_int8 import check_generation
 from tools.profiling.verify_qwen35_mxfp8_moe import expert_ids, select_shard
 
 
-def check_source(root, mapping, i, layer, ids, name, proj):
+def decode_projection(read, prefix, ids, projection):
+    """Expand the original 128x128 scales by broadcasting, before selecting TP shards."""
+    import torch
+
+    parts = ("gate_proj", "up_proj") if projection == "gate_up_proj" else ("down_proj",)
+    out = []
+    for part in parts:
+        keys = [f"{prefix}.{idx}.{part}.weight" for idx in ids]
+        w = torch.stack([read(k) for k in keys])
+        s = torch.stack([read(k + "_scale_inv") for k in keys])
+        e, n, k = w.shape
+        if (
+            w.dtype != torch.float8_e4m3fn
+            or n % 128
+            or k % 128
+            or s.shape != (e, n // 128, k // 128)
+            or s.dtype not in (torch.bfloat16, torch.float32)
+            or not torch.isfinite(s).all()
+            or (s <= 0).any()
+        ):
+            raise ValueError("invalid block FP8 projection")
+        blocks = w.float().view(e, n // 128, 128, k // 128, 128)
+        out.append((blocks * s.float()[:, :, None, :, None]).reshape(e, n, k))
+    return torch.cat(out, dim=1) if len(out) > 1 else out[0]
+
+
+def check_source(root, mapping, i, layer, ids, name, proj, block):
     import torch
     import torch_npu
     from safetensors import safe_open
 
     cfg = layer.moe_config
-    key = f"model.language_model.layers.{i}.mlp.experts.{proj}"
-    path = (root / mapping[key]).resolve()
-    if path.parent != root.resolve():
-        raise ValueError("invalid checkpoint path")
+    prefix = f"model.language_model.layers.{i}.mlp.experts"
     weight = getattr(layer, name)
     scale = getattr(layer, name + "_scale")
     offset = getattr(layer, name + "_offset")
     assert weight.is_contiguous() and weight.dtype == torch.uint8 and torch_npu.get_npu_format(weight) in (0, 2)
     assert scale.dtype == torch.float32 and offset.dtype == torch.bfloat16 and offset.shape == scale.shape
     assert not offset.count_nonzero().item()
-    with safe_open(path, framework="pt", device="cpu") as f:
-        w = f.get_tensor(key)
-        assert w.dtype == torch.bfloat16 and len(w) == 256
+    with ExitStack() as stack:
+        handles = {}
+
+        def read(key):
+            file = mapping[key]
+            if file not in handles:
+                path = (root / file).resolve()
+                if path.parent != root.resolve():
+                    raise ValueError("invalid checkpoint path")
+                handles[file] = stack.enter_context(safe_open(path, framework="pt", device="cpu"))
+            return handles[file].get_tensor(key)
+
+        if not block:
+            w = read(prefix + "." + proj)
+            assert w.dtype == torch.bfloat16 and len(w) == 256
         for j in range(0, len(ids), 8):
             sl = slice(j, j + 8)
+            slots = ids[sl]
+            if block:
+                w = decode_projection(read, prefix, slots, proj)
+                slots = list(range(len(slots)))
             # For w2, use every K column when computing the scale even on a TP rank.
-            local = select_shard(w, ids[sl], proj, cfg.tp_rank, cfg.tp_size)
-            full = w[ids[sl]] if proj == "down_proj" and cfg.tp_size > 1 else local
+            local = select_shard(w, slots, proj, cfg.tp_rank, cfg.tp_size)
+            full = w[slots] if proj == "down_proj" and cfg.tp_size > 1 else local
             lo, hi = torch.aminmax(full.float(), dim=-1)
             expected = torch.maximum(-lo, hi).clamp_min(1e-12) / 16
             q = torch_npu.npu_dtype_cast((local.float() / expected[..., None]).bfloat16().npu(), torch_npu.hifloat8)
@@ -59,6 +99,7 @@ class ParallelAudit(MxAudit):
         model = self.model_runner.model
         rank = get_tensor_model_parallel_rank()
         root = Path(source)
+        block = root.name.endswith("-FP8")
         mapping = json.loads((root / "model.safetensors.index.json").read_text())["weight_map"]
         self.ptrs = {}
         rows = []
@@ -70,7 +111,9 @@ class ParallelAudit(MxAudit):
             assert type(layer.quant_method).__name__ == "AscendOnlineHiF8MoEMethod"
             row = dict(layer=i, ids=ids, tp=cfg.tp_rank, ep=cfg.ep_rank, use_ep=layer.use_ep)
             for name, proj in (("w13_weight", "gate_up_proj"), ("w2_weight", "down_proj")):
-                row[name] = check_source(root, mapping, i, layer, ids, name, proj)
+                if block and hasattr(layer, name + "_scale_inv"):
+                    raise ValueError(f"{prefix} retained source scales")
+                row[name] = check_source(root, mapping, i, layer, ids, name, proj, block)
                 key = prefix + "." + name
                 self.ptrs[key] = (model.get_parameter(key).data_ptr(), model.get_parameter(key + "_scale").data_ptr())
             rows.append(row)
@@ -88,6 +131,7 @@ class ParallelAudit(MxAudit):
                 graph_mode=str(self.vllm_config.compilation_config.cudagraph_mode),
                 captured=self.model_runner.cudagraph_manager.captured_token_counts(),
                 peak=torch.npu.max_memory_allocated(),
+                mc2=getattr(self, "mc2_sample", None),
             )
         )
 
@@ -103,6 +147,7 @@ def run(args):
     from vllm import LLM, SamplingParams
 
     llm = LLM(
+        **({"worker_cls": "tools.profiling.trace_hif8_mc2.DispatchProbe"} if args.trace_mc2 else {}),
         model=str(args.root),
         language_model_only=True,
         dtype="bfloat16",
@@ -134,6 +179,7 @@ def run(args):
         print("REPLAY", calls, stable, flush=True)
         return dict(
             cards=os.environ["ASCEND_RT_VISIBLE_DEVICES"],
+            model=args.root.name,
             ep=args.ep,
             audits=audits,
             text=text,
@@ -150,6 +196,7 @@ if __name__ == "__main__":
     p.add_argument("root", type=Path)
     p.add_argument("output", type=Path)
     p.add_argument("--ep", action="store_true")
+    p.add_argument("--trace-mc2", action="store_true")
     args = p.parse_args()
     result = run(args)
     args.output.write_text(json.dumps(result, ensure_ascii=False))

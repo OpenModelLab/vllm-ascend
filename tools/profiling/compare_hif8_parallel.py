@@ -19,6 +19,9 @@ def validate(report):
         raise ValueError("unexpected graph replay count")
     total = 0
     for rank, r in enumerate(audits):
+        mc2 = r.get("mc2")
+        if mc2 is not None and (not ep or mc2["mode"] != 0 or mc2["has_scale"] or mc2["dtype"] != "torch.bfloat16"):
+            raise ValueError("expected floating-point MC2 dispatch")
         if r["linear"] != 190 or r["graph_mode"] != "FULL_DECODE_ONLY" or sorted(r["captured"]) != [1, 2, 3, 4]:
             raise ValueError("incorrect dispatch or graph mode")
         if len(r["rows"]) != 40:
@@ -57,19 +60,33 @@ def validate(report):
     return dict(ep=ep, checked=total, stable_tokens=tokens[0] == tokens[1], replays_per_rank=248)
 
 
-def compare(tp, ep):
+def compare(tp, ep, single=None):
     results = [validate(tp), validate(ep)]
     if tp["ep"] or not ep["ep"] or tp["cards"] != ep["cards"]:
         raise ValueError("expected TP2 then EP2 on the same pair")
+    if tp.get("model", "Qwen3.5-35B-A3B") != ep.get("model", "Qwen3.5-35B-A3B"):
+        raise ValueError("source checkpoint mismatch")
     counts = [
         sum(i == j for i, j in zip(a, b, strict=True)) for a, b in zip(tp["tokens"][0], ep["tokens"][0], strict=True)
     ]
-    return dict(runs=results, matching_positions=counts, total=sum(counts))
+    result = dict(runs=results, matching_positions=counts, total=sum(counts))
+    if single is not None:
+        if single["source"] != "online" or single["model"] != tp.get("model", "Qwen3.5-35B-A3B"):
+            raise ValueError("wrong TP1 reference")
+        for rank in tp["audits"]:
+            for row in rank["rows"]:
+                name = f"language_model.model.layers.{row['layer']}.mlp.experts.routed_experts.w2_weight"
+                if single["audit"]["rows"][name]["scale"] != row["w2_weight"]["scale"]:
+                    raise ValueError(f"scale differs from TP1 at {name}")
+        result["matched_tp1_scales_per_rank"] = 40
+    return result
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("tp", type=Path)
     parser.add_argument("ep", type=Path)
+    parser.add_argument("--single", type=Path, help="Online TP1 report from eval_qwen35_hif8")
     args = parser.parse_args()
-    print(json.dumps(compare(json.loads(args.tp.read_text()), json.loads(args.ep.read_text())), indent=2))
+    single = json.loads(args.single.read_text()) if args.single else None
+    print(json.dumps(compare(json.loads(args.tp.read_text()), json.loads(args.ep.read_text()), single), indent=2))
