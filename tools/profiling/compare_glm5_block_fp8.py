@@ -70,7 +70,7 @@ def check_rank(r, rank, ordered):
             raise ValueError(f"Bad layout or digest for {key}")
 
 
-def validate(record, mode, *, benchmark=None, gpqa=False):
+def validate_metadata(record, mode, *, benchmark=None, gpqa=False):
     ordered = mode == "ordered"
     cards = record["cards"]
     if (
@@ -79,7 +79,6 @@ def validate(record, mode, *, benchmark=None, gpqa=False):
         or cards != sorted(set(cards))
         or any(type(i) is not int or i < 0 for i in cards)
         or len(record["ranks"]) != 4
-        or not 0 < record["ready"] < math.inf
     ):
         raise ValueError("Invalid trial metadata")
     config = dict(
@@ -123,6 +122,12 @@ def validate(record, mode, *, benchmark=None, gpqa=False):
         raise ValueError("Missing checkpoint hashes")
     for i, r in enumerate(record["ranks"]):
         check_rank(r, i, ordered)
+
+
+def validate(record, mode, *, benchmark=None, gpqa=False):
+    validate_metadata(record, mode, benchmark=benchmark, gpqa=gpqa)
+    if not 0 < record["ready"] < math.inf:
+        raise ValueError("Invalid trial metadata")
     if not gpqa:
         validate_answers(record)
 

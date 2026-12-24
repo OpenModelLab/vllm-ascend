@@ -388,3 +388,109 @@ def test_glm_mx_rounding():
     assert counts == dict(
         online_fp32_mismatches=16384, online_bf16_mismatches=0, offline_fp32_mismatches=0, offline_bf16_mismatches=16384
     )
+
+
+def make_prefill_trace(synthetic=False):
+    from tools.profiling.compare_glm5_drift import expected_events
+
+    lengths = [128] * 4 if synthetic else [121, 131, 131, 156]
+    ranks = []
+    for rank in range(4):
+        events = [[label, "torch.bfloat16", [sum(lengths), 4096], "a" * 64] for label in expected_events()]
+        assert len(events) == 217
+        ranks.append(dict(rank=rank, steps=[lengths], events=events, detail=[{}] * 4))
+    return dict(ranks=ranks)
+
+
+def test_glm_prefill_delta():
+    from tools.profiling.compare_glm5_drift import check_trace, compare_public
+
+    a = dict(
+        config={}, hashes={}, rest=[], traces=[make_prefill_trace(), make_prefill_trace(), make_prefill_trace(True)]
+    )
+    b = copy.deepcopy(a)
+    for i, t in enumerate(a["traces"]):
+        check_trace(t, i == 2)
+    event = b["traces"][1]["ranks"][2]["events"][10]
+    event[-1] = "f" * 64
+    result = compare_public(a, b)
+    assert [row["changed"] for row in result["probes"]] == [0, 1, 0]
+    first = result["probes"][1]["first"]
+    assert first[2]["label"] == "L00.attn.out" and first[0] is None
+    event[2][-1] = 1
+    with pytest.raises(ValueError, match="shape"):
+        compare_public(a, b)
+
+
+def test_glm_prefill_reject():
+    from tools.profiling.compare_glm5_drift import check_trace
+
+    t = make_prefill_trace()
+    with pytest.raises(ValueError, match="prefill"):
+        check_trace(t, True)
+    t["ranks"][0]["events"].pop()
+    with pytest.raises(ValueError, match="Incomplete"):
+        check_trace(t, False)
+    t = make_prefill_trace()
+    t["ranks"][0]["events"][0][-1] = "bad"
+    with pytest.raises(ValueError, match="digest"):
+        check_trace(t, False)
+
+
+def test_glm_prefill_fingerprint():
+    from tools.profiling.probe_glm5_drift import fingerprint
+
+    t = torch.arange(32).reshape(8, 4).bfloat16()
+    assert fingerprint(t.T) == fingerprint(t.T.contiguous())
+    assert fingerprint(t)[2] != fingerprint(t.T)[2]
+    assert fingerprint(t[0, 0])[1] == []
+
+
+def test_glm_mhc_trace():
+    from tools.profiling.compare_glm5_drift import check_trace, expected_events
+
+    trace = make_prefill_trace(True)
+    for row in trace["ranks"]:
+        row["events"] = [[k, "torch.float32", [1], "a" * 64] for k in expected_events(True)]
+        row["norm"] = [
+            dict(name=k, epsilon=1e-5, elements=512 * 4096, changed=2, max_abs=0.125) for k in ("attn", "ffn")
+        ]
+    check_trace(trace, True, True)
+    assert len(trace["ranks"][0]["events"]) == 235
+    trace["ranks"][2]["norm"][0]["max_abs"] = float("nan")
+    with pytest.raises(ValueError, match="norm comparison"):
+        check_trace(trace, True, True)
+
+
+def test_glm_norm_reference():
+    from tools.profiling.probe_glm5_drift import fp32_norm
+    from tools.profiling.probe_glm5_norm import deviations
+
+    x = torch.tensor([[0, 0], [3, 4]], dtype=torch.bfloat16)
+    y = fp32_norm(x, torch.ones(2), 1e-5)
+    assert y.dtype == x.dtype
+    assert deviations(y, y)["changed"] == 0
+    assert torch.equal(y[0], x[0])
+    assert y[1, 0].float().item() == pytest.approx(3 / (12.5 + 1e-5) ** 0.5, abs=0.003)
+    with pytest.raises(ValueError, match="Nonfinite"):
+        deviations(y, y * float("nan"))
+
+
+def test_glm_hc_replay():
+    from tools.profiling.probe_glm5_mhc import mix_delta, validate_replay
+
+    keys = ["hidden", "residual", "x", "weights", "mixing", "fixed_post"]
+    outputs = [k + "_" + t for k in ("attn", "ffn") for t in ("post", "comb", "mixed")]
+    a = {k: ["torch.float32", [2], "a" * 64] for k in keys + outputs}
+    b = copy.deepcopy(a)
+    b["delta"] = {}
+    for k in outputs:
+        b[k][-1] = "b" * 64
+        b["replay_" + k] = a[k].copy()
+        b["delta"][k] = mix_delta(torch.ones(2), torch.tensor([1.0, 1.5]))
+    assert validate_replay(a, b)["rows"]["attn_mixed"]["reproduces_first"]
+    b["replay_attn_post"][-1] = "c" * 64
+    with pytest.raises(ValueError, match="Wrong replay"):
+        validate_replay(a, b)
+    with pytest.raises(ValueError, match="Invalid mHC"):
+        mix_delta(torch.ones(2), torch.ones(3))

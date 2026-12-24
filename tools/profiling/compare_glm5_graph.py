@@ -14,7 +14,7 @@ from tools.profiling.compare_glm5_block_fp8 import compare
 BATCHES = (1, 2, 4, 8)
 
 
-def check_execution(record, graph, *, parameters=498):
+def check_replays(record, graph, *, parameters=498):
     for field in ("before", "after"):
         snapshots = sorted(record[field], key=lambda x: x["rank"])
         if [r["rank"] for r in snapshots] != list(range(4)) or any(
@@ -34,6 +34,10 @@ def check_execution(record, graph, *, parameters=498):
             raise ValueError("Incomplete fixed-batch ACL Graph replay")
         if t["finish"] != ["length"] * b or len(t["tokens"]) != b or any(len(row) != 16 for row in t["tokens"]):
             raise ValueError("Truncated graph control")
+
+
+def check_execution(record, graph, *, parameters=498):
+    check_replays(record, graph, parameters=parameters)
     if set(record["bench"]) != {str(b) for b in BATCHES}:
         raise ValueError("Missing benchmark batch")
 

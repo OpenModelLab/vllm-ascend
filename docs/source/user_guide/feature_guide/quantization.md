@@ -431,6 +431,50 @@ projections before partitioning. Check `gpqa.paired` for answer changes.
 Use the independent decode benchmark for throughput and graph replay.
 The single-token questions only exercise prefill.
 
+#### Trace GLM-5.3-Flash prefill differences across hosts
+
+Run this diagnostic on a dedicated engine with the same source and prepared
+GPQA inputs on both hosts. The probe checks all named parameters, repeats
+the fixed batches, and records activation digests for the first batch and
+a synthetic batch. The trace adds CPU copies and synchronization. Exclude
+these runs from performance measurements.
+
+```bash
+umask 077
+export ASCEND_RT_VISIBLE_DEVICES=1,2,3,4
+python -m tools.profiling.probe_glm5_drift "$src" native.json inputs.json
+python -m tools.profiling.probe_glm5_drift "$src" detail.json inputs.json --mixing
+ASCEND_RT_VISIBLE_DEVICES=6 python -m tools.profiling.probe_glm5_norm norm.json
+```
+
+The optional `--mixing` mode records the first decoder layer's
+hyper-connection inputs and outputs. After tracing, it temporarily replaces
+the mHC normalization helper with explicit FP32 operations for one scoring
+pass. It restores the original helper and scores the same inputs again.
+
+For an isolated control, run the first command below on host A. Transfer
+the private coefficients to host B and run the second command there. Keep
+the source weights identical. Compare the two reports with
+`validate_replay` in `probe_glm5_mhc.py`. The replay uses synthetic inputs
+and the layer-zero mixing coefficients. It does not modify model weights.
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=6 python -m tools.profiling.probe_glm5_mhc "$src" first.json --export mix.json
+ASCEND_RT_VISIBLE_DEVICES=6 python -m tools.profiling.probe_glm5_mhc "$src" second.json --replay mix.json
+```
+
+Use the same trace mode for both inputs to the comparison. Keep the raw
+runs, question labels and coefficient files private.
+
+```bash
+python -m tools.profiling.compare_glm5_drift host-a/detail.json host-b/detail.json reference.json > paired.json
+```
+
+Inspect `probes[].first` for the earliest unequal boundary on each rank,
+`comparison.paired` for changed choices and `controls` for the normalization
+experiment. A digest identifies a difference without measuring its size.
+A first difference on one batch alone cannot explain every answer change.
+
 ### Convert Qwen3.5 block FP8 directly to HiF8
 
 The same recipe works with the BF16 Qwen3.5-35B-A3B source. This example
