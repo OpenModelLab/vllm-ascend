@@ -36,6 +36,7 @@ class TestSharedActivationOverlap(unittest.TestCase):
         self.namespace: dict[str, Any] = {
             "torch": SimpleNamespace(
                 float32="fp32",
+                finfo=lambda dtype: SimpleNamespace(max=3.4028234663852886e38),
                 float16="fp16",
                 bfloat16="bf16",
                 int8="int8",
@@ -194,6 +195,8 @@ class TestSharedActivationOverlap(unittest.TestCase):
         shared.enable_block_fp8_swiglu_mx = False
         shared.situ_activation = None
         shared.swiglu_limit = 0.0
+        shared.swiglu_alpha = 1.0
+        shared.swiglu_beta = 0.0
         shared.layer = SimpleNamespace(
             gate_up_proj=SimpleNamespace(weight_scale_fp32="gate_up_scale"),
             down_proj=SimpleNamespace(weight="down_weight", weight_scale="down_scale"),

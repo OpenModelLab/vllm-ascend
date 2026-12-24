@@ -1233,6 +1233,9 @@ class AscendSharedExperts:
                 quant_mode="dynamic",
             )
         else:
+            # Standard SiLU consumes contiguous [gate, up] halves. Mode 1
+            # interprets the input as the tuned SwiGLU variant instead.
+            standard = self.swiglu_limit == 0.0 and self.swiglu_alpha == 1.0 and self.swiglu_beta == 0.0
             quantized_x, swiglu_out_scale = torch.ops._C_ascend.npu_dequant_swiglu_quant(
                 x=submitted_gate_up.gate_up,
                 weight_scale=self.layer.gate_up_proj.weight_scale_fp32,
@@ -1243,8 +1246,9 @@ class AscendSharedExperts:
                 group_index=None,
                 activate_left=True,
                 quant_mode=1,
-                swiglu_mode=1,
-                clamp_limit=self.swiglu_limit,
+                swiglu_mode=0 if standard else 1,
+                # Some aclnn V2 builds reject the zero sentinel even in mode 0.
+                clamp_limit=self.swiglu_limit or torch.finfo(torch.float32).max,
                 **(
                     {}
                     if not get_current_hardware_profile().supports(HardwareCapability.FUSED_SWIGLU_TUNING_ARGS)
