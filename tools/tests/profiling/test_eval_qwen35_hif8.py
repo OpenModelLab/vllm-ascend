@@ -108,6 +108,24 @@ def test_bf16_source_is_not_a_block_fp8_reference():
     assert parity(compare(ref, on))
 
 
+def test_source_pair_is_not_a_parity_gate():
+    a, b = sample("online"), sample("online")
+    a["model"] = "Qwen3.5-35B-A3B"
+    key = next(iter(b["audit"]["rows"]))
+    b["audit"]["rows"][key]["weight"] = "c" * 64
+    b["gpqa"]["scores"][0] = [0, 0, 0, 1]
+    r = compare(a, b, source_pair=True)
+    assert not parity(r) and r["matched"] == 197
+    assert r["changed_weights"] == 1 and r["changed_scales"] == 0
+    assert len(r["unchanged_pairs"]) == 269 and key not in r["unchanged_pairs"]
+    with pytest.raises(ValueError, match="compare offline"):
+        compare(a, b)
+    with pytest.raises(ValueError, match="expected online"):
+        compare(b, a, source_pair=True)
+    with pytest.raises(ValueError, match="expected online"):
+        compare(sample("offline"), b, source_pair=True)
+
+
 def test_expand_bf16_experts(monkeypatch):
     import torch
 

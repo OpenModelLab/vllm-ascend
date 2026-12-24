@@ -93,10 +93,13 @@ def public_record(report):
     )
 
 
-def compare(ref, on):
+def compare(ref, on, *, source_pair=False):
     for r in ref, on:
         validate(r)
-    if ref["source"] not in ("bf16", "offline") or on["source"] != "online":
+    if source_pair:
+        if (ref["source"], on["source"]) != ("online", "online") or on["model"] != ref["model"] + "-FP8":
+            raise ValueError("expected online BF16 source followed by online block FP8 source")
+    elif ref["source"] not in ("bf16", "offline") or on["source"] != "online":
         raise ValueError("compare offline or BF16 with online")
     if ref["offline"] and ref["model"] != on["model"]:
         raise ValueError("different source checkpoints")
@@ -132,8 +135,8 @@ def compare(ref, on):
                 stable_online=y["tokens"] == on["bench"][first]["tokens"],
             )
         )
-    return dict(
-        reference=ref["source"],
+    result = dict(
+        reference="source-pair" if source_pair else ref["source"],
         model=on["model"],
         correct=[sum(hits), sum(trial)],
         matched=sum(x == y for x, y in zip(predictions(a), predictions(b), strict=True)),
@@ -147,6 +150,15 @@ def compare(ref, on):
         max_delta=max(deltas),
         contexts=rows,
     )
+    if source_pair:
+        before, after = check_parameters(ref), check_parameters(on)
+        result.update(
+            reference_model=ref["model"],
+            changed_weights=sum(pair[0] != after[k][0] for k, pair in before.items()),
+            changed_scales=sum(pair[1] != after[k][1] for k, pair in before.items()),
+            unchanged_pairs=[k for k in sorted(before) if before[k] == after[k]],
+        )
+    return result
 
 
 def parity(result):
@@ -161,11 +173,12 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("reference", type=Path)
     p.add_argument("online", type=Path)
+    p.add_argument("--source-pair", action="store_true", help="Compare online BF16 and block FP8 sources in that order")
     p.add_argument("--public", type=Path, help="Directory for reports with only aggregate GPQA metrics")
     args = p.parse_args()
     paths = [args.reference, args.online]
     reports = [json.loads(f.read_text()) for f in paths]
-    result = compare(*reports)
+    result = compare(*reports, source_pair=args.source_pair)
     print(json.dumps(result, indent=2))
     if args.public:
         args.public.mkdir(exist_ok=True, parents=True)
