@@ -8,6 +8,7 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 from vllm.model_executor.model_loader.reload.layerwise import get_layerwise_info
+from vllm.model_executor.models.utils import WeightsMapper
 
 from vllm_ascend.quantization.online_reload import OnlineReload, checkpoint_loader
 from vllm_ascend.worker.worker import NPUWorker
@@ -134,3 +135,41 @@ def test_reject_direct_reload_and_unavailable_manifest(worker):
     worker._online_reload.expected.clear()
     with pytest.raises(ValueError, match="manifest"):
         worker._online_reload.begin(model)
+
+
+@pytest.mark.parametrize("mode", ["target", "uses_mtp", "transforms", "no_mapper"])
+def test_target_manifest_respects_explicit_mtp_drop(worker, monkeypatch, mode):
+    model = worker.get_model()
+    metadata = {k: {"shape": list(x.shape)} for k, x in inputs()}
+    metadata["mtp.fc.weight"] = {"shape": [1, 2]}
+    monkeypatch.setattr("vllm.transformers_utils.config.get_safetensors_params_metadata", lambda *a, **kw: metadata)
+    if mode != "no_mapper":
+        model.hf_to_vllm_mapper = WeightsMapper(
+            orig_to_new_prefix={"mtp.": "draft." if mode == "uses_mtp" else None},
+            weights_transforms=[iter] if mode == "transforms" else [],
+        )
+    guard = OnlineReload(model, worker.vllm_config)
+    guard.begin(model)
+    assert guard.accept(inputs())
+    if mode == "target":
+        assert guard.incomplete() is None
+    else:
+        assert "mtp.fc.weight" in guard.incomplete()
+    assert guard.accept([("mtp.fc.weight", inputs()[1][1])])
+    assert guard.incomplete() is None
+    guard.begin(model)
+    assert guard.accept(inputs()[:1])
+    assert "including k" in guard.incomplete()
+    assert not guard.accept([("mtp.fc.weight", inputs()[0][1])])
+    assert "expected BF16" in guard.incomplete()
+
+
+def test_mtp_only_checkpoint_cannot_publish_an_empty_target(worker, monkeypatch):
+    model = worker.get_model()
+    model.hf_to_vllm_mapper = WeightsMapper(orig_to_new_prefix={"mtp.": None})
+    monkeypatch.setattr(
+        "vllm.transformers_utils.config.get_safetensors_params_metadata",
+        lambda *a, **kw: {"mtp.fc.weight": {"shape": [1, 2]}},
+    )
+    with pytest.raises(ValueError, match="manifest"):
+        OnlineReload(model, worker.vllm_config).begin(model)

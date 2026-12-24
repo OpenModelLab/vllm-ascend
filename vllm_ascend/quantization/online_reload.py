@@ -34,6 +34,14 @@ class OnlineReload:
         source = config.model_config
         metadata = get_safetensors_params_metadata(source.model, revision=source.revision)
         self.expected = {k: tuple(v["shape"]) for k, v in metadata.items() if k != "__metadata__"}
+        # A combined checkpoint can include a draft MTP tower that the
+        # target loader explicitly drops. Keep the source shape checks for
+        # full-checkpoint senders but do not require a trainer to own it.
+        mapper = getattr(model, "hf_to_vllm_mapper", None)
+        map_name = getattr(mapper, "map_name", None)
+        self.optional: set[str] = set()
+        if callable(map_name) and not getattr(mapper, "weights_transforms", None):
+            self.optional = {k for k in self.expected if k.startswith("mtp.") and map_name(k) is None}
         self.backend = config.weight_transfer_config.backend
         self.layout = _layout(model)
         self.seen: set[str] = set()
@@ -51,7 +59,7 @@ class OnlineReload:
 
         if self.backend not in ("npu_ipc", "hccl") or reloads_directly(model):
             raise ValueError("OQ_RELOAD: online MXFP8 requires layerwise NPU IPC or HCCL updates")
-        if not self.expected:
+        if not self.expected.keys() - self.optional:
             raise ValueError("OQ_RELOAD: missing safetensors source manifest")
         self.check_layout(model)
         self.seen.clear()
@@ -75,7 +83,7 @@ class OnlineReload:
         return True
 
     def incomplete(self):
-        missing = self.expected.keys() - self.seen
+        missing = self.expected.keys() - self.optional - self.seen
         if self.error:
             return self.error
         if missing:
