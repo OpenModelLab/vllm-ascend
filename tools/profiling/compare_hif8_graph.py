@@ -1,0 +1,85 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Check batch schedules and actual graph replays before comparing throughput."""
+
+import argparse
+import json
+import math
+from pathlib import Path
+from statistics import median
+
+
+def validate(run):
+    mode = run["mode"]
+    sizes = {"sparse": [1, 2, 4], "exact": [1, 2, 3, 4], "eager": []}[mode]
+    audit = run["audit"]
+    if run["sizes"] != sizes or audit["graph_mode"] != ("FULL_DECODE_ONLY" if sizes else "NONE"):
+        raise ValueError("unexpected graph configuration")
+    if audit["linear"] != 190 or len(audit["rows"]) != 80 or audit["total"] != 35894659456:
+        raise ValueError("unexpected model layout")
+    if run["text"] != ["Paris", "42", "北京"]:
+        raise ValueError("short generation changed")
+    groups = {}
+    for b in (3, 4):
+        rows = [x for x in run["trials"] if x["size"] == b]
+        if len(rows) != 10 or len(run["trials"]) != 20:
+            raise ValueError("expected two warmups and eight timed runs for each batch")
+        for i, t in enumerate(rows):
+            if t["round"] != i or t["warmup"] != (i < 2):
+                raise ValueError("round or warmup metadata changed")
+            if t["calls"] != ({str(b): 63} if b in sizes else {}):
+                raise ValueError("graph replay count mismatch")
+            s = t["steps"]
+            if len(s) != 64 or len(s[0]) != b or min(s[0]) <= 1 or s[1:] != [[1] * b] * 63 or s != rows[0]["steps"]:
+                raise ValueError("batch schedule changed")
+            if len(t["tokens"]) != b or not all(len(x) == 64 for x in t["tokens"]):
+                raise ValueError("unexpected generation length")
+            if (
+                not math.isfinite(t["seconds"])
+                or t["seconds"] <= 0
+                or not math.isclose(t["tps"], 64 * b / t["seconds"])
+            ):
+                raise ValueError("invalid throughput")
+        groups[b] = rows
+    return groups
+
+
+def compare(runs):
+    results = [validate(run) for run in runs]
+    if not runs or len({r["card"] for r in runs}) != 1 or len({r["model"] for r in runs}) != 1:
+        raise ValueError("expected the same physical device and model")
+    summary = []
+    for b in (3, 4):
+        first = results[0][b][0]
+        for experiment, groups in zip(runs, results, strict=True):
+            rows = groups[b]
+            if rows[0]["steps"] != first["steps"]:
+                raise ValueError("different prefill across launches")
+            speeds = [t["tps"] for t in rows[2:]]
+            same = sum(
+                a == v
+                for t in rows
+                for ref, seq in zip(first["tokens"], t["tokens"], strict=True)
+                for a, v in zip(ref, seq, strict=True)
+            )
+            stable = sum(x["tokens"] == rows[0]["tokens"] for x in rows)
+            summary.append(
+                dict(
+                    size=b,
+                    mode=experiment["mode"],
+                    median_tps=median(speeds),
+                    min_tps=min(speeds),
+                    max_tps=max(speeds),
+                    matched_tokens=same,
+                    total_tokens=10 * 64 * b,
+                    stable_rounds=stable,
+                    replays=sum(sum(t["calls"].values()) for t in rows[2:]),
+                )
+            )
+    return summary
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser()
+    p.add_argument("runs", type=Path, nargs="+")
+    args = p.parse_args()
+    print(json.dumps(compare([json.loads(f.read_text()) for f in args.runs]), indent=2))
