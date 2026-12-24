@@ -18,7 +18,7 @@
 from collections.abc import Callable
 
 import torch
-from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
+from vllm.config.quantization import QUANT_KEY_NAMES, QuantizationConfigArgs, QuantSpec
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import UnquantizedFusedMoEMethod
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
@@ -46,6 +46,19 @@ from vllm_ascend.quantization.methods.online.moe import AscendOnlineFusedMoEMeth
 @register_quantization_config("online")
 class AscendOnlineQuantizationConfig(OnlineQuantizationConfig):
     """Keep upstream target matching, packed-layer checks and coverage reporting."""
+
+    def __init__(self, args: QuantizationConfigArgs):
+        # Older vLLM versions do not define the keys. In particular, avoid
+        # treating a missing key as an omitted activation.
+        hif8_keys = {
+            QUANT_KEY_NAMES[name]
+            for name in ("hif8_per_channel_static", "hif8_per_tensor_dynamic")
+            if name in QUANT_KEY_NAMES
+        }
+        for spec in (args.linear, args.moe, args.lm_head, args.draft_lm_head, *(args.targets or {}).values()):
+            if isinstance(spec, QuantSpec) and (spec.weight in hif8_keys or spec.activation in hif8_keys):
+                raise ValueError("OQ_CAPABILITY: HiF8 online execution requires a validated Ascend W8A8_HIF8 scheme")
+        super().__init__(args)
 
     def _get_method_cls(
         self, spec: QuantSpec | None, table: dict[QuantKey, type], layer_cls: type[torch.nn.Module]

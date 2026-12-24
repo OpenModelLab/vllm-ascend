@@ -23,6 +23,7 @@ from vllm_ascend.quantization.methods.online.lm_head import AscendOnlineMXFP8LMH
 from vllm_ascend.quantization.methods.online.moe import AscendOnlineFusedMoEMethod
 
 INT8 = {"weight": "int8_per_channel_static", "activation": "int8_per_token_dynamic"}
+HIF8 = {"weight": "hif8_per_channel_static", "activation": "hif8_per_tensor_dynamic"}
 QKV = "model.layers.0.self_attn.qkv_proj"
 OUT_PROJ = "model.layers.0.self_attn.o_proj"
 MOE = "model.layers.0.mlp.experts"
@@ -51,6 +52,13 @@ CASES = [
         {QKV: AscendOnlineInt8LinearMethod},
     ),
     ("unmatched", dict(targets={"*.missing": "mxfp8"}), {}),
+    ("hif8_linear", dict(linear=HIF8), "OQ_CAPABILITY"),
+    ("hif8_experts", dict(moe=HIF8), "OQ_CAPABILITY"),
+    ("hif8_head", dict(lm_head=HIF8), "OQ_CAPABILITY"),
+    ("hif8_target", dict(targets={"*.o_proj": HIF8}), "OQ_CAPABILITY"),
+    ("hif8_weight_only", dict(linear=HIF8["weight"]), "OQ_CAPABILITY"),
+    ("hif8_act_only", dict(linear=dict(weight="mxfp8", activation=HIF8["activation"])), "OQ_CAPABILITY"),
+    ("hif8_from_fp8", dict(linear=HIF8), "OQ_CAPABILITY"),
     ("int8_omitted", dict(linear=dict(weight=INT8["weight"])), "requires explicit"),
     ("int8_null", dict(linear=dict(INT8, activation=None)), "requires explicit"),
     ("int8_wrong_activation", dict(linear=dict(INT8, activation="mxfp8")), "requires explicit"),
@@ -98,7 +106,7 @@ def run(model):
         )
         python = EngineArgs(model=model, load_format="ascend_online", quantization_config=raw)
         assert cli.load_format == python.load_format == "ascend_online"
-        mode = "fp8" if case == "fp8_plus_head" else "online"
+        mode = "fp8" if case in ("fp8_plus_head", "hif8_from_fp8") else "online"
         a, b = [resolve_quantization_config(mode, x.quantization_config) for x in (cli, python)]
         encoded = adapter.dump_json(a)
         restored = adapter.validate_json(encoded)

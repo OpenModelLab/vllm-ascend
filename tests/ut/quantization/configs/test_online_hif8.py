@@ -2,12 +2,27 @@
 from unittest.mock import patch
 
 import torch
+from vllm.config.quantization import QuantizationConfigArgs
 
 from tests.ut.base import TestBase
+from vllm_ascend.quantization.configs.online_config import AscendOnlineQuantizationConfig
 from vllm_ascend.quantization.methods.online import hif8
 
 
 class TestHiF8Preparation(TestBase):
+    def test_no_online_dispatch_without_execution_scheme(self):
+        hif8 = dict(weight="hif8_per_channel_static", activation="hif8_per_tensor_dynamic")
+        for spec in (
+            dict(linear=hif8),
+            dict(moe=hif8),
+            dict(lm_head=hif8),
+            dict(linear="mxfp8", draft_lm_head=hif8),
+            dict(targets={"*.missing": hif8}),
+            dict(linear=dict(weight="mxfp8", activation=hif8["activation"])),
+        ):
+            with self.subTest(spec=spec), self.assertRaisesRegex(ValueError, "OQ_CAPABILITY"):
+                AscendOnlineQuantizationConfig(QuantizationConfigArgs(**spec))
+
     def test_full_rows_and_zero_tail(self):
         for dtype in (torch.bfloat16, torch.float16):
             w = torch.zeros(129, 4, dtype=dtype)
