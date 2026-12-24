@@ -52,6 +52,10 @@ def validate(data, source):
                 raise ValueError(f"Unexpected projection on rank {rank['rank']}: {r['name']} {r['shape']}")
         if pending or not 0 < rank["allocated"] <= rank["peak"]:
             raise ValueError("Incomplete projection set or invalid memory counters")
+    validate_answers(data)
+
+
+def validate_answers(data):
     expected = [("2 + 2 =", 4), *ARITHMETIC]
     if [(r["prompt"], r["expected"]) for r in data["raw"]] != expected:
         raise ValueError("Invalid raw prompt set")

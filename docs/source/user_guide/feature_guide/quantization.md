@@ -160,7 +160,7 @@ below, Ascend 950 (A5) and native HiFloat8 support in torch-npu.
 | Main output head | Add `"lm_head": "mxfp8"` or the INT8 pair | Opt in explicitly. Requires untied floating-point weights. Exclude the head from checkpoint quantization. Classification, speculative decoding and HiF8 heads are unsupported here. |
 
 The `ascend_online` loader accepts local indexed safetensors for Qwen3
-dense, Qwen3.5 MoE and GLM-5.3-Flash-BF16. It checks all shard headers
+dense, Qwen3.5 MoE and GLM-5.3-Flash (BF16 or block FP8). It checks all shard headers
 before yielding any tensor and delivers one loading unit at a time. Use
 one checkpoint source. Keep file shuffling, multithreaded tensor delivery
 and page cache release disabled. The loader creates no offline checkpoint.
@@ -285,6 +285,70 @@ current FP8 conversion path once. To run the default control, omit both
 `load_format` and `quantization_config`. Set `enable_expert_parallel=True`
 in both runs to distribute routed experts instead of slicing their
 intermediate dimensions. Compare outputs within the same parallel setup.
+
+### Validate the published GLM-5.3-Flash FP8 checkpoint on A5
+
+For the GLM-5.3-Flash text path, the ordered loader supports the published
+E4M3 checkpoint with dynamic activation quantization, 128 × 128 blocks and
+FP32 source scales. It checks every file header before delivering weights,
+including vision and MTP entries, even for language-only inference. Preserve
+the original `modules_to_not_convert` list. The linear-attention output
+projection stays floating point while the indexed-attention output
+projection carries block scales.
+
+These options select the MLPs on four Ascend 950DT devices. The checkpoint
+configuration continues to handle attention. In particular, the fused Q/KV
+input projection, Q output projection and attention output projection use
+the default block FP8 conversion. The absorbed KV projection stays BF16.
+
+```python
+from vllm import LLM, SamplingParams
+
+
+def main():
+    llm = LLM(
+        model="/models/GLM-5.3-Flash",
+        language_model_only=True,
+        dtype="bfloat16",
+        tensor_parallel_size=4,
+        enable_expert_parallel=True,
+        load_format="ascend_online",
+        safetensors_load_strategy="lazy",
+        quantization_config={
+            "linear": "mxfp8",
+            "moe": "mxfp8",
+            "ignore": ["*.self_attn.*", "visual.*", "*.visual.*"],
+        },
+        enforce_eager=True,
+        max_model_len=1024,
+        max_num_seqs=2,
+        max_num_batched_tokens=1024,
+        enable_prefix_caching=False,
+        kv_cache_memory_bytes=2 * 1024**3,
+        gpu_memory_utilization=0.94,
+    )
+    outputs = llm.generate("The capital of France is", SamplingParams(temperature=0, max_tokens=12))
+    print(outputs[0].outputs[0].text)
+
+
+if __name__ == "__main__":
+    main()
+```
+
+Use four idle devices in ascending order with the V2 runner, the spawn
+multiprocessing method and `HCCL_OP_EXPANSION_MODE=AIV`. For this revision,
+expect 132 `existing_repack` targets per rank (90 Linear and 42 routed expert
+groups). The 33 attention modules handled by the checkpoint are outside
+this explicit selection. The `converted` counter counts newly quantized
+floating-point layers and should stay zero for this recipe.
+
+To check the real index and exercise missing pairs or incorrect shard
+assignments, run the following from the repository root. The checks use
+temporary links to the source shards and leave the checkpoint untouched.
+
+```bash
+python -m tools.profiling.verify_fp8_manifest /models/GLM-5.3-Flash manifest.json
+```
 
 ### Convert Qwen3.5 block FP8 directly to HiF8
 

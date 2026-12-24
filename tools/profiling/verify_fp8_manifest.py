@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Check full Qwen3.5 block FP8 manifest integrity without materializing a model."""
+"""Check Qwen3.5 and GLM-5.3-Flash block FP8 manifest integrity without materializing a model."""
 
 import argparse
 import json
@@ -18,8 +18,11 @@ def audit(root):
     idx = "model.safetensors.index.json"
     source = json.loads((root / idx).read_text())["weight_map"]
     scales = sorted(k for k in source if k.endswith(".weight_scale_inv"))
-    assert len(scales) == 31745
+    glm = config.model_type == "glm5_next"
+    assert len(scales) == (37338 if glm else 31745)
     broken = "model.language_model.layers.39.mlp.experts.255.down_proj.weight_scale_inv"
+    if glm:
+        broken = "model.language_model.layers.44.mlp.experts.287.down_proj.weight_scale_inv"
     assert broken in scales
     rejected = {}
     with tempfile.TemporaryDirectory() as d:
@@ -62,7 +65,9 @@ def audit(root):
             if pending is not None:
                 assert key == pending + "_scale_inv"
                 assert value.dtype in (torch.float32, torch.bfloat16)
-                pairs["mtp" if key.startswith("mtp.") else "language"] += 1
+                if glm:
+                    assert value.dtype == torch.float32
+                pairs["mtp" if key.startswith(("mtp.", "model.language_model.layers.45.")) else "language"] += 1
                 pending = None
             elif value.dtype == torch.float8_e4m3fn:
                 pending = key

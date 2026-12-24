@@ -8,15 +8,15 @@ from contextlib import ExitStack
 from pathlib import Path
 
 
-def encode(weight, scale):
+def encode(weight, scale, *, scale_dtype=None):
     import torch
     import torch_npu
 
     *axes, n, k = weight.shape
     if n % 128 or k % 128 or list(scale.shape) != [*axes, n // 128, k // 128]:
         raise ValueError("Expected complete 128x128 tiles")
-    if weight.dtype != torch.float8_e4m3fn or scale.dtype != torch.bfloat16:
-        raise ValueError("Expected FP8 with BF16 scales")
+    if weight.dtype != torch.float8_e4m3fn or scale.dtype != (scale_dtype or torch.bfloat16):
+        raise ValueError("Unexpected FP8 weight or block scale dtype")
     blocks = weight.npu().float().reshape(-1, n // 128, 128, k // 128, 128)
     factors = scale.npu().float().reshape(-1, n // 128, 1, k // 128, 1)
     dense = (blocks * factors).reshape(-1, k).bfloat16()
@@ -24,10 +24,12 @@ def encode(weight, scale):
     return q.view(torch.uint8).reshape(*axes, n, k), s.view(torch.uint8).reshape(*axes, n, k // 32), scale.float()
 
 
-def shard(x, axis, rank):
-    if x.shape[axis] % 2:
+def shard(x, axis, rank, world=2):
+    if axis is None:
+        return x
+    if x.shape[axis] % world:
         raise ValueError("Expected equal shards")
-    return x.chunk(2, dim=axis)[rank]
+    return x.chunk(world, dim=axis)[rank]
 
 
 def digest(x):
@@ -36,10 +38,10 @@ def digest(x):
     return hashlib.sha256(x.contiguous().view(torch.uint8).cpu().numpy()).hexdigest()
 
 
-def capture(target, key, items, axis, rank):
+def capture(target, key, items, axis, rank, *, world=2):
     import torch
 
-    parts = [tuple(shard(t, axis, rank) for t in part) for part in items]
+    parts = [tuple(shard(t, axis, rank, world) for t in part) for part in items]
     w, s, inv = (torch.cat(rows, dim=-2) if len(rows) > 1 else rows[0] for rows in zip(*parts, strict=True))
     target[key] = digest(w.transpose(-2, -1))
     target[key + "_scale"] = digest(s.unflatten(-1, (-1, 2)).transpose(-3, -2))
