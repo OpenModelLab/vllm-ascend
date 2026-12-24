@@ -249,6 +249,17 @@ class TestAscendFp8BlockLinearMethod(TestBase):
         expected = reference_resolve(weight, scale_inv, 4, 32, torch.bfloat16)
         self.assertTrue(torch.equal(layer.weight.data, expected))
 
+    def test_explicit_repack_rejects_dense_fallback_before_mutation(self):
+        for name, size in (("kv_b_proj", 64), ("down_proj", 48)):
+            scheme = self.build_scheme(block_size=(4, 32))
+            scheme.require_mxfp8 = True
+            layer, _, _ = self._make_layer(in_features=size)
+            layer.prefix = name
+            original = layer.weight_scale_inv
+            with self.assertRaisesRegex(ValueError, name):
+                scheme.process_weights_after_loading(layer)
+            self.assertIs(layer.weight_scale_inv, original)
+
     def test_mx_fallback_does_not_require_layer_prefix(self):
         # The 950 MX-aligned path never logs this warning; this only covers the
         # fallback log so a missing prefix cannot raise AttributeError.
@@ -405,6 +416,15 @@ class TestAscendFp8BlockFusedMoEMethod(TestBase):
             w2_scale.reshape(num_experts, -1, w2_scale.shape[1]), requires_grad=False
         )
         return layer
+
+    def test_explicit_repack_rejects_unaligned_experts(self):
+        scheme = self.build_scheme()
+        scheme.require_mxfp8 = True
+        layer = self._make_moe_layer(intermediate=32, hidden=48)
+        original = layer.w13_weight_scale_inv
+        with self.assertRaisesRegex(ValueError, "aligned expert dims"):
+            scheme.process_weights_after_loading(layer)
+        self.assertIs(layer.w13_weight_scale_inv, original)
 
     def test_resolves_every_expert_when_mx_unaligned(self):
         # The MXFP8 fallback that remains: an expert whose reduction dim is not

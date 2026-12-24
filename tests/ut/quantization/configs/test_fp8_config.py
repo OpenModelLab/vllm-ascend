@@ -3,8 +3,11 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
+from vllm.config.quantization import QuantizationConfigArgs
 from vllm.model_executor.layers.fused_moe import MoERunner, RoutedExperts
 from vllm.model_executor.layers.linear import LinearBase
+from vllm.model_executor.layers.quantization.base_config import resolve_quant_method
+from vllm.model_executor.layers.quantization.online.base import OnlineQuantizationConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
 
 from tests.ut.base import TestBase
@@ -116,6 +119,57 @@ class TestAscendFp8Config(TestBase):
         config.weight_block_size = weight_block_size
         config.ignored_layers = ignored_layers or []
         return config
+
+    def test_explicit_repack_preserves_checkpoint_dispatch(self):
+        cfg = self.build_config()
+        original = OnlineQuantizationConfig(QuantizationConfigArgs(targets={"*.proj": "mxfp8"}))
+        cfg.online_quantization_config = original
+        layer = LinearBase.__new__(LinearBase)
+        torch.nn.Module.__init__(layer)
+        with (
+            patch("vllm_ascend.quantization.configs.fp8_config.get_scheme_class") as factory,
+            patch("vllm_ascend.quantization.configs.fp8_config._use_native_fp8", return_value=False),
+            patch("vllm_ascend.quantization.method_adapters.AscendLinearMethod") as adapter,
+        ):
+            method = resolve_quant_method(cfg, layer, "model.proj")
+        self.assertIs(method, adapter.return_value)
+        factory.return_value.assert_called_once_with((128, 128))
+        self.assertIs(factory.return_value.return_value.require_mxfp8, True)
+        bound = cfg.online_quantization_config
+        self.assertEqual(bound.quantized_layers["model.proj"][::2], ("existing_repack", "*.proj"))
+        self.assertEqual(bound.unmatched_target_patterns, [])
+        self.assertEqual(original.quantized_layers, {})
+        self.assertIsNone(self.build_config().online_quantization_config)
+        cfg.online_quantization_config = None
+        self.assertIsNone(cfg.online_quantization_config)
+
+    def test_mixed_source_and_ignored_targets(self):
+        from vllm_ascend.quantization.methods.online.linear import AscendOnlineLinearMethod
+
+        cfg = self.build_config(ignored_layers=["model.float"])
+        cfg.online_quantization_config = OnlineQuantizationConfig(
+            QuantizationConfigArgs(linear="mxfp8", moe="mxfp8", ignore=["model.skip"])
+        )
+        bound = cfg.online_quantization_config
+        self.assertIs(bound.resolve_quant_method_cls(LinearBase, "model.float")[-1], AscendOnlineLinearMethod)
+        self.assertIsNone(bound.resolve_quant_method_cls(LinearBase, "model.skip"))
+        self.assertIsNone(bound.resolve_quant_method_cls(RoutedExperts, "model.experts"))
+        self.assertEqual(list(bound.quantized_layers), ["model.experts"])
+        self.assertEqual(bound.quantized_layers["model.experts"][0], "existing_repack")
+
+    def test_repack_respects_native_and_invalid_recipes(self):
+        cfg = self.build_config()
+        cfg.online_quantization_config = OnlineQuantizationConfig(QuantizationConfigArgs(linear="mxfp8"))
+        layer = LinearBase.__new__(LinearBase)
+        torch.nn.Module.__init__(layer)
+        with (
+            patch("vllm_ascend.quantization.configs.fp8_config._use_native_fp8", return_value=True),
+            self.assertRaisesRegex(ValueError, "conflicts with fp8_mode=native"),
+        ):
+            resolve_quant_method(cfg, layer, "model.proj")
+        cfg.online_quantization_config = OnlineQuantizationConfig(QuantizationConfigArgs(linear="fp8_per_tensor"))
+        with self.assertRaisesRegex(NotImplementedError, "only MXFP8"):
+            resolve_quant_method(cfg, layer, "model.proj")
 
     def test_ignored_linear_falls_back_to_unquantized(self):
         # visual.merger.linear_fc1 is the layer that used to crash: the

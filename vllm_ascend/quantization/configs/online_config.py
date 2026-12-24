@@ -13,10 +13,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Ascend implementations for standalone vLLM online quantization."""
+"""Ascend methods for standalone and checkpoint-composed online quantization."""
+
+from collections.abc import Callable
 
 import torch
-from vllm.config.quantization import QuantSpec
+from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
 from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import UnquantizedFusedMoEMethod
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.layers.quantization import register_quantization_config
@@ -58,3 +60,24 @@ class AscendOnlineQuantizationConfig(OnlineQuantizationConfig):
 
             return AscendUnquantizedFusedMoEMethod(layer.moe_config)
         return method
+
+
+class BlockFp8OnlineConfig(AscendOnlineQuantizationConfig):
+    """Let the checkpoint scheme own matching FP8 -> MXFP8 conversions."""
+
+    def __init__(self, args: QuantizationConfigArgs, skipped: Callable[[str], bool]):
+        super().__init__(args)
+        self._checkpoint_skipped = skipped
+
+    def resolve_quant_method_cls(self, layer_cls: type[torch.nn.Module], prefix: str):
+        resolved = super().resolve_quant_method_cls(layer_cls, prefix)
+        if resolved is None or self._checkpoint_skipped(prefix):
+            # Source-BF16 targets still need the online meta loader.
+            return resolved
+        _, key, pattern, _, method = resolved
+        if method not in (AscendOnlineLinearMethod, AscendOnlineFusedMoEMethod):
+            raise NotImplementedError(f"{prefix}: block FP8 supports only MXFP8 repacking")
+        # Upstream otherwise sets a requantization source and constructs
+        # a second set of target parameters. Preserve its coverage report.
+        self.quantized_layers[prefix] = ("existing_repack", key, pattern)
+        return None

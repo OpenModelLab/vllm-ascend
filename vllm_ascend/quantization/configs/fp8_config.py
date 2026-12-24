@@ -8,6 +8,7 @@ from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.quantization import register_quantization_config
 from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+from vllm.model_executor.layers.quantization.online.base import OnlineQuantizationConfig
 from vllm.model_executor.layers.quantization.utils.quant_utils import is_layer_skipped
 from vllm.models.deepseek_v4 import DeepseekV4FP8Config
 
@@ -94,6 +95,20 @@ class AscendFp8Config(Fp8Config):
         super().__init__(*args, **kwargs)
         self.quant_description = {}
 
+    _online: OnlineQuantizationConfig | None = None
+
+    @property
+    def online_quantization_config(self) -> OnlineQuantizationConfig | None:
+        return self._online
+
+    @online_quantization_config.setter
+    def online_quantization_config(self, value: OnlineQuantizationConfig | None) -> None:
+        # vLLM attaches a generic instance after from_config(). Bind only this
+        # checkpoint, so other formats and the global registry are untouched.
+        from .online_config import BlockFp8OnlineConfig
+
+        self._online = None if value is None else BlockFp8OnlineConfig(value.args, self._is_layer_skipped)
+
     @classmethod
     def get_min_capability(cls) -> int:
         raise NotImplementedError('Ascend hardware dose not support "get_min_capability" feature.')
@@ -171,6 +186,10 @@ class AscendFp8Config(Fp8Config):
         self._verify_block_quantization()
         _require_fp8_weight_matmul()
         native_fp8 = _use_native_fp8(self.weight_block_size, is_moe=is_moe)
+        online = self.online_quantization_config
+        require_mx = online is not None and prefix in online.quantized_layers
+        if require_mx and native_fp8:
+            raise ValueError(f"{prefix}: explicit MXFP8 conflicts with fp8_mode=native")
         logger.info_once(
             "Using the vLLM Ascend block-wise fp8 Quantization now! fp8_mode=%s",
             "native" if native_fp8 else "mxfp8",
@@ -180,15 +199,18 @@ class AscendFp8Config(Fp8Config):
         if is_linear:
             scheme_class = get_scheme_class(scheme_method, "linear")
             assert scheme_class is not None, f"No scheme registered for {scheme_method}/linear"
-            return AscendLinearMethod(scheme_class(self.weight_block_size))
+            scheme = scheme_class(self.weight_block_size)
+            if require_mx:
+                scheme.require_mxfp8 = True
+            return AscendLinearMethod(scheme)
 
         if is_moe:
             scheme_class = get_scheme_class(scheme_method, "moe")
             assert scheme_class is not None, f"No scheme registered for {scheme_method}/moe"
-            return AscendFusedMoEMethod(
-                scheme_class(self.weight_block_size, layer.moe_config),
-                layer.moe_config,
-            )
+            scheme = scheme_class(self.weight_block_size, layer.moe_config)
+            if require_mx:
+                scheme.require_mxfp8 = True
+            return AscendFusedMoEMethod(scheme, layer.moe_config)
 
         return None
 

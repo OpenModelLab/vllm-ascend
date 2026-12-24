@@ -336,7 +336,14 @@ class AscendFp8BlockLinearMethod(_BlockWiseFp8LinearScheme):
                     f"weight quantization block_n = {self.block_n}."
                 )
 
+    require_mxfp8 = False
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if self.require_mxfp8 and (
+            _is_absorbed_by_attention(layer)
+            or not _supports_mx_regroup(layer.weight.shape[1], self.mxfp8_method.group_size)
+        ):
+            raise ValueError(f"{getattr(layer, 'prefix', 'Linear')}: explicit MXFP8 cannot use a dense FP8 fallback")
         resolved = resolve_block_scales(
             layer.weight.data,
             layer.weight_scale_inv.data,
@@ -494,12 +501,16 @@ class AscendFp8BlockFusedMoEMethod(_BlockWiseFp8MoEScheme):
             self._bf16_method = AscendUnquantizedFusedMoEMethod(self.moe_config)
         return self._bf16_method
 
+    require_mxfp8 = False
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         weight_names = ("w13_weight", "w2_weight")
         self.use_mxfp8 = all(
             _supports_mx_regroup(getattr(layer, name).shape[-1], self.mxfp8_method.group_size) for name in weight_names
         )
         if not self.use_mxfp8:
+            if self.require_mxfp8:
+                raise ValueError(f"{getattr(layer, 'layer_name', 'MoE')}: explicit MXFP8 requires aligned expert dims")
             logger.warning_once(
                 "Expert reduction dims of %s are not all multiples of the MXFP8 group size %d; "
                 "serving this layer in %s instead of MXFP8.",
