@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Opt-in ordered safetensors loader for online quantization."""
+
+import time
+from pathlib import Path
+
+from vllm.model_executor.model_loader import DefaultModelLoader, register_model_loader
+
+from .online_source import ordered_weights
+
+
+@register_model_loader("ascend_online")
+class AscendOnlineLoader(DefaultModelLoader):
+    """Use vLLM for layerwise processing and validate sources before dispatch."""
+
+    def __init__(self, load_config):
+        super().__init__(load_config)
+        if (
+            load_config.safetensors_load_strategy not in (None, "lazy")
+            or load_config.shuffle_safetensors_files
+            or load_config.release_weight_page_cache
+            or load_config.model_loader_extra_config.get("enable_multithread_load")
+        ):
+            raise ValueError("ascend_online requires ordered, single-threaded lazy safetensors loading")
+
+    def download_model(self, model_config):
+        if not (Path(model_config.model) / "model.safetensors.index.json").is_file():
+            raise ValueError("ascend_online requires a local indexed safetensors checkpoint")
+
+    def get_all_weights(self, model_config, model):
+        self.download_model(model_config)
+        if model_config.quantization != "online" or getattr(model, "secondary_weights", ()):
+            raise ValueError("ascend_online requires an online model with a single checkpoint source")
+        self.counter_before_loading_weights = time.perf_counter()
+        yield from ordered_weights(Path(model_config.model), model_config.hf_text_config)
