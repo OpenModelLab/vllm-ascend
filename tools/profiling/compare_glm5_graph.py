@@ -14,11 +14,11 @@ from tools.profiling.compare_glm5_block_fp8 import compare
 BATCHES = (1, 2, 4, 8)
 
 
-def check_execution(record, graph):
+def check_execution(record, graph, *, parameters=498):
     for field in ("before", "after"):
         snapshots = sorted(record[field], key=lambda x: x["rank"])
         if [r["rank"] for r in snapshots] != list(range(4)) or any(
-            r["count"] != 498 or not 0 < r["peak"] < 96 * 2**30 for r in snapshots
+            r["count"] != parameters or not 0 < r["peak"] < 96 * 2**30 for r in snapshots
         ):
             raise ValueError("Parameter stability audit missing or invalid")
     for r in record["ranks"]:

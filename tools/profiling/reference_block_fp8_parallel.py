@@ -42,10 +42,11 @@ def capture(target, key, items, axis, rank, *, world=2):
     import torch
 
     parts = [tuple(shard(t, axis, rank, world) for t in part) for part in items]
-    w, s, inv = (torch.cat(rows, dim=-2) if len(rows) > 1 else rows[0] for rows in zip(*parts, strict=True))
+    w, s, *scales = (torch.cat(rows, dim=-2) if len(rows) > 1 else rows[0] for rows in zip(*parts, strict=True))
     target[key] = digest(w.transpose(-2, -1))
     target[key + "_scale"] = digest(s.unflatten(-1, (-1, 2)).transpose(-3, -2))
-    if w.ndim == 3:
+    if w.ndim == 3 and scales:
+        (inv,) = scales
         target[key + "_scale_inv"] = digest(inv)
 
 

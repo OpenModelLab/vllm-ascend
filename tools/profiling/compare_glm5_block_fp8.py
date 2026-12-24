@@ -70,7 +70,7 @@ def check_rank(r, rank, ordered):
             raise ValueError(f"Bad layout or digest for {key}")
 
 
-def validate(record, mode, *, benchmark=None):
+def validate(record, mode, *, benchmark=None, gpqa=False):
     ordered = mode == "ordered"
     cards = record["cards"]
     if (
@@ -109,6 +109,8 @@ def validate(record, mode, *, benchmark=None):
         config.update(enforce_eager=benchmark == "eager", max_num_seqs=8, disable_log_stats=False)
         if benchmark == "graph":
             config["compilation_config"] = dict(cudagraph_mode="FULL_DECODE_ONLY", cudagraph_capture_sizes=[1, 2, 4, 8])
+    if gpqa:
+        config.update(max_model_len=4096, max_num_batched_tokens=4096)
     if record["config"] != config:
         raise ValueError("Service configuration mismatch")
     if set(record["hashes"]) != {
@@ -121,7 +123,8 @@ def validate(record, mode, *, benchmark=None):
         raise ValueError("Missing checkpoint hashes")
     for i, r in enumerate(record["ranks"]):
         check_rank(r, i, ordered)
-    validate_answers(record)
+    if not gpqa:
+        validate_answers(record)
 
 
 def compare(default, ordered, reference, *, benchmark=None):

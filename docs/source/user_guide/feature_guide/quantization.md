@@ -398,6 +398,39 @@ the default loader for this same FP8 source. To collect an Eager control,
 repeat both probes with `--eager` and new filenames, then compare those
 files with `--execution eager`.
 
+#### Compare GLM-5.3-Flash with a ModelSlim MXFP8 checkpoint
+
+Use the original FP8 tokenizer for both runs. The probe fixes the option
+order and closes the thinking block before scoring one token. It checks
+the GPQA Diamond JSONL, token IDs and labels against the digests in
+`probe_glm5_gpqa.py`. Use the matching 198-question split and the ModelSlim
+conversion identified in `compare_glm5_gpqa.py`. Keep the prepared prompts
+and run files private. Only the comparison summary omits per-question data.
+
+Start with `src` and `reference.json` from the previous example. Replace the
+paths and device IDs with local values. Run the two engines sequentially on
+the same four idle cards.
+
+```bash
+umask 077
+ms=/models/GLM-5.3-Flash-w8a8-mxfp8
+data=/datasets/gpqa_diamond/train.jsonl
+python -m tools.profiling.probe_glm5_gpqa "$src" prepare inputs.json "$data"
+python -m tools.profiling.reference_glm5_block_fp8 "$ms" offline-ref.json --offline
+ASCEND_RT_VISIBLE_DEVICES=0 python -m tools.profiling.sample_glm5_mxfp8 "$src" "$ms" samples.csv
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
+python -m tools.profiling.probe_glm5_gpqa "$src" offline ms.json inputs.json --offline "$ms"
+python -m tools.profiling.probe_glm5_gpqa "$src" ordered explicit.json inputs.json
+python -m tools.profiling.compare_glm5_gpqa ms.json explicit.json reference.json offline-ref.json > summary.json
+```
+
+Each engine must match its own reference. Inspect `offline_identical` for
+the number of shared weight and scale tensors with identical bytes across
+the two checkpoints. `samples.csv` measures decoded differences on eight
+projections before partitioning. Check `gpqa.paired` for answer changes.
+Use the independent decode benchmark for throughput and graph replay.
+The single-token questions only exercise prefill.
+
 ### Convert Qwen3.5 block FP8 directly to HiF8
 
 The same recipe works with the BF16 Qwen3.5-35B-A3B source. This example

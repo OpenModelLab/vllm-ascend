@@ -265,3 +265,126 @@ def test_glm_address_check_rejects_replacement(monkeypatch):
     model.weight = torch.nn.Parameter(model.weight.detach().clone())
     with pytest.raises(RuntimeError, match="parameter moved"):
         worker.glm_addresses()
+
+
+def test_glm_offline_capture():
+    from tools.profiling.reference_block_fp8_parallel import capture, digest
+    from tools.profiling.reference_glm5_block_fp8 import offline_pair
+
+    weight = torch.arange(256, dtype=torch.uint8).reshape(2, 2, 64).view(torch.float8_e4m3fn)
+    scale = torch.arange(8, dtype=torch.uint8).reshape(2, 2, 2)
+    result = {}
+    capture(result, "w", [offline_pair(weight, scale)], None, 0)
+    assert result == {"w": digest(weight.transpose(-2, -1)), "w_scale": digest(scale.unsqueeze(1))}
+    with pytest.raises(ValueError, match="shape"):
+        offline_pair(weight, scale[..., :1])
+    with pytest.raises(ValueError, match="dtype"):
+        offline_pair(weight, scale.float())
+
+
+def test_glm_offline_counts(trials):
+    from tools.profiling.compare_glm5_gpqa import OFFLINE, offline_counts
+
+    _, _, ref = trials
+    ranks = [{k: v for k, v in r.items() if not k.endswith("_scale_inv")} for r in ref["ranks"]]
+    offline = dict(ranks=ranks, hashes=OFFLINE, pairs=36467)
+    ranks[1]["language_model.model.layers.1.mlp.gate_up_proj.weight_scale"] = "f" * 64
+    rows = offline_counts(ref, offline)
+    assert len(rows) == 1656
+    assert [(r["rank"], r["group"], r["kind"]) for r in rows if not r["equal"]] == [(1, "mlp", "scale")]
+    ranks[2].popitem()
+    with pytest.raises(ValueError, match="Incomplete"):
+        offline_counts(ref, offline)
+
+
+def test_glm_gpqa(trials, monkeypatch):
+    import hashlib
+
+    from tools.profiling import compare_glm5_gpqa as gpqa
+
+    default, ordered, ref = trials
+    for r in (default, ordered):
+        extend_benchmark(r, True)
+        r["config"].update(max_model_len=4096, max_num_batched_tokens=4096)
+    assert len(gpqa.execution(default, ordered, ref)) == 8
+    ordered["config"]["max_model_len"] = 1024
+    with pytest.raises(ValueError, match="configuration"):
+        gpqa.execution(default, ordered, ref)
+    gold = [0] * 198
+    monkeypatch.setattr(gpqa, "TARGETS", hashlib.sha256(json.dumps(gold).encode()).hexdigest())
+    a = dict(
+        dataset=gpqa.DATA,
+        prompt_hash=gpqa.PROMPTS,
+        labels=[32, 33, 34, 35],
+        gold=gold,
+        scores=[[1, 0, 0, 0] for _ in gold],
+    )
+    b = copy.deepcopy(a)
+    b["scores"][0][1] = 2
+    result = gpqa.assessment(a, b)
+    assert result["paired"]["lost"] == 1 and result["ordered"]["correct"] == 197
+    assert "gold" not in result["default"] and "scores" not in result["ordered"]
+    b["gold"][1] = 3
+    with pytest.raises(ValueError, match="targets"):
+        gpqa.assessment(a, b)
+
+
+def test_glm_modelslim_execution(trials):
+    from tools.profiling.compare_glm5_gpqa import MODELSLIM, OFFLINE, modelslim_execution
+
+    base, ordered, ref = trials
+    for rec in (base, ordered):
+        extend_benchmark(rec, True)
+        rec["config"].update(max_model_len=4096, max_num_batched_tokens=4096)
+    base["mode"] = "offline"
+    base["hashes"]["offline"] = MODELSLIM
+    base["config"]["quantization"] = "ascend"
+    for key in ("before", "after"):
+        for snap in base[key]:
+            snap["count"] = 414
+    for r in base["ranks"]:
+        r["digests"] = {k: v for k, v in r["digests"].items() if not k.endswith("_scale_inv")}
+    name = next(iter(base["ranks"][1]["digests"]))
+    base["ranks"][1]["digests"][name][2] = "b" * 64
+    offline = dict(
+        hashes=OFFLINE, pairs=36467, ranks=[{k: v[2] for k, v in r["digests"].items()} for r in base["ranks"]]
+    )
+    assert len(modelslim_execution(base, ordered, ref, offline)) == 8
+    base["ranks"][1]["digests"][name][2] = "c" * 64
+    with pytest.raises(ValueError, match="Runtime tensors"):
+        modelslim_execution(base, ordered, ref, offline)
+
+
+def test_glm_mx_distance():
+    from tools.profiling.sample_glm5_mxfp8 import distance
+
+    q = torch.ones((1, 64)).to(torch.float8_e4m3fn).view(torch.uint8)
+    q[0, 0] = 0
+    r = q.clone()
+    r[0, 0] = 128
+    s = torch.tensor([[127, 127]], dtype=torch.uint8)
+    t = torch.tensor([[127, 128]], dtype=torch.uint8)
+    report = distance((q, s), (r, t))
+    assert report["raw_changes"] == report["negative_zero_changes"] == 1
+    assert report["same_scale_changes"] == report["subnormal_or_zero"] == 1
+    assert report["online_zero"] == report["offline_zero"] == 1
+    assert report["adjacent_code"] == 0
+    assert report["numeric_changes"] == 32 and report["scale_changes"] == 1
+    assert report["relative_l2"] == pytest.approx((32 / 63) ** 0.5)
+    t[0, 1] = 255
+    with pytest.raises(ValueError, match="E8M0"):
+        distance((q, s), (r, t))
+
+
+def test_glm_mx_rounding():
+    from tools.profiling.sample_glm5_mxfp8 import rounding
+
+    w = torch.ones((128, 128)).to(torch.float8_e4m3fn)
+    s = torch.full((128, 4), 127, dtype=torch.uint8)
+    inverse = torch.tensor([[1.063]])
+    a = (w.view(torch.uint8), s)
+    b = ((w.float() * 1.125).to(torch.float8_e4m3fn).view(torch.uint8), s)
+    counts = rounding(w, inverse, a, b)
+    assert counts == dict(
+        online_fp32_mismatches=16384, online_bf16_mismatches=0, offline_fp32_mismatches=0, offline_bf16_mismatches=16384
+    )

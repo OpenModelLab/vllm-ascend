@@ -18,6 +18,32 @@ BATCHES = (1, 2, 4, 8)
 
 
 class GlmGraphAudit(MxAudit, GlmBlockAudit):
+    def glm_offline_audit(self):
+        import torch
+        from vllm.distributed import get_ep_group, get_tp_group
+
+        from tools.profiling.block_fp8_worker import _digest
+        from tools.profiling.compare_glm5_block_fp8 import expected
+
+        params = dict(self.model_runner.model.named_parameters())
+        keys = [k for k in expected()[0] if not k.endswith("_scale_inv")]
+        missing = [k for k in keys if k not in params]
+        if missing:
+            raise ValueError(f"Missing ModelSlim parameter {missing[0]}")
+        tp, ep = get_tp_group(), get_ep_group()
+        return json.dumps(
+            dict(
+                rank=self.rank,
+                tp_rank=tp.rank_in_group,
+                tp_size=tp.world_size,
+                ep_rank=ep.rank_in_group,
+                ep_size=ep.world_size,
+                peak=torch.npu.max_memory_allocated(),
+                captured=sorted(self.model_runner.cudagraph_manager.captured_token_counts()),
+                digests={k: _digest(params[k]) for k in keys},
+            )
+        )
+
     def glm_addresses(self, names=None):
         import torch
 
@@ -59,17 +85,35 @@ def benchmark(llm, batch, params):
     return dict(inputs=inputs, samples=samples)
 
 
-def run(model, mode, eager):
+def run(model, mode, eager, *, gpqa=None, offline=None):
     from vllm import LLM, SamplingParams
 
     cards, hashes, config = setup(model, mode)
     config.update(enforce_eager=eager, max_num_seqs=8, disable_log_stats=False)
+    if gpqa is not None:
+        config.update(max_model_len=4096, max_num_batched_tokens=4096)
     if not eager:
         config["compilation_config"] = dict(cudagraph_mode="FULL_DECODE_ONLY", cudagraph_capture_sizes=list(BATCHES))
+    workers = dict(worker_cls="tools.profiling.block_fp8_worker.BlockAuditWorker")
+    if offline is not None:
+        if mode != "offline" or gpqa is None or eager:
+            raise ValueError("Expected a dedicated offline comparison")
+        workers = dict(tokenizer=str(model))
+        config["quantization"] = "ascend"
+        model = offline
+        hashes["offline"] = {
+            k: hashlib.sha256((model / k).read_bytes()).hexdigest()
+            for k in (
+                "config.json",
+                "quant_model_weights.safetensors.index.json",
+                "quant_model_description.json",
+                "chat_template.jinja",
+            )
+        }
     started = time.perf_counter()
     llm = LLM(
         model=str(model),
-        worker_cls="tools.profiling.block_fp8_worker.BlockAuditWorker",
+        **workers,
         worker_extension_cls="tools.profiling.probe_glm5_graph.GlmGraphAudit",
         **config,
     )
@@ -77,6 +121,8 @@ def run(model, mode, eager):
         ready = time.perf_counter() - started
         print("READY", ready, flush=True)
         method = "glm_block_audit" if eager else "parallel_block_audit"
+        if offline is not None:
+            method = "glm_offline_audit"
         ranks = sorted(map(json.loads, llm.collective_rpc(method)), key=lambda r: r["rank"])
         print("AUDIT", [(r["rank"], len(r["digests"]), r.get("captured", [])) for r in ranks], flush=True)
         before = llm.collective_rpc("glm_addresses", args=(list(ranks[0]["digests"]),))
@@ -87,8 +133,11 @@ def run(model, mode, eager):
                 trial = graph_trial(llm, params, batch, 128, fixed=True)
                 trials.append(trial)
                 print("REPLAY", batch, trial["replays"], flush=True)
-        answers = evaluate(FixedArrival(llm, 2))
-        print("SCORED", len(answers["answers"]), flush=True)
+        if gpqa is None:
+            answers = evaluate(FixedArrival(llm, 2))
+            print("SCORED", len(answers["answers"]), flush=True)
+        else:
+            answers = gpqa(FixedArrival(llm, 4))
         params = SamplingParams(temperature=0, seed=42, ignore_eos=True, max_tokens=128)
         bench = {str(b): benchmark(llm, b, params) for b in BATCHES}
         after = llm.collective_rpc("glm_addresses")

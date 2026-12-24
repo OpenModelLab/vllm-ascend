@@ -10,14 +10,27 @@ from pathlib import Path
 from tools.profiling.reference_block_fp8_parallel import capture, encode
 
 
-def reference(root):
+def offline_pair(weight, scale):
+    import torch
+
+    n, k = weight.shape[-2:]
+    if weight.dtype != torch.float8_e4m3fn or scale.dtype != torch.uint8:
+        raise ValueError("Unexpected offline MXFP8 dtype")
+    if k % 64 or scale.shape != (*weight.shape[:-2], n, k // 32):
+        raise ValueError("Unexpected offline MXFP8 scale shape")
+    return weight.view(torch.uint8), scale
+
+
+def reference(root, *, offline=False):
     import torch
     from safetensors import safe_open
 
-    if torch.npu.device_count() != 1:
-        raise ValueError("Expose one reference device")
-    torch.npu.set_device(0)
-    index = json.loads((root / "model.safetensors.index.json").read_text())["weight_map"]
+    if not offline:
+        if torch.npu.device_count() != 1:
+            raise ValueError("Expose one reference device")
+        torch.npu.set_device(0)
+    manifest = "quant_model_weights.safetensors.index.json" if offline else "model.safetensors.index.json"
+    index = json.loads((root / manifest).read_text())["weight_map"]
     result = [{} for _ in range(4)]
     seen = set()
     with ExitStack() as stack:
@@ -33,6 +46,8 @@ def reference(root):
                 tensors = [files[index[key + suffix]].get_tensor(key + suffix) for key in names]
                 return torch.stack(tensors) if len(tensors) > 1 else tensors[0]
 
+            if offline:
+                return offline_pair(load(""), load("_scale"))
             return encode(load(""), load("_scale_inv"), scale_dtype=torch.float32)
 
         def linear(target, projections, axis):
@@ -62,10 +77,7 @@ def reference(root):
             print("LAYER", i, len(seen), flush=True)
     if len(seen) != 36467:
         raise ValueError("Incomplete GLM reference")
-    hashes = {
-        name: hashlib.sha256((root / name).read_bytes()).hexdigest()
-        for name in ("config.json", "model.safetensors.index.json")
-    }
+    hashes = {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in ("config.json", manifest)}
     return dict(ranks=result, pairs=len(seen), hashes=hashes)
 
 
@@ -73,6 +85,7 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("model", type=Path)
     p.add_argument("output", type=Path)
+    p.add_argument("--offline", action="store_true", help="Audit ModelSlim MXFP8 weights on CPU")
     args = p.parse_args()
     with args.output.open("x") as f:
-        json.dump(reference(args.model), f)
+        json.dump(reference(args.model, offline=args.offline), f)
