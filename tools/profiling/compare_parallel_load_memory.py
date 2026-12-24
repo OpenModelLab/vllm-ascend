@@ -14,7 +14,7 @@ from tools.profiling.online_quant_memory import PROJECTIONS, summarize
 def expected_shapes(kind, world, ep):
     """Return local source shapes in [N,K] or [E,N,K] layout before conversion."""
     shapes = {}
-    if world not in (2, 4) or kind not in ("dense", "moe") or (kind == "dense" and ep):
+    if world not in (1, 2, 4) or kind not in ("dense", "moe") or (kind == "dense" and ep):
         raise ValueError("Unexpected topology")
     if kind == "dense":
         for i in range(36):
@@ -145,8 +145,10 @@ def compare(trace, control):
     world = len(cards)
     model, ep = trace["model"], trace["ep"]
     shapes = expected_shapes(model, world, ep)
-    if len(set(cards)) != world or any(
-        len(seq) != world for seq in (trace["loads"], control["loads"], trace["audits"])
+    if (
+        world not in (2, 4)
+        or len(set(cards)) != world
+        or any(len(seq) != world for seq in (trace["loads"], control["loads"], trace["audits"]))
     ):
         raise ValueError("Incomplete worker group")
     linear = {k for k, s in shapes.items() if len(s) == 2}

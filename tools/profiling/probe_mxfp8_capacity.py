@@ -1,0 +1,159 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Run one TP1 or TP2 service capacity trial. Use a fresh directory per trial."""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+BUDGETS = {"dense": {"regular": 0.25, "limited": 0.125}, "moe": {"regular": 0.5, "limited": 0.30}}
+LENGTH = 32768
+NO_BLOCKS = "ValueError: No available memory for the cache blocks."
+SHORT_CACHE = f"ValueError: To serve at least one request with the model's max seq len ({LENGTH}),"
+
+
+def check_cards(cards):
+    if len(cards) not in (1, 2) or any(type(i) is not int or i < 0 for i in cards) or cards != sorted(set(cards)):
+        raise ValueError("Expose one or two distinct NPUs in ascending order")
+
+
+def service(kind, profile):
+    return dict(
+        dtype="bfloat16",
+        seed=42,
+        enforce_eager=True,
+        enable_prefix_caching=False,
+        language_model_only=kind == "moe",
+        max_model_len=LENGTH,
+        max_num_seqs=4,
+        max_num_batched_tokens=2048,
+        gpu_memory_utilization=BUDGETS[kind][profile],
+        safetensors_load_strategy="lazy",
+    )
+
+
+def trial(args, cards):
+    from vllm import LLM, SamplingParams
+
+    online = args.mode == "online"
+    recipe = {"linear": "mxfp8"}
+    if args.kind == "moe":
+        recipe.update(moe="mxfp8", ignore=["visual.*"])
+    llm = LLM(
+        model=str(args.model),
+        tensor_parallel_size=len(cards),
+        quantization_config=recipe if online else None,
+        load_format="ascend_online" if online else "auto",
+        worker_cls="tools.profiling.capacity_worker.CapacityWorker",
+        **service(args.kind, args.profile),
+    )
+    try:
+        prompt = llm.get_tokenizer().apply_chat_template(
+            [{"role": "user", "content": "请计算 17 + 25，只回答数字。"}],
+            tokenize=False,
+            add_generation_prompt=True,
+            enable_thinking=False,
+        )
+        [short] = llm.generate([prompt], SamplingParams(temperature=0, max_tokens=16, seed=42), use_tqdm=False)
+        # Force one request to traverse the entire configured context.
+        tokens = [42] * (LENGTH - 1)
+        [long] = llm.generate(
+            [{"prompt_token_ids": tokens}],
+            SamplingParams(temperature=0, max_tokens=1, ignore_eos=True, seed=42),
+            use_tqdm=False,
+        )
+        if list(long.prompt_token_ids) != tokens:
+            raise ValueError("Unexpected truncation of capacity request")
+        return dict(
+            audits=[json.loads(x) for x in llm.collective_rpc("capacity_projections")],
+            short_input=list(short.prompt_token_ids),
+            short_tokens=list(short.outputs[0].token_ids),
+            text=short.outputs[0].text.strip(),
+            long_input=len(long.prompt_token_ids),
+            long_tokens=list(long.outputs[0].token_ids),
+            finish=long.outputs[0].finish_reason,
+        )
+    finally:
+        llm.llm_engine.engine_core.shutdown(timeout=30)
+
+
+def rejection(log, code):
+    """Never treat arbitrary crashes, HCCL failures or NPU OOMs as a KV rejection."""
+    if code != 1 or re.search(
+        r"out of memory|OutOfMemoryError|Segmentation fault|HCCL error|Traceback.*SIG", log, re.I
+    ):
+        raise ValueError(f"Not a clean KV capacity rejection (return code {code})")
+    if NO_BLOCKS in log and SHORT_CACHE not in log:
+        return "no_blocks", NO_BLOCKS
+    if SHORT_CACHE in log and NO_BLOCKS not in log:
+        match = re.search(
+            re.escape(SHORT_CACHE)
+            + r" \([\d.]+ GiB KV cache is needed, which is larger than the available KV cache memory \([\d.]+ GiB\)\.",
+            log,
+        )
+        if match:
+            return "short_cache", match.group()
+    raise ValueError("Missing explicit KV planning failure")
+
+
+def record(args, cards):
+    dst = args.output.resolve()
+    dst.mkdir()
+    hashes = {
+        name: hashlib.sha256((args.model / name).read_bytes()).hexdigest()
+        for name in ("config.json", "model.safetensors.index.json", "tokenizer.json")
+    }
+    with (dst / "trial.log").open("xb") as log:
+        result = subprocess.run(
+            [sys.executable, "-B", "-u", "-m", "tools.profiling.probe_mxfp8_capacity", *sys.argv[1:], "--child"],
+            env={**os.environ, "OQ_CAPACITY_DIR": str(dst)},
+            stdout=log,
+            stderr=subprocess.STDOUT,
+        )
+    log = (dst / "trial.log").read_text(errors="replace")
+    output = None
+    if result.returncode:
+        status, reason = rejection(log, result.returncode)
+    else:
+        status, reason = "ready", None
+        output = json.loads((dst / "outputs.json").read_text())
+    plans = [json.loads((dst / f"rank{i}.json").read_text()) for i in range(len(cards))]
+    row = dict(
+        kind=args.kind,
+        mode=args.mode,
+        cards=cards,
+        profile=args.profile,
+        service=service(args.kind, args.profile),
+        hashes=hashes,
+        status=status,
+        reason=reason,
+        code=result.returncode,
+        plans=plans,
+        output=output,
+    )
+    with (dst / "result.json").open("x") as out:
+        json.dump(row, out, allow_nan=False)
+    print(status, [p["kv_bytes"] for p in plans], flush=True)
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("model", type=Path)
+    p.add_argument("kind", choices=tuple(BUDGETS))
+    p.add_argument("mode", choices=("online", "offline"))
+    p.add_argument("profile", choices=("regular", "limited"))
+    p.add_argument("output", type=Path)
+    p.add_argument("--child", action="store_true", help=argparse.SUPPRESS)
+    args = p.parse_args()
+    cards = list(map(int, os.environ["ASCEND_RT_VISIBLE_DEVICES"].split(",")))
+    check_cards(cards)
+    if args.child:
+        data = trial(args, cards)
+        with (args.output / "outputs.json").open("x") as out:
+            json.dump(data, out, allow_nan=False)
+    else:
+        record(args, cards)
