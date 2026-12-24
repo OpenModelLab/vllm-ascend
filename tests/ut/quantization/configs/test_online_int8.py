@@ -51,6 +51,14 @@ class TestOnlineInt8(TestBase):
         full = (w[3:].float() * 127 / w[3:].float().abs().amax(-1, keepdim=True)).round().to(torch.int8)
         self.assertFalse(torch.equal(full, q[3:]))
 
+    def test_subnormal_scale_preserves_finite_quotient(self):
+        # Real Qwen3.5 expert rows can have a scale whose FP32 reciprocal is inf.
+        w = torch.tensor([[7.8244e-38, -7.8244e-38, 0], [127, -127, 0]], dtype=torch.bfloat16)
+        q, s, zero, tiny = int8.quantize_rows(w, "experts")
+        self.assertEqual((zero, tiny), (0, 0))
+        self.assertTrue(0 < s[0].item() < torch.finfo(torch.float32).tiny)
+        self.assertEqual(q.tolist(), [[122, -122, 0], [127, -127, 0]])
+
     def test_invalid_source(self):
         for val in (float("nan"), float("inf"), -float("inf")):
             with self.assertRaisesRegex(ValueError, "non-finite"):

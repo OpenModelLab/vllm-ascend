@@ -31,8 +31,7 @@ def _k_group(layer, local_k, global_k):
     return group
 
 
-def quantize_rows(weight: torch.Tensor, prefix: str, group=None):
-    """Compute symmetric scales from the entire K axis and quantize using stored scales."""
+def row_maxima(weight: torch.Tensor, prefix: str) -> torch.Tensor:
     if weight.ndim != 2 or min(weight.shape) == 0 or weight.dtype != torch.bfloat16 or weight.is_meta:
         raise ValueError(f"{prefix}: expected a nonempty materialized BF16 matrix")
     rows, k = weight.shape
@@ -40,6 +39,13 @@ def quantize_rows(weight: torch.Tensor, prefix: str, group=None):
     maxima = torch.empty((rows, 1), device=weight.device, dtype=torch.float32)
     for start in range(0, rows, step):
         maxima[start : start + step] = weight[start : start + step].float().abs().amax(dim=1, keepdim=True)
+    return maxima
+
+
+def quantize_rows(weight: torch.Tensor, prefix: str, group=None):
+    """Compute symmetric scales from the entire K axis and quantize using stored scales."""
+    maxima = row_maxima(weight, prefix)
+    rows, k = weight.shape
     finite = bool(torch.isfinite(maxima).all())
     if group is not None:
         # Compare metadata and propagate failures *before* a shape-dependent
@@ -54,14 +60,25 @@ def quantize_rows(weight: torch.Tensor, prefix: str, group=None):
         raise ValueError(f"{prefix}: non-finite weights in INT8 input")
     if group is not None:
         dist.all_reduce(maxima, op=dist.ReduceOp.MAX, group=group.device_group)
+    return quantize_with_maxima(weight, maxima)
+
+
+def quantize_with_maxima(weight: torch.Tensor, maxima: torch.Tensor):
+    """Quantize rows once maxima have been validated and reduced over K."""
+    rows, k = weight.shape
+    step = max(1, _TILE_ELEMENTS // k)
     scale = (maxima / 127.0).to(weight.dtype)
     stored = scale.float()
     valid = stored > 0
-    denominator = torch.where(valid, stored, 1.0)
+    # Qwen3.5 has nonzero subnormal BF16 scales. A device division can
+    # overflow while computing their reciprocal even for a small quotient.
+    # Shift both operands by an exact power of two only on those rows.
+    shift = torch.where(stored < torch.finfo(torch.float32).tiny, 2.0**64, 1.0)
+    denominator = torch.where(valid, stored * shift, 1.0)
     quantized = torch.empty(weight.shape, dtype=torch.int8, device=weight.device)
     for start in range(0, rows, step):
         tile = slice(start, start + step)
-        values = weight[tile].float().div_(denominator[tile]).round_().clamp_(-127, 127)
+        values = weight[tile].float().mul_(shift[tile]).div_(denominator[tile]).round_().clamp_(-127, 127)
         quantized[tile] = torch.where(valid[tile], values, 0.0).to(torch.int8)
     return quantized, scale, int((maxima == 0).sum()), int(((maxima > 0) & ~valid).sum())
 
