@@ -6,7 +6,7 @@ import shutil
 from pathlib import Path
 
 
-def train(src, dst):
+def train(src, dst, *, save_model=None):
     import torch
     import torch_npu  # noqa: F401
     from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -55,7 +55,11 @@ def train(src, dst):
         params=len(list(model.parameters())),
     )
     print("TRAIN", result, flush=True)
-    model.cpu().save_pretrained(dst, max_shard_size="4GB", safe_serialization=True)
+    model.cpu()
+    if save_model is None:
+        model.save_pretrained(dst, max_shard_size="4GB", safe_serialization=True)
+    else:
+        save_model(model, dst)
     # Keep model and tokenizer configuration exactly equal to A.
     for name in (
         "config.json",
