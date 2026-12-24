@@ -34,6 +34,7 @@ def encode_with_maxima(weight, maxima):
 
 @register_weight_loader_v2_supported_method
 class AscendOnlineHiF8LinearMethod(OnlineLinearBase):
+    quant_type = AscendW8A8HIF8LinearMethod.quant_type
     accepts_activation_override = True
     activation_quant_key = QUANT_KEY_NAMES.get("hif8_per_tensor_dynamic")
 

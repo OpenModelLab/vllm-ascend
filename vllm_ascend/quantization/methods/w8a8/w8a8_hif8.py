@@ -163,6 +163,9 @@ class AscendW8A8HIF8LinearMethod(_HiF8Activation, AscendLinearScheme):
     checkpoint's ``hif8_act_quant_mode``.
     """
 
+    # Shared experts must not inherit the routed MXFP4/INT8 activation path.
+    quant_type = QuantType.W8A8_HIF8
+
     # The weight-switch helpers gather/repeat named parameters; HiFloat8 has no
     # validated switch recipe yet, so leave it off rather than guess.
     supports_weight_switch = False

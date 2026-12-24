@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
@@ -6,13 +7,34 @@ from vllm.config.quantization import QuantizationConfigArgs
 from vllm.model_executor.layers.linear import LinearBase
 
 from tests.ut.base import TestBase
+from vllm_ascend.ops.fused_moe.shared_experts import AscendSharedExperts, SharedExpertMLPPath
 from vllm_ascend.quantization.configs.online_config import AscendOnlineQuantizationConfig
 from vllm_ascend.quantization.methods.online import hif8, hif8_linear
 from vllm_ascend.quantization.methods.registry import get_scheme_class
 from vllm_ascend.quantization.methods.w8a8 import w8a8_hif8 as scheme
+from vllm_ascend.quantization.quant_type import QuantType
 
 
 class TestHiF8Preparation(TestBase):
+    def test_shared_hif8_keeps_tensor_input_with_mixed_routed_experts(self):
+        shared = AscendSharedExperts.__new__(AscendSharedExperts)
+        shared.lora_context = None
+        shared.enable_block_fp8_swiglu_mx = False
+        shared.multistream_overlap = False
+        states = torch.zeros((1, 128), dtype=torch.bfloat16)
+        for method in (
+            hif8_linear.AscendOnlineHiF8LinearMethod.__new__(hif8_linear.AscendOnlineHiF8LinearMethod),
+            SimpleNamespace(quant_method=scheme.AscendW8A8HIF8LinearMethod.__new__(scheme.AscendW8A8HIF8LinearMethod)),
+        ):
+            proj = SimpleNamespace(quant_method=method, weight_scale=torch.ones(128), output_size_per_partition=128)
+            shared.layer = SimpleNamespace(gate_up_proj=proj, down_proj=proj)
+            for routed in (QuantType.W4A8MXFP, QuantType.W8A8):
+                with self.subTest(method=type(method), routed=routed):
+                    shared.quant_type = routed
+                    self.assertIs(shared._select_mlp_path(), SharedExpertMLPPath.LINEAR_WRAPPER)
+                    self.assertIs(shared._prepare_gate_up_input(states), states)
+                    self.assertIs(shared.quant_type, routed)
+
     def test_reject_unsupported_configurations(self):
         hif8 = dict(weight="hif8_per_channel_static", activation="hif8_per_tensor_dynamic")
         for spec in (
