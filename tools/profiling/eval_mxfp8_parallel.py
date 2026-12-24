@@ -15,6 +15,20 @@ from tools.profiling.eval_qwen35_hif8 import DATASET
 from tools.profiling.verify_hccl_reload import build_rollout
 
 
+def precision(config, *, offline, bf16):
+    text = config.get("text_config", {})
+    scheme = config.get("quantization_config") or {}
+    if text.get("quantization_config"):
+        raise ValueError("unexpected text quantization override")
+    if offline:
+        if bf16 or scheme.get("quant_method") != "mxfp8" or scheme.get("weight_block_size") != [1, 32]:
+            raise ValueError("expected an exported MXFP8 reference")
+        return "offline_mxfp8"
+    if scheme:
+        raise ValueError("expected a floating-point checkpoint")
+    return "bf16" if bf16 else "mxfp8"
+
+
 def run(args):
     data = args.data.read_bytes()
     if hashlib.sha256(data).hexdigest() != DATASET:
@@ -25,10 +39,11 @@ def run(args):
     cards = os.environ["ASCEND_RT_VISIBLE_DEVICES"].split(",")
     if len(cards) != args.tp or len(set(map(int, cards))) != args.tp:
         raise ValueError("unexpected visible device mapping")
-    llm = build_rollout(args, context=8448, bf16=args.bf16)
+    source = precision(json.loads((args.model / "config.json").read_text()), offline=args.offline, bf16=args.bf16)
+    llm = build_rollout(args, context=8448, online=source == "mxfp8")
     try:
         result = score(llm, data, batch_size=1)
-        report = dict(topology=args.topology, precision="bf16" if args.bf16 else "mxfp8", cards=cards, gpqa=result)
+        report = dict(topology=args.topology, precision=source, cards=cards, gpqa=result)
         with args.output.open("x") as f:
             json.dump(report, f, allow_nan=False)
         print("SCORED", args.topology, report["precision"], result["prompt_hash"], flush=True)
@@ -42,6 +57,8 @@ if __name__ == "__main__":
     p.add_argument("data", type=Path)
     p.add_argument("output", type=Path)
     p.add_argument("topology", choices=["tp1", "tp2", "ep2"])
-    p.add_argument("--bf16", action="store_true")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--bf16", action="store_true")
+    mode.add_argument("--offline", action="store_true")
     os.umask(0o077)
     run(p.parse_args())

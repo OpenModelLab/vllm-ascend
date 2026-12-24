@@ -418,22 +418,21 @@ def validate_profile(profiles, tp, expected_bytes):
 
 
 def build_rollout(
-    args, *, worker_extension_cls="tools.profiling.verify_hccl_reload.HcclAudit", context=512, bf16=False
+    args, *, worker_extension_cls="tools.profiling.verify_hccl_reload.HcclAudit", context=512, online=True
 ):
     from vllm import LLM
 
     moe = getattr(args, "qwen35_moe", False)
+    recipe = {"linear": "mxfp8"}
+    if moe:
+        recipe.update(moe="mxfp8", ignore=["visual.*"])
     return LLM(
         model=str(args.model),
         dtype="bfloat16",
         seed=42,
         tensor_parallel_size=args.tp,
         enable_expert_parallel=getattr(args, "ep", False),
-        quantization_config=None
-        if bf16
-        else {"linear": "mxfp8", "moe": "mxfp8", "ignore": ["visual.*"]}
-        if moe
-        else {"linear": "mxfp8"},
+        quantization_config=recipe if online else None,
         language_model_only=moe,
         weight_transfer_config={"backend": "hccl"},
         additional_config={"rl_config": {"enabled": True}},

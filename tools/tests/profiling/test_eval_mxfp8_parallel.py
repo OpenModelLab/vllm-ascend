@@ -85,3 +85,40 @@ def test_missing_or_duplicate():
     r[-1]["cards"] = ["2", "3"]
     with pytest.raises(ValueError):
         aggregate(r)
+
+
+def test_reference_ties_and_repeated_scores():
+    from tools.profiling.compare_mxfp8_gpqa import reference
+
+    bf, m = reports()[-2:]
+    m["gpqa"]["scores"][0] = [0.0, 1.0, 0.0, 0.0]
+    off = dict(m, precision="offline_mxfp8")
+    report = reference([bf, m, off, m])
+    assert report["exact"] and report["lost_same_wrong"] == 1
+    assert report["comparisons"]["online_repeat"]["equal_scores"] == 792
+    off["gpqa"] = make()
+    off["gpqa"]["scores"][0] = [0.0, 1.25, 0.0, 0.0]
+    changed = reference([bf, m, off])
+    assert not changed["exact"] and changed["comparisons"]["online_offline"]["flips"] == 0
+    assert changed["comparisons"]["online_offline"]["equal_scores"] == 791
+    with pytest.raises(ValueError):
+        reference([bf, off, m])
+    with pytest.raises(ValueError):
+        reference([bf, m, dict(off, cards=["5", "1"])])
+
+
+def test_source_modes():
+    from tools.profiling.eval_mxfp8_parallel import precision
+
+    cfg = {"quantization_config": {"quant_method": "mxfp8", "weight_block_size": [1, 32]}}
+    assert precision(cfg, offline=True, bf16=False) == "offline_mxfp8"
+    assert precision({}, offline=False, bf16=True) == "bf16"
+    assert precision({}, offline=False, bf16=False) == "mxfp8"
+    for config, offline, bf16 in (
+        (cfg, False, False),
+        ({}, True, False),
+        (cfg, True, True),
+        ({"text_config": cfg}, False, True),
+    ):
+        with pytest.raises(ValueError):
+            precision(config, offline=offline, bf16=bf16)

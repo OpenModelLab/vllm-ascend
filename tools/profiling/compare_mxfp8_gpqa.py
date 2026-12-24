@@ -112,12 +112,65 @@ def aggregate(reports):
     )
 
 
+def reference(reports):
+    """Compare one topology against its independently serialized control."""
+    if len(reports) not in (3, 4):
+        raise ValueError("expected BF16, online, offline and optional online repeat")
+    base = reports[0]
+    topology = base["topology"]
+    if topology not in ("tp1", "tp2", "ep2"):
+        raise ValueError("unknown topology")
+    sources = ["bf16", "mxfp8", "offline_mxfp8", "mxfp8"]
+    data = []
+    for i, report in enumerate(reports):
+        cards = report["cards"]
+        if (
+            report["precision"] != sources[i]
+            or report["topology"] != topology
+            or cards != base["cards"]
+            or len(cards) != (1 if topology == "tp1" else 2)
+            or len(set(cards)) != len(cards)
+        ):
+            raise ValueError("mismatched reference or rank assignment")
+        describe(report["gpqa"])
+        data.append(report["gpqa"])
+    b, m, o = data[:3]
+    comparisons = {"online_offline": paired(m, o), "bf16_online": paired(b, m), "bf16_offline": paired(b, o)}
+    if len(data) == 4:
+        comparisons["online_repeat"] = paired(m, data[3])
+    lost = [
+        (online_id, offline_id)
+        for baseline, online_id, offline_id, gold in zip(
+            predictions(b), predictions(m), predictions(o), b["gold"], strict=True
+        )
+        if baseline == gold and online_id != gold
+    ]
+    return dict(
+        topology=topology,
+        dataset=b["dataset"],
+        prompt_hash=b["prompt_hash"],
+        samples=len(b["gold"]),
+        bf16=describe(b),
+        online=describe(m),
+        offline=describe(o),
+        comparisons=comparisons,
+        lost_same_wrong=sum(i == j for i, j in lost),
+        exact=all(
+            row["equal_scores"] == 4 * len(b["gold"]) for name, row in comparisons.items() if name.startswith("online_")
+        ),
+    )
+
+
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("output", type=Path)
     p.add_argument("private", type=Path, nargs="+")
+    p.add_argument(
+        "--reference", action="store_true", help="Pass BF16, online, offline, optional repeat for one topology"
+    )
     args = p.parse_args()
-    result = aggregate([json.loads(path.read_text()) for path in args.private])
+    compare = reference if args.reference else aggregate
+    result = compare([json.loads(path.read_text()) for path in args.private])
     with args.output.open("x") as f:
         json.dump(result, f, allow_nan=False, indent=2, sort_keys=True)
     print("PASS", args.output)
