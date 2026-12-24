@@ -386,14 +386,10 @@ def validate_profile(profiles, tp, expected_bytes):
             raise ValueError("invalid phase duration")
 
 
-def run(args):
+def build_rollout(args):
     from vllm import LLM
 
-    cards = os.environ["ASCEND_RT_VISIBLE_DEVICES"].split(",")
-    count = args.tp + int(bool(args.revision))
-    if len(cards) != count or len(set(map(int, cards))) != count:
-        raise ValueError("expose the inference ranks first, then a separate sender for a live run")
-    llm = LLM(
+    return LLM(
         model=str(args.model),
         dtype="bfloat16",
         seed=42,
@@ -414,6 +410,14 @@ def run(args):
         kv_cache_memory_bytes=1024**3,
         gpu_memory_utilization=0.45,
     )
+
+
+def run(args):
+    cards = os.environ["ASCEND_RT_VISIBLE_DEVICES"].split(",")
+    count = args.tp + int(bool(args.revision))
+    if len(cards) != count or len(set(map(int, cards))) != count:
+        raise ValueError("expose the inference ranks first, then a separate sender for a live run")
+    llm = build_rollout(args)
     try:
         initial = capture(llm, "A" if args.revision else "B", args.tp, args.eager)
         report = dict(cards=cards, tp=args.tp, rounds=[initial], eager=args.eager)
