@@ -269,6 +269,17 @@ class TokenDispatcherWithMC2(MoETokenDispatcher[MoEMC2CombineMetadata]):
             expand_scales,
         ) = output[0:7]
 
+        # MC2 may return a scale placeholder even for floating-point dispatch.
+        # HiFloat8 computes a fresh tensor scale after routing. Keep scales for
+        # prequantized inputs (including MXFP with quant_mode=0) intact.
+        if (
+            token_dispatch_input.quant.quant_type == QuantType.W8A8_HIF8
+            and kwargs_mc2["quant_mode"] == 0
+            and kwargs_mc2["scales"] is None
+            and expand_x.dtype in (torch.bfloat16, torch.float16)
+        ):
+            dynamic_scale = None
+
         group_list_type = kwargs_mc2["expert_token_nums_type"]
         return MoETokenDispatchOutput(
             hidden_states=expand_x,

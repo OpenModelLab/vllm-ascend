@@ -172,6 +172,36 @@ class TestTokenDispatcherWithMC2(TestBase):
         self.assertTrue(self.dispatcher.need_extra_args)
         self.assertEqual(self.dispatcher.global_bs, 0)
 
+    def test_mc2_hif8_normalizes_only_unquantized_dispatch(self):
+        scale = torch.ones(4)
+        for recipe, mode, dtype, keep in (
+            (QuantType.W8A8_HIF8, None, torch.bfloat16, False),
+            (QuantType.W8A8_HIF8, 0, torch.float16, False),
+            (QuantType.W8A8_HIF8, 2, torch.bfloat16, True),
+            (QuantType.W8A8_HIF8, 0, torch.int8, True),
+            (QuantType.W8A8, 2, torch.int8, True),
+            (QuantType.W8A8MXFP, 0, torch.bfloat16, True),
+        ):
+            with self.subTest(recipe=recipe, mode=mode, dtype=dtype):
+                req = build_token_dispatch_input_fixture(
+                    hidden_states=torch.randn(4, 8, dtype=torch.bfloat16),
+                    topk_weights=torch.ones(4, 1),
+                    topk_ids=torch.zeros(4, 1, dtype=torch.int32),
+                    expert_map=torch.arange(8),
+                    quant_type=recipe,
+                    comm_quant_mode=mode,
+                )
+                expanded = torch.ones(4, 8, dtype=dtype)
+                with patch(
+                    "torch_npu.npu_moe_distribute_dispatch_v2",
+                    return_value=(expanded, scale, scale, scale, scale, None, None),
+                    create=True,
+                ) as op:
+                    out = self.dispatcher.token_dispatch(req)
+                self.assertEqual(op.call_args.kwargs["quant_mode"], mode or 0)
+                self.assertIs(out.hidden_states, expanded)
+                self.assertIs(out.dynamic_scale, scale if keep else None)
+
     def test_lmhead_sync_keeps_dispatch_and_combine_masks_paired(self):
         for lmhead in (False, True):
             for dcp in (1, 2):

@@ -34,6 +34,26 @@ def make_method(layer, fused=0, combine=0):
 
 
 class TestHiF8Experts(TestBase):
+    def test_ep_padding_cannot_set_the_tensor_scale(self):
+        layer, _ = fixture()
+        method = make_method(layer).quant_method
+        layer.use_ep = True
+        x = torch.tensor([[2.0, -5.0], [1.0, 3.0], [float("nan"), float("inf")], [1e20, -1e20]])
+        for kind, counts, n in [(0, [0, 2, 2], 2), (1, [1, 0, 1], 2), (0, [0, 0, 0], 0), (1, [0, 0, 0], 0)]:
+            inputs = SimpleNamespace(layer=layer, group_list_type=kind, group_list=torch.tensor(counts))
+            with patch.object(method, "_quantize_activation", side_effect=lambda t: (t, t.abs().max())):
+                masked, amax = method._quantize_routed(inputs, x)
+                torch.testing.assert_close(masked[:n], x[:n])
+                self.assertEqual(masked[n:].count_nonzero(), 0)
+                self.assertEqual(amax.item(), 5 if n else 0)
+                self.assertTrue(torch.isnan(x[2, 0]))
+        with patch.object(method, "_quantize_activation", side_effect=lambda t: (t, None)):
+            layer.use_ep = False
+            self.assertIs(method._quantize_routed(inputs, x)[0], x)
+            layer.use_ep = True
+            method.act_quant_mode = "cast"
+            self.assertIs(method._quantize_routed(inputs, x)[0], x)
+
     def test_registration_and_layout_guards(self):
         spec = {"weight": "hif8_per_channel_static", "activation": "hif8_per_tensor_dynamic"}
         cfg = AscendOnlineQuantizationConfig(QuantizationConfigArgs(moe=spec))
