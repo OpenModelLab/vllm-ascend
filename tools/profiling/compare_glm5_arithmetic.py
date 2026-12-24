@@ -28,7 +28,7 @@ def layout(online):
     return result
 
 
-def validate(data, source):
+def validate_weights(data, source):
     online = source == "online"
     if data["source"] != source or sorted(data["cards"]) != list("01234567") or not 0 < data["ready"] < math.inf:
         raise ValueError("Unexpected source, cards or initialization")
@@ -52,6 +52,10 @@ def validate(data, source):
                 raise ValueError(f"Unexpected projection on rank {rank['rank']}: {r['name']} {r['shape']}")
         if pending or not 0 < rank["allocated"] <= rank["peak"]:
             raise ValueError("Incomplete projection set or invalid memory counters")
+
+
+def validate(data, source):
+    validate_weights(data, source)
     validate_answers(data)
 
 

@@ -14,10 +14,10 @@ from tools.profiling.compare_glm5_block_fp8 import compare
 BATCHES = (1, 2, 4, 8)
 
 
-def check_replays(record, graph, *, parameters=498):
+def check_replays(record, graph, *, parameters=498, world=4):
     for field in ("before", "after"):
         snapshots = sorted(record[field], key=lambda x: x["rank"])
-        if [r["rank"] for r in snapshots] != list(range(4)) or any(
+        if [r["rank"] for r in snapshots] != list(range(world)) or any(
             r["count"] != parameters or not 0 < r["peak"] < 96 * 2**30 for r in snapshots
         ):
             raise ValueError("Parameter stability audit missing or invalid")
@@ -30,14 +30,14 @@ def check_replays(record, graph, *, parameters=498):
     for t in trials:
         b = t["batch"]
         steps = [[128] * b] + [[1] * b] * 15
-        if t["prompt_length"] != 128 or t["steps"] != [steps] * 4 or t["replays"] != [{str(b): 15}] * 4:
+        if t["prompt_length"] != 128 or t["steps"] != [steps] * world or t["replays"] != [{str(b): 15}] * world:
             raise ValueError("Incomplete fixed-batch ACL Graph replay")
         if t["finish"] != ["length"] * b or len(t["tokens"]) != b or any(len(row) != 16 for row in t["tokens"]):
             raise ValueError("Truncated graph control")
 
 
-def check_execution(record, graph, *, parameters=498):
-    check_replays(record, graph, parameters=parameters)
+def check_execution(record, graph, *, parameters=498, world=4):
+    check_replays(record, graph, parameters=parameters, world=world)
     if set(record["bench"]) != {str(b) for b in BATCHES}:
         raise ValueError("Missing benchmark batch")
 

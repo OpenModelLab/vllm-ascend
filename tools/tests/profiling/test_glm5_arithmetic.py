@@ -144,3 +144,145 @@ def test_template_and_raw_control():
     assert prompt_ids(Tokenizer(), "2 + 2 =") == "<|assistant|><think></think>"
     assert leading_number(" 4.5") is None
     assert leading_number(" 4.") == 4
+
+
+def make_hif8_reconstruction():
+    rows = []
+    for i in range(8):
+        checks = {}
+        for (name, key), (shape, scale) in layout(True).items():
+            checks[name + "." + key] = dict(
+                elements=math.prod(shape),
+                scales=scale,
+                matrices=36 if len(shape) == 3 else 1,
+                changed=0,
+                scale_changes=0,
+                observed="b" * 64,
+                reference="b" * 64,
+            )
+        placement = {str(layer): list(range(i * 36, (i + 1) * 36)) for layer in range(3, 45)}
+        rows.append(dict(rank=i, source_count=4671, checks=checks, placement=placement))
+    return rows
+
+
+def test_hif8_tp8_reference():
+    from tools.profiling.compare_glm5_hif8 import check_reference
+
+    rows = make_hif8_reconstruction()
+    assert not any(check_reference(rows).values())
+    x = next(iter(rows[2]["checks"].values()))
+    x["observed"] = "e" * 64
+    with pytest.raises(ValueError, match="digest"):
+        check_reference(rows)
+    x["changed"] = 1
+    assert check_reference(rows) == dict(changed=1, scale_changes=0)
+    rows[2]["placement"]["16"][0] = 0
+    with pytest.raises(ValueError, match="ownership"):
+        check_reference(rows)
+
+
+def test_hif8_tp8_normalization():
+    import torch
+
+    from tools.profiling.reference_glm5_hif8 import normalize
+
+    x = torch.arange(1, 129).reshape(8, 16).bfloat16()
+    expected = x[:, -1].float() / 16
+    for rank in range(8):
+        down, scale = normalize(x, rank, -1)
+        assert torch.equal(scale, expected)
+        assert torch.equal(down, (x[:, 2 * rank : 2 * rank + 2].float() / expected[:, None]).bfloat16())
+        gate, scale = normalize(x, rank, -2)
+        assert scale.item() == expected[rank].item() and gate.shape == (1, 16)
+    _, scale = normalize(x.unsqueeze(0), 0, None)
+    assert torch.equal(scale, expected.unsqueeze(0))
+    with pytest.raises(ValueError, match="Uneven"):
+        normalize(x[:, :15], 0, -1)
+    with pytest.raises(ValueError, match="Invalid BF16"):
+        normalize(x.float(), 0, None)
+
+
+def test_hif8_tp8_graph():
+    from tools.profiling.compare_glm5_graph import check_execution
+    from tools.profiling.probe_glm5_hif8 import settings
+
+    rec = example(True)
+    assert settings("online")["tensor_parallel_size"] == 8
+    assert "load_format" not in settings("bf16")
+    for k in ("before", "after"):
+        rec[k] = [dict(rank=i, count=348, peak=100) for i in range(8)]
+    rec["trials"] = []
+    rec["bench"] = {}
+    for r in rec["ranks"]:
+        r["captured"] = [1, 2, 4, 8]
+    for b in (1, 2, 4, 8):
+        rec["trials"].append(
+            dict(
+                batch=b,
+                prompt_length=128,
+                steps=[[[128] * b] + [[1] * b] * 15 for _ in range(8)],
+                replays=[{str(b): 15} for _ in range(8)],
+                finish=["length"] * b,
+                tokens=[[1] * 16 for _ in range(b)],
+            )
+        )
+        rec["bench"][str(b)] = {}
+    check_execution(rec, True, world=8, parameters=348)
+    rec["trials"][1]["replays"][-1]["2"] = 14
+    with pytest.raises(ValueError, match="replay"):
+        check_execution(rec, True, world=8, parameters=348)
+
+
+def test_hif8_reference_counts_transposed_expert_errors(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    import torch
+
+    from tools.profiling.reference_glm5_hif8 import compare_chunks
+
+    # The synthetic cast isolates chunk slicing and layout from NPU rounding.
+    monkeypatch.setattr(torch.Tensor, "npu", lambda x: x, raising=False)
+    monkeypatch.setitem(
+        sys.modules,
+        "torch_npu",
+        SimpleNamespace(
+            get_npu_format=lambda _: 2,
+            hifloat8=torch.uint8,
+            npu_dtype_cast=lambda x, dtype: x.to(dtype),
+        ),
+    )
+    values = torch.arange(30).view(5, 2, 3).bfloat16()
+    scales = torch.arange(1, 11).view(5, 2).float()
+    chunks = [(values[:4], scales[:4]), (values[4:], scales[4:])]
+    layer = SimpleNamespace(
+        w=values.byte().transpose(-2, -1).contiguous(),
+        w_scale=scales.clone().unsqueeze(-1),
+        w_offset=torch.zeros_like(scales),
+    )
+    check = compare_chunks(layer, "w", chunks)
+    assert check["observed"] == check["reference"]
+    assert check["matrices"] == 5 and check["elements"] == 30 and check["scales"] == 10
+    layer.w[0, 1, 1] += 1
+    layer.w_scale[4, 0] += 1
+    check = compare_chunks(layer, "w", chunks)
+    assert check["observed"] != check["reference"]
+    assert check["changed"] == check["scale_changes"] == 1
+    with pytest.raises(ValueError, match="Missing HiF8 shard"):
+        compare_chunks(layer, "w", chunks[:1])
+    layer.w_offset[0, 0] = 1
+    with pytest.raises(ValueError, match="offset"):
+        compare_chunks(layer, "w", chunks)
+
+
+def test_hif8_bf16_margin_includes_boundary_and_ties():
+    from tools.profiling.compare_glm5_hif8 import by_bf16_margin
+
+    gold = [0, 1, 2] + [0] * 195
+    base = dict(gold=gold, scores=[[1, 0.5, 0, 0], [1, 1, 0, 0]] + [[1, 0, 0, 0]] * 196)
+    online = dict(gold=gold, scores=[[0, 1, 0, 0]] * 3 + base["scores"][3:])
+    groups = by_bf16_margin(base, online)
+    assert groups["le_0.5"] == dict(total=2, flips=2, lost=1, gained=1)
+    assert groups["gt_0.5"] == dict(total=196, flips=1, lost=0, gained=0)
+    with pytest.raises(ValueError, match="targets"):
+        by_bf16_margin(base, dict(online, gold=[1] * 198))

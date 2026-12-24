@@ -1,0 +1,151 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Pair GLM-5.3-Flash BF16 and online HiF8 GPQA on eight A5 devices."""
+
+import argparse
+import hashlib
+import json
+import os
+import time
+from pathlib import Path
+
+from tools.profiling.eval_glm5_arithmetic import ArithmeticAudit
+from tools.profiling.probe_glm5_block_fp8 import FixedArrival
+from tools.profiling.probe_glm5_gpqa import score, verify
+from tools.profiling.probe_glm5_graph import BATCHES, GlmGraphAudit, benchmark
+from tools.profiling.probe_mxfp8_capacity import graph_trial
+from tools.profiling.verify_glm5_online import SPEC
+
+
+def settings(source):
+    cfg = dict(
+        language_model_only=True,
+        dtype="bfloat16",
+        tensor_parallel_size=8,
+        enable_expert_parallel=True,
+        enforce_eager=False,
+        seed=42,
+        max_model_len=4096,
+        max_num_batched_tokens=4096,
+        max_num_seqs=8,
+        enable_prefix_caching=False,
+        kv_cache_memory_bytes=2 * 1024**3,
+        gpu_memory_utilization=0.94,
+        logprobs_mode="raw_logits",
+        safetensors_load_strategy="lazy",
+        disable_log_stats=False,
+        compilation_config=dict(cudagraph_mode="FULL_DECODE_ONLY", cudagraph_capture_sizes=list(BATCHES)),
+    )
+    if source == "online":
+        cfg.update(
+            load_format="ascend_online",
+            quantization_config=dict(linear=SPEC, moe=SPEC, ignore=["*.self_attn.*", "visual.*", "*.visual.*"]),
+        )
+    elif source != "bf16":
+        raise ValueError("Expected BF16 or online HiF8")
+    return cfg
+
+
+class PrecisionAudit(GlmGraphAudit):
+    def precision_weights(self, source):
+        result = json.loads(ArithmeticAudit.arithmetic_weights(self, source))
+        result["captured"] = sorted(self.model_runner.cudagraph_manager.captured_token_counts())
+        return json.dumps(result)
+
+    def precision_reference(self, root):
+        from tools.profiling.reference_glm5_hif8 import verify_rank
+
+        return json.dumps(verify_rank(self.get_model(), Path(root), self.rank))
+
+
+def run(model, source, payload, reference=False, interim=None):
+    from vllm import LLM, SamplingParams
+
+    verify(**payload)
+    cards = os.environ["ASCEND_RT_VISIBLE_DEVICES"].split(",")
+    if cards != list("01234567") or (source == "bf16" and reference):
+        raise ValueError("Expected TP8/EP8. Reference reconstruction requires online weights")
+    hashes = {
+        f: hashlib.sha256((model / f).read_bytes()).hexdigest()
+        for f in (
+            "config.json",
+            "model.safetensors.index.json",
+            "chat_template.jinja",
+            "tokenizer.json",
+            "tokenizer_config.json",
+        )
+    }
+    cfg = settings(source)
+    start = time.perf_counter()
+    llm = LLM(model=str(model), worker_extension_cls="tools.profiling.probe_glm5_hif8.PrecisionAudit", **cfg)
+    try:
+        ready = time.perf_counter() - start
+        print("READY", source, ready, flush=True)
+        ranks = sorted(
+            map(json.loads, llm.collective_rpc("precision_weights", args=(source,))), key=lambda r: r["rank"]
+        )
+        print("AUDIT", [(r["rank"], len(r["rows"]), r["captured"]) for r in ranks], flush=True)
+        names = []
+        for row in ranks[0]["rows"]:
+            name = row["name"] + "." + row["key"]
+            names.append(name)
+            if source == "online":
+                names.append(name + "_scale")
+        before = llm.collective_rpc("glm_addresses", args=(names,))
+        params = SamplingParams(temperature=0, seed=42, ignore_eos=True, max_tokens=16)
+        trials = []
+        for b in BATCHES:
+            trials.append(graph_trial(llm, params, b, 128, fixed=True))
+            print("REPLAY", b, trials[-1]["replays"], flush=True)
+        runs = []
+        for _ in range(2):
+            llm.collective_rpc("start_batch_trace")
+            try:
+                item = score(FixedArrival(llm, 4), **payload)["gpqa"]
+            finally:
+                steps = llm.collective_rpc("finish_batch_trace")
+            runs.append(dict(steps=steps, gpqa=item))
+        params = SamplingParams(temperature=0, seed=42, ignore_eos=True, max_tokens=128)
+        bench = {str(b): benchmark(llm, b, params) for b in BATCHES}
+        after = llm.collective_rpc("glm_addresses")
+        result = dict(
+            source=source,
+            cards=cards,
+            config=cfg,
+            hashes=hashes,
+            ready=ready,
+            ranks=ranks,
+            before=before,
+            after=after,
+            trials=trials,
+            runs=runs,
+            bench=bench,
+        )
+        if interim is not None:
+            with interim.open("x") as snapshot:
+                interim.chmod(0o600)
+                json.dump(result, snapshot, allow_nan=False)
+        if reference:
+            checks = llm.collective_rpc("precision_reference", args=(str(model),))
+            result["checks"] = sorted(map(json.loads, checks), key=lambda r: r["rank"])
+            print("VERIFIED", len(checks), flush=True)
+        return result
+    finally:
+        llm.llm_engine.engine_core.shutdown(timeout=30)
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("model", type=Path)
+    p.add_argument("source", choices=["bf16", "online"])
+    p.add_argument("output", type=Path)
+    p.add_argument("inputs", type=Path)
+    p.add_argument("--reference", action="store_true", help="Check the HiF8 projections after measurement")
+    p.add_argument("--interim", type=Path, help="Private snapshot of measurements before reconstruction")
+    args = p.parse_args()
+    with args.output.open("x") as f:
+        args.output.chmod(0o600)
+        json.dump(
+            run(args.model, args.source, json.loads(args.inputs.read_bytes()), args.reference, args.interim),
+            f,
+            allow_nan=False,
+        )

@@ -475,6 +475,42 @@ Inspect `probes[].first` for the earliest unequal boundary on each rank,
 experiment. A digest identifies a difference without measuring its size.
 A first difference on one batch alone cannot explain every answer change.
 
+### Check GLM-5.3-Flash BF16 against online HiF8 on eight A5 devices
+
+Use the language model with TP8 and EP8. Reserve devices 0 through 7 for
+both runs. The online recipe covers the dense MLPs, shared experts and
+routed experts. Attention, vision and the output head are outside this
+comparison. Use the original GLM-5.3-Flash tokenizer and template from the
+official FP8 release to reproduce the fixed GPQA prompts. Both engines load
+the same BF16 checkpoint and consume the same prepared token IDs.
+
+```bash
+umask 077
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+export VLLM_USE_V2_MODEL_RUNNER=1 HCCL_OP_EXPANSION_MODE=AIV
+export VLLM_WORKER_MULTIPROC_METHOD=spawn OMP_NUM_THREADS=4
+export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=4200 VLLM_RPC_TIMEOUT=4800000
+src=/models/GLM-5.3-Flash-BF16
+python -m tools.profiling.probe_glm5_gpqa /models/GLM-5.3-Flash prepare inputs.json /data/gpqa_diamond/train.jsonl
+python -m tools.profiling.probe_glm5_hif8 "$src" bf16 base.json inputs.json
+python -m tools.profiling.probe_glm5_hif8 "$src" online online.json inputs.json --reference --interim measured.json
+python -m tools.profiling.compare_glm5_hif8 base.json online.json > summary.json
+```
+
+Keep the inputs and raw measurements private. Compare the two rounds of
+forced-choice scoring with within-engine repeats. The throughput probe
+uses separate synthetic inputs. The graph probe checks actual decode
+replays for batches 1, 2, 4 and 8 on each rank.
+
+The optional snapshot preserves measurements before the reference pass.
+The full comparison requires `--reference`. This pass rereads the BF16
+projections on the host, computes row scales before splitting the input
+dimension, maps experts to their local slots and uses the native NPU HiF8
+cast. It checks codes and FP32 scales after restoring logical layout.
+Any mismatch makes the comparison exit with a nonzero status. This check
+shares the hardware cast with the online method. A throughput comparison
+with an offline engine requires a separate run using the same recipe.
+
 ### Convert Qwen3.5 block FP8 directly to HiF8
 
 The same recipe works with the BF16 Qwen3.5-35B-A3B source. This example
