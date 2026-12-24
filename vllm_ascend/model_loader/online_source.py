@@ -62,7 +62,12 @@ def ordered_weights(root: Path, config) -> Iterator[tuple[str, torch.Tensor]]:
     Each iteration owns its file handles and its manifest. No tensor cache is
     needed to reorder interleaved shards, even across different files.
     """
-    shapes = qwen3_shapes(config)
+    if config.model_type == "qwen3_5_moe":
+        from .qwen35_source import qwen35_shapes
+
+        shapes = qwen35_shapes(config)
+    else:
+        shapes = qwen3_shapes(config)
     index = root / "model.safetensors.index.json"
     metadata = json.loads(index.read_text(encoding="utf-8"), object_pairs_hook=_unique)
     if not isinstance(metadata, dict):
@@ -92,7 +97,12 @@ def ordered_weights(root: Path, config) -> Iterator[tuple[str, torch.Tensor]]:
             if owners[name] != mapping[name]:
                 raise ValueError(f"{name}: checkpoint index points to the wrong shard")
             view = handles[owners[name]].get_slice(name)
-            if view.get_dtype() not in ("BF16", "F16") or tuple(view.get_shape()) != expected:
-                raise ValueError(f"{name}: expected BF16/FP16 {expected}, got {view.get_dtype()} {view.get_shape()}")
+            types = ("BF16", "F16")
+            if name.endswith((".linear_attn.A_log", ".linear_attn.norm.weight")):
+                types += ("F32",)
+            if view.get_dtype() not in types or tuple(view.get_shape()) != expected:
+                raise ValueError(
+                    f"{name}: expected {'/'.join(types)} {expected}, got {view.get_dtype()} {view.get_shape()}"
+                )
         for name in shapes:
             yield name, handles[owners[name]].get_tensor(name)

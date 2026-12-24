@@ -209,6 +209,8 @@ def run(args):
     from vllm import LLM, SamplingParams
 
     kwargs = {}
+    if args.ordered:
+        kwargs["load_format"] = "ascend_online"
     if args.trace:
         kwargs["worker_cls"] = "tools.profiling.online_quant_worker.LayerwiseTraceWorker"
     if args.source != "bf16":
@@ -237,6 +239,13 @@ def run(args):
         worker_extension_cls="tools.profiling.verify_qwen35_mxfp8_moe.ExpertAudit",
         **kwargs,
     )
+    try:
+        audit_model(llm, args, SamplingParams)
+    finally:
+        llm.llm_engine.engine_core.shutdown(timeout=30)
+
+
+def audit_model(llm, args, SamplingParams):
     audits = list(map(json.loads, llm.collective_rpc("inspect_experts")))
     audit = audits[0]
     print("AUDIT", len(audit["rows"]), audit["methods"], audit["allocated"], audit["peak"], audit["parameters"])
@@ -281,6 +290,8 @@ def run(args):
     validate(result)
     if args.trace:
         trace = json.loads(llm.collective_rpc("online_load_report")[0])
+        if args.ordered and trace["loader"] != "AscendOnlineLoader":
+            raise RuntimeError("Strict loader not active")
         args.output.with_suffix(".trace.json").write_text(json.dumps(trace), encoding="utf-8")
         result["summary"] = summarize_trace(trace, audit["methods"].get("AscendOnlineLinearMethod", 0))
         print("SUMMARY", result["summary"])
@@ -302,11 +313,12 @@ if __name__ == "__main__":
     parser.add_argument("--graph", action="store_true")
     parser.add_argument("--verify-sources", action="store_true")
     parser.add_argument("--trace", action="store_true")
+    parser.add_argument("--ordered", action="store_true", help="Use the strict Ascend online checkpoint loader")
     parser.add_argument("--tp", type=int, choices=[1, 2, 4], default=1)
     parser.add_argument("--ep", action="store_true")
     args = parser.parse_args()
     if (args.ep and args.tp == 1) or (args.trace and args.tp != 1):
         parser.error("EP needs multiple ranks and source traces require TP=1")
-    if (args.verify_sources or args.trace) and args.source == "bf16":
-        parser.error("--verify-sources and --trace need quantized experts")
+    if (args.verify_sources or args.trace or args.ordered) and args.source == "bf16":
+        parser.error("--verify-sources, --ordered and --trace need quantized experts")
     run(args)

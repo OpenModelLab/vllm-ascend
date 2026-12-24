@@ -32,4 +32,7 @@ class AscendOnlineLoader(DefaultModelLoader):
         if model_config.quantization != "online" or getattr(model, "secondary_weights", ()):
             raise ValueError("ascend_online requires an online model with a single checkpoint source")
         self.counter_before_loading_weights = time.perf_counter()
-        yield from ordered_weights(Path(model_config.model), model_config.hf_text_config)
+        config = getattr(model_config, "hf_config", None)
+        if getattr(config, "model_type", None) != "qwen3_5_moe":
+            config = model_config.hf_text_config
+        yield from ordered_weights(Path(model_config.model), config)
