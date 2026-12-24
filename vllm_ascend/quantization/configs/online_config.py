@@ -30,10 +30,16 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kInt8StaticChannelSym,
 )
+from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 
 from vllm_ascend.quantization.methods.online.int8 import AscendOnlineInt8LinearMethod
 from vllm_ascend.quantization.methods.online.int8_moe import AscendOnlineInt8MoEMethod
 from vllm_ascend.quantization.methods.online.linear import AscendOnlineLinearMethod
+from vllm_ascend.quantization.methods.online.lm_head import (
+    AscendOnlineInt8LMHeadMethod,
+    AscendOnlineMXFP8LMHeadMethod,
+    validate_head,
+)
 from vllm_ascend.quantization.methods.online.moe import AscendOnlineFusedMoEMethod
 
 
@@ -47,17 +53,21 @@ class AscendOnlineQuantizationConfig(OnlineQuantizationConfig):
         if (
             spec is not None
             and spec.weight == kInt8StaticChannelSym
-            and issubclass(layer_cls, (LinearBase, RoutedExperts))
+            and issubclass(layer_cls, (LinearBase, RoutedExperts, ParallelLMHead))
         ):
             if spec.hadamard_size is not None:
                 raise NotImplementedError("Ascend online INT8 does not support Hadamard transforms")
             if issubclass(layer_cls, RoutedExperts):
                 return AscendOnlineInt8MoEMethod
+            if issubclass(layer_cls, ParallelLMHead):
+                return AscendOnlineInt8LMHeadMethod
             return AscendOnlineInt8LinearMethod
         method = super()._get_method_cls(spec, table, layer_cls)
         if method is None:
             return None
         if method is Mxfp8OnlineLinearMethod:
+            if issubclass(layer_cls, ParallelLMHead):
+                return AscendOnlineMXFP8LMHeadMethod
             return AscendOnlineLinearMethod
         if method is Mxfp8OnlineMoEMethod:
             return AscendOnlineFusedMoEMethod
@@ -65,8 +75,21 @@ class AscendOnlineQuantizationConfig(OnlineQuantizationConfig):
             f"Ascend supports only MXFP8 Linear and MoE or dynamic INT8 Linear and MoE online, got {method.__name__}."
         )
 
+    def resolve_quant_method_cls(self, layer_cls: type[torch.nn.Module], prefix: str):
+        # Auxiliary projections (e.g. Markov heads) can share the vocabulary
+        # layer class. The top-level recipe must only select the main head.
+        if (
+            issubclass(layer_cls, ParallelLMHead)
+            and self.args.targets is None
+            and prefix.rsplit(".", 1)[-1] != "lm_head"
+        ):
+            return None
+        return super().resolve_quant_method_cls(layer_cls, prefix)
+
     def get_quant_method(self, layer: torch.nn.Module, prefix: str) -> QuantizeMethodBase | None:
         method = super().get_quant_method(layer, prefix)
+        if isinstance(method, (AscendOnlineInt8LMHeadMethod, AscendOnlineMXFP8LMHeadMethod)):
+            validate_head(prefix)
         if type(method) is UnquantizedLinearMethod:
             from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 
@@ -91,6 +114,8 @@ class BlockFp8OnlineConfig(AscendOnlineQuantizationConfig):
             # Source-BF16 targets still need the online meta loader.
             return resolved
         _, key, pattern, _, method = resolved
+        if issubclass(layer_cls, ParallelLMHead):
+            raise NotImplementedError(f"{prefix}: block FP8 requires an explicitly excluded floating-point lm_head")
         if method not in (AscendOnlineLinearMethod, AscendOnlineFusedMoEMethod):
             raise NotImplementedError(f"{prefix}: block FP8 supports only MXFP8 repacking")
         # Upstream otherwise sets a requantization source and constructs

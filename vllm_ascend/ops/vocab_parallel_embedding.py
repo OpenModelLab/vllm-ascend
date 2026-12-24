@@ -35,6 +35,7 @@ from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
     QuantizeMethodBase,
     method_has_implemented_embedding,
+    resolve_quant_method,
 )
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     DEFAULT_VOCAB_PADDING_SIZE,
@@ -256,7 +257,19 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
             self.tp_size,
         )
         self.embedding_dim = embedding_dim
-        if quant_method is None and quant_config is not None:
+        if isinstance(self, ParallelLMHead) and isinstance(quant_config, QuantizationConfig):
+            from vllm.model_executor.layers.quantization.online.base import OnlineQuantizationConfig
+
+            online = (
+                quant_config
+                if isinstance(quant_config, OnlineQuantizationConfig)
+                else quant_config.online_quantization_config
+            )
+            if quant_method is None:
+                quant_method = resolve_quant_method(quant_config, self, prefix=prefix)
+            elif online is not None and online.resolve_quant_method_cls(type(self), prefix) is not None:
+                raise ValueError(f"{prefix}: explicit quant_method conflicts with online lm_head quantization")
+        elif quant_method is None and quant_config is not None:
             quant_method = quant_config.get_quant_method(self, prefix=prefix)
         if quant_method is None:
             quant_method = UnquantizedEmbeddingMethod()
