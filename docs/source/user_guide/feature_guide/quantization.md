@@ -104,7 +104,13 @@ The quantization types currently supported by LLM-Compressor can be viewed in th
 
 ### 3. Native FP8 checkpoints (no quantization step needed)
 
-Many models are now published directly in FP8, for example [Qwen/Qwen3.8-27B-FP8](https://modelscope.cn/models/Qwen/Qwen3.8-27B-FP8) and [zai-org/GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash). Their `config.json` carries `"quant_method": "fp8"` together with a `weight_block_size`, meaning every quantized weight is stored as `float8_e4m3fn` plus one `float32` scale per weight block. vLLM Ascend detects these checkpoints and, on hardware with an FP8 matmul, serves them as published, so no offline re-quantization is required:
+For models published directly in FP8, start from the official checkpoint,
+for example [Qwen/Qwen3.8-27B-FP8](https://modelscope.cn/models/Qwen/Qwen3.8-27B-FP8)
+or [zai-org/GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash).
+The supported block format declares `"quant_method": "fp8"` and a
+`weight_block_size` in `config.json`. The loader reads each FP8 projection
+and its block scales directly. You do not need to create an FP8 model from
+BF16 or store an intermediate checkpoint.
 
 ```bash
 vllm serve /path/to/Qwen3.8-27B-FP8 --trust-remote-code
@@ -115,11 +121,11 @@ How the weights are executed is selected by `fp8_mode` in `--additional-config`:
 
 | `fp8_mode` | Weight layout kept on device | Matmul used on 950PR&950DT |
 | --- | --- | --- |
-| `mxfp8` (default) | re-quantized to MXFP8, one E8M0 scale per 32 elements | MXFP8 matmul / grouped matmul |
+| `mxfp8` (default) | Converted at load time from the published FP8 values and scales to MXFP8, one E8M0 scale per 32 elements | MXFP8 matmul / grouped matmul |
 | `native` | checkpoint values kept, one `float32` scale per 128x128 tile | block-wise FP8 (G-B) matmul / grouped matmul |
 
 ```bash
-# Keep the checkpoint layout: no re-quantization of the weights at load time.
+# Keep the source block format at execution time.
 vllm serve /path/to/Qwen3.8-27B-FP8 --trust-remote-code \
     --additional-config '{"fp8_mode": "native"}'
 ```
@@ -149,7 +155,7 @@ below, Ascend 950 (A5) and native HiFloat8 support in torch-npu.
 | BF16 to MXFP8 | `{"linear": "mxfp8", "moe": "mxfp8"}` | A5. For K-sharded Linear, align each shard to 32 elements. MoE needs local hidden and intermediate dimensions divisible by 64. |
 | BF16 to dynamic INT8 | Use the explicit weight and activation pair below | Linear and routed experts. Validate on the target device before deploying on A2 or A3. |
 | BF16 to HiF8 | Use the explicit HiF8 pair below | A5. The MoE path needs stacked experts and native grouped matmul. Disable fused MC2 and quantized communication. |
-| Block FP8 to MXFP8 | Select MXFP8 for the required projections | Reuses the checkpoint backend's repack. An explicit MXFP8 target conflicts with `fp8_mode=native`. |
+| Official block FP8 to MXFP8 | Use the default checkpoint loader | The backend converts eligible FP8 layers once. An explicit MXFP8 target reuses this path and conflicts with `fp8_mode=native`. Selecting additional BF16 projections changes coverage. |
 | Block FP8 to HiF8 | Use the HiF8 example below | Qwen3.5-35B-A3B-FP8 text path on A5. Decode the source blocks with their scales and encode HiF8 directly. Mixed FP4/FP8 models need separate validation. |
 | Main output head | Add `"lm_head": "mxfp8"` or the INT8 pair | Opt in explicitly. Requires untied floating-point weights. Exclude the head from checkpoint quantization. Classification, speculative decoding and HiF8 heads are unsupported here. |
 
