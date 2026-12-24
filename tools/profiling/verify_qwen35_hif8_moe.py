@@ -104,7 +104,9 @@ def main():
     p.add_argument("output", type=Path)
     p.add_argument("--graph", action="store_true")
     p.add_argument("--reference", action="store_true")
+    p.add_argument("--trace", action="store_true", help="Check allocator lifetimes for every BF16 source unit")
     args = p.parse_args()
+    kwargs = {"worker_cls": "tools.profiling.online_quant_worker.LayerwiseTraceWorker"} if args.trace else {}
     config = dict(linear=SPEC, moe=SPEC, ignore=["visual.*"])
     llm = LLM(
         model=str(args.root),
@@ -124,11 +126,27 @@ def main():
         enable_prefix_caching=False,
         kv_cache_memory_bytes=2 * 1024**3,
         worker_extension_cls="tools.profiling.verify_qwen35_hif8_moe.ExpertAudit",
+        **kwargs,
     )
     try:
         text = check_generation(llm)
         print("GENERATED", text, flush=True)
         result = json.loads(llm.collective_rpc("inspect_hif8", args=(str(args.root), args.reference))[0])
+        if args.trace:
+            from tools.profiling.verify_qwen35_mxfp8_moe import summarize_trace
+
+            report = json.loads(llm.collective_rpc("online_load_report")[0])
+            assert report["loader"] == "AscendOnlineLoader"
+            assert len(report["hif8"]) == result["linear"] == 190
+            assert not any(name.endswith(("w13_weight", "w2_weight")) for name in report["bf16"])
+            assert report["trace_length"] < 500000
+            summary = summarize_trace(report, result["linear"])
+            assert summary["peak_sources"] == 2 and summary["peak_source_bytes"] == 1536 * 1024**2
+            assert len(report["units"]) == 270
+            for unit in report["units"].values():
+                assert sum(s[3] for s in unit["shards"]) * 2 == unit["size"]
+            result.update(report=report, summary=summary)
+            print("AUDIT lifetimes", summary, report["after"], flush=True)
         if args.graph:
             assert result["graph_mode"] == "FULL_DECODE_ONLY"
             llm.collective_rpc("mx_trace_start")

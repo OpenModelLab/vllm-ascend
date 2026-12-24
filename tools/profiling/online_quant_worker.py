@@ -10,7 +10,7 @@ from vllm.model_executor.model_loader import default_loader
 from vllm.model_executor.model_loader.reload import layerwise
 
 from tools.profiling.online_quant_memory import match_allocations
-from vllm_ascend.quantization.methods.online import hif8_linear, linear, moe
+from vllm_ascend.quantization.methods.online import hif8_linear, hif8_moe, linear, moe
 from vllm_ascend.worker.worker import NPUWorker
 
 
@@ -37,7 +37,7 @@ class SourceTrace:
         method = getattr(layer, "quant_method", None)
         if isinstance(method, (linear.AscendOnlineLinearMethod, hif8_linear.AscendOnlineHiF8LinearMethod)):
             name, keys = layer.prefix, ("weight",)
-        elif isinstance(method, moe.AscendOnlineFusedMoEMethod):
+        elif isinstance(method, (moe.AscendOnlineFusedMoEMethod, hif8_moe.AscendOnlineHiF8MoEMethod)):
             name, keys = layer.layer_name, ("w13_weight", "w2_weight")
         else:
             return self.materialize(layer, info)
@@ -102,6 +102,12 @@ class SourceTrace:
         encode = hif8_linear.encode_linear
         stack.enter_context(
             patch.object(hif8_linear, "encode_linear", lambda *args: self.record_conversion(encode, *args))
+        )
+        # Expert preparation flattens [E,N,K] to [E*N,K]. A copy would
+        # change the data pointer and fail the source-identity check.
+        expert_encode = hif8_moe.encode_with_maxima
+        stack.enter_context(
+            patch.object(hif8_moe, "encode_with_maxima", lambda *args: self.record_conversion(expert_encode, *args))
         )
 
     def finish(self):
