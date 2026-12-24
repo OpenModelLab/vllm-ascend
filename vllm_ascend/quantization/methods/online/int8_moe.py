@@ -33,7 +33,7 @@ def _local_ids(layer: torch.nn.Module) -> tuple[int, ...]:
     return tuple(idx for _, idx in local)
 
 
-def _prepare(layer, group, zero_padding, *, target="INT8", source_dtype=torch.bfloat16):
+def _prepare(layer, group, zero_padding, *, target="INT8", source_dtype=torch.bfloat16, block_stats=None):
     cfg = layer.moe_config
     name = layer.layer_name
     hidden = cfg.hidden_dim
@@ -52,9 +52,15 @@ def _prepare(layer, group, zero_padding, *, target="INT8", source_dtype=torch.bf
             w = getattr(layer, key)
             if w.is_meta or w.dtype != source_dtype or w.shape != shape or not w.is_contiguous():
                 raise ValueError(f"expected materialized, contiguous {source_dtype} {key} with shape {shape}")
-        zero_padding(layer)
+        if block_stats is None:
+            zero_padding(layer)
         for key in shapes:
-            maxima[key] = row_maxima(getattr(layer, key).flatten(0, 1), name, allow_fp16=source_dtype == torch.float16)
+            w = getattr(layer, key)
+            maxima[key] = (
+                row_maxima(w.flatten(0, 1), name, allow_fp16=source_dtype == torch.float16)
+                if block_stats is None
+                else block_stats(key, w)
+            )
             if not torch.isfinite(maxima[key]).all():
                 raise ValueError(f"non-finite {key}")
     except ValueError as exc:

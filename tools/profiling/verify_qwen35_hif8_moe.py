@@ -103,10 +103,19 @@ def main():
     p.add_argument("root", type=Path)
     p.add_argument("output", type=Path)
     p.add_argument("--graph", action="store_true")
+    p.add_argument("--exact-batches", action="store_true", help="Capture batch 3 as well as 1, 2 and 4")
     p.add_argument("--reference", action="store_true")
+    p.add_argument("--block", action="store_true", help="Audit an E4M3 checkpoint instead of BF16")
     p.add_argument("--trace", action="store_true", help="Check allocator lifetimes for every BF16 source unit")
     args = p.parse_args()
+    if args.exact_batches and not args.graph:
+        p.error("--exact-batches requires --graph")
+    sizes = [1, 2, 3, 4] if args.exact_batches else [1, 2, 4]
     kwargs = {"worker_cls": "tools.profiling.online_quant_worker.LayerwiseTraceWorker"} if args.trace else {}
+    if args.block:
+        if args.trace:
+            p.error("--trace expects BF16 sources")
+        kwargs["worker_cls"] = "tools.profiling.verify_block_hif8.BlockHiF8Worker"
     config = dict(linear=SPEC, moe=SPEC, ignore=["visual.*"])
     llm = LLM(
         model=str(args.root),
@@ -117,7 +126,7 @@ def main():
         tensor_parallel_size=1,
         seed=42,
         enforce_eager=not args.graph,
-        compilation_config={"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1, 2, 4]}
+        compilation_config={"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": sizes}
         if args.graph
         else {},
         max_model_len=1024,
@@ -129,9 +138,22 @@ def main():
         **kwargs,
     )
     try:
-        text = check_generation(llm)
+        if args.graph:
+            llm.collective_rpc("mx_trace_start")
+        answers = [check_generation(llm) for _ in range(3 if args.block else 1)]
+        text = answers[0]
+        short_calls = llm.collective_rpc("mx_trace_stop")[0] if args.graph else {}
+        if args.exact_batches:
+            assert 3 in short_calls or "3" in short_calls, short_calls
+        print("AUDIT short", answers, short_calls, flush=True)
         print("GENERATED", text, flush=True)
-        result = json.loads(llm.collective_rpc("inspect_hif8", args=(str(args.root), args.reference))[0])
+        result = json.loads(
+            llm.collective_rpc("inspect_hif8", args=(str(args.root), args.reference and not args.block))[0]
+        )
+        if args.block:
+            result["block"] = json.loads(
+                llm.collective_rpc("check_block_sources", args=(str(args.root), args.reference))[0]
+            )
         if args.trace:
             from tools.profiling.verify_qwen35_mxfp8_moe import summarize_trace
 
@@ -167,6 +189,7 @@ def main():
         stable = llm.collective_rpc("check_expert_pointers")[0]
         assert stable == 80
         result.update(text=text, tokens=ids, calls=calls, stable=stable)
+        result.update(answers=answers, short_calls=short_calls, capture_sizes=sizes if args.graph else [])
     finally:
         llm.llm_engine.engine_core.shutdown(timeout=30)
     args.output.write_text(json.dumps(result, ensure_ascii=False))

@@ -9,6 +9,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
 from vllm.model_executor.utils import is_weights_pre_processed, replace_parameter
 
 from vllm_ascend.quantization.method_adapters import AscendFusedMoEMethod
+from vllm_ascend.quantization.methods.online.block_hif8 import BlockExpertSource, encode_block_experts
 from vllm_ascend.quantization.methods.online.hif8_linear import AscendOnlineHiF8LinearMethod, encode_with_maxima
 from vllm_ascend.quantization.methods.online.int8_moe import _prepare, validate_expert_layout
 from vllm_ascend.quantization.methods.w8a8.w8a8_hif8 import AscendW8A8HIF8FusedMoEMethod
@@ -42,8 +43,16 @@ class AscendOnlineHiF8MoEMethod(AscendFusedMoEMethod, OnlineMoEMethodBase):
     def create_weights(
         self, layer, num_experts, hidden_size, intermediate_size_per_partition, params_dtype, **extra_weight_attrs
     ):
-        if params_dtype not in (torch.bfloat16, torch.float16) or self.requantization_source is not None:
-            raise ValueError("OQ_CAPABILITY: online HiF8 MoE requires a BF16/FP16 checkpoint")
+        if params_dtype not in (torch.bfloat16, torch.float16) or (
+            self.requantization_source is not None and not isinstance(self.requantization_source, BlockExpertSource)
+        ):
+            raise ValueError("OQ_CAPABILITY: online HiF8 MoE requires a BF16/FP16 or block FP8 checkpoint")
+        if self.requantization_source is not None and (
+            hidden_size != self.moe.hidden_dim_unpadded
+            or intermediate_size_per_partition != self.moe.intermediate_size_per_partition_unpadded
+            or layer.expert_map_manager.num_fused_shared_experts
+        ):
+            raise ValueError("OQ_CAPABILITY: block FP8 experts require unpadded dimensions and separate shared experts")
         validate_expert_layout(self, layer, num_experts, hidden_size, intermediate_size_per_partition)
         self.source_dtype = params_dtype
         OnlineMoEMethodBase.create_weights(
@@ -56,6 +65,10 @@ class AscendOnlineHiF8MoEMethod(AscendFusedMoEMethod, OnlineMoEMethodBase):
         if is_weights_pre_processed():
             raise RuntimeError("Ascend online HiF8 MoE cannot process pre-processed weights")
         group = get_ep_group() if max(self.moe.tp_size, self.moe.ep_size) > 1 else None
-        encode_experts(layer, group, self._zero_padding, self.source_dtype)
+        if self.requantization_source is None:
+            encode_experts(layer, group, self._zero_padding, self.source_dtype)
+        else:
+            encode_block_experts(layer, self.requantization_source, group, self.source_dtype)
+            self.release_requantization_source_weights(layer)
         super().process_weights_after_loading(layer)
         layer._already_called_process_weights_after_loading = True

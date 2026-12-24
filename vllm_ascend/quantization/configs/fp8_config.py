@@ -9,6 +9,7 @@ from vllm.model_executor.layers.quantization import register_quantization_config
 from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 from vllm.model_executor.layers.quantization.online.base import OnlineQuantizationConfig
+from vllm.model_executor.layers.quantization.online.requantization import is_requantization_source
 from vllm.model_executor.layers.quantization.utils.quant_utils import is_layer_skipped
 from vllm.models.deepseek_v4 import DeepseekV4FP8Config
 
@@ -184,6 +185,14 @@ class AscendFp8Config(Fp8Config):
             return AscendUnquantizedFusedMoEMethod(layer.moe_config)
 
         self._verify_block_quantization()
+        if is_requantization_source() and self.online_quantization_config is not None:
+            from ..methods.online.block_hif8 import BlockExpertSource, BlockLinearSource
+
+            if get_ascend_config().fp8_mode == "native":
+                raise ValueError(f"{prefix}: explicit HiF8 conflicts with fp8_mode=native")
+            if is_linear:
+                return BlockLinearSource(self.weight_block_size)
+            return BlockExpertSource(self.weight_block_size, layer.moe_config)
         _require_fp8_weight_matmul()
         native_fp8 = _use_native_fp8(self.weight_block_size, is_moe=is_moe)
         online = self.online_quantization_config
@@ -230,6 +239,26 @@ class AscendDeepseekV4FP8Config(DeepseekV4FP8Config):
             AscendFusedMoEMethod,
             AscendLinearMethod,
         )
+
+        if is_requantization_source() and self.online_quantization_config is not None:
+            from ..methods.online.block_hif8 import BlockLinearSource
+
+            # The DeepSeek loader maps .scale to .weight_scale. Attention
+            # reads some projections directly and requires its own layout.
+            if is_fused_moe_layer(layer):
+                raise ValueError(f"{prefix}: DeepSeek {self.expert_dtype} routed experts cannot use this FP8 source")
+            from ..methods.online.hif8_linear import AscendOnlineHiF8LinearMethod
+
+            target = self.online_quantization_config.resolve_quant_method_cls(type(layer), prefix)
+            if target is None or target[-1] is not AscendOnlineHiF8LinearMethod:
+                raise ValueError(f"{prefix}: direct DeepSeek FP8 conversion requires a HiF8 Linear target")
+            if not isinstance(layer, LinearBase) or not prefix.endswith(
+                (".shared_experts.gate_up_proj", ".shared_experts.down_proj")
+            ):
+                raise ValueError(f"{prefix}: DeepSeek online FP8 conversion requires shared expert Linear targets")
+            if self.activation_scheme != "dynamic":
+                raise ValueError(f"{prefix}: expected dynamic block FP8")
+            return BlockLinearSource(self.weight_block_size, scale_name="weight_scale")
 
         if isinstance(layer, LinearBase):
             scheme_class = get_scheme_class(FP8_METHOD, "ds_linear")

@@ -144,7 +144,7 @@ class AscendOnlineQuantizationConfig(OnlineQuantizationConfig):
 
 
 class BlockFp8OnlineConfig(AscendOnlineQuantizationConfig):
-    """Let the checkpoint scheme own matching FP8 -> MXFP8 conversions."""
+    """Keep MXFP8 repacking in the checkpoint scheme and stream HiF8 sources."""
 
     def __init__(self, args: QuantizationConfigArgs, skipped: Callable[[str], bool]):
         super().__init__(args)
@@ -159,7 +159,9 @@ class BlockFp8OnlineConfig(AscendOnlineQuantizationConfig):
         if issubclass(layer_cls, ParallelLMHead):
             raise NotImplementedError(f"{prefix}: block FP8 requires an explicitly excluded floating-point lm_head")
         if method in (AscendOnlineHiF8LinearMethod, AscendOnlineHiF8MoEMethod):
-            raise ValueError(f"OQ_CAPABILITY: {prefix} block FP8 to HiF8 requires direct source conversion")
+            # resolve_quant_method constructs the source inside
+            # skip_checkpoint_backend_selection and gives it to the target.
+            return resolved
         if method not in (AscendOnlineLinearMethod, AscendOnlineFusedMoEMethod):
             raise NotImplementedError(f"{prefix}: block FP8 supports only MXFP8 repacking")
         # Upstream otherwise sets a requantization source and constructs

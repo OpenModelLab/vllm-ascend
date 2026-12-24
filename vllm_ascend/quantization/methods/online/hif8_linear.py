@@ -8,6 +8,7 @@ from vllm.model_executor.layers.quantization.online.fp8 import OnlineLinearBase
 from vllm.model_executor.utils import is_weights_pre_processed, replace_parameter
 
 from vllm_ascend.quantization.method_adapters import AscendLinearMethod
+from vllm_ascend.quantization.methods.online.block_hif8 import BlockLinearSource, encode_block_linear
 from vllm_ascend.quantization.methods.online.hif8 import _cast_hif8
 from vllm_ascend.quantization.methods.online.int8 import _k_group, reduced_row_maxima
 from vllm_ascend.quantization.methods.w8a8.w8a8_hif8 import AscendW8A8HIF8LinearMethod
@@ -57,8 +58,10 @@ class AscendOnlineHiF8LinearMethod(OnlineLinearBase):
         params_dtype,
         **extra_weight_attrs,
     ):
-        if params_dtype not in (torch.bfloat16, torch.float16) or self.requantization_source is not None:
-            raise ValueError(f"OQ_CAPABILITY: {layer.prefix} requires BF16/FP16 source for online HiF8 Linear")
+        if params_dtype not in (torch.bfloat16, torch.float16) or (
+            self.requantization_source is not None and not isinstance(self.requantization_source, BlockLinearSource)
+        ):
+            raise ValueError(f"OQ_CAPABILITY: {layer.prefix} requires BF16/FP16 or block FP8 for online HiF8 Linear")
         self.global_k = input_size
         super().create_weights(
             layer,
@@ -75,12 +78,16 @@ class AscendOnlineHiF8LinearMethod(OnlineLinearBase):
             return
         if is_weights_pre_processed():
             raise RuntimeError("Ascend online HiF8 cannot process pre-processed weights")
-        weight = self.get_weight_for_quantization(layer)
-        group = _k_group(layer, weight.shape[1], self.global_k)
-        codes, scale = encode_linear(weight, layer.prefix, group)
-        # weight aliases layer.weight, whose dtype changes when codes are installed.
-        offset = torch.zeros_like(scale, dtype=weight.dtype)
-        layer.weight.data = codes
+        group = _k_group(layer, layer.weight.shape[1], self.global_k)
+        if self.requantization_source is None:
+            codes, scale = encode_linear(layer.weight, layer.prefix, group)
+            layer.weight.data = codes
+        else:
+            codes, scale = encode_block_linear(layer, self.requantization_source, group)
+            replace_parameter(layer, "weight", codes)
+            self.release_requantization_source_weights(layer)
+            layer.weight_block_size = None
+        offset = torch.zeros_like(scale, dtype=layer.orig_dtype)
         replace_parameter(layer, "weight_scale", scale)
         replace_parameter(layer, "weight_offset", offset)
         self.adapter.process_weights_after_loading(layer)
