@@ -88,3 +88,57 @@ def test_dense_changes_do_not_mask_stale_experts(suffix):
         validate_change(a, b)
     b["unexpected." + suffix] = b.pop(keys[0])
     assert not valid_snapshot(b)
+
+
+def test_control_channel_is_scoped(monkeypatch):
+    from multiprocessing import Pipe
+    from types import SimpleNamespace
+
+    from tools.profiling import verify_fsdp_turbo_reload as harness
+
+    events = []
+    core = SimpleNamespace(shutdown=lambda timeout: events.append(timeout))
+    llm = SimpleNamespace(llm_engine=SimpleNamespace(engine_core=core), get_weight_version=lambda: "revision-1")
+    monkeypatch.setattr(harness, "build_rollout", lambda args: llm)
+    monkeypatch.setattr(harness, "capture", lambda obj, tag, tp, eager: (obj is llm, tag, tp, eager))
+    client, server = Pipe()
+    with client:
+        client.send(("snapshot", ("B", 1), {"eager": True}))
+        client.send(("get_weight_version", (), {}))
+        client.send(("generate", (), {}))
+        with pytest.raises(ValueError, match="generate"):
+            harness.serve_rollout(None, server)
+        assert client.recv() == (True, "B", 1, True)
+        assert client.recv() == "revision-1"
+    assert events == [30]
+    assert server.closed
+
+
+def test_control_channel_eof_stops_engine(monkeypatch):
+    from multiprocessing import Pipe
+    from unittest.mock import Mock
+
+    from tools.profiling import verify_fsdp_turbo_reload as harness
+
+    llm = Mock()
+    monkeypatch.setattr(harness, "build_rollout", lambda args: llm)
+    client, server = Pipe()
+    client.close()
+    harness.serve_rollout(None, server)
+    llm.llm_engine.engine_core.shutdown.assert_called_once_with(timeout=30)
+
+
+def test_control_rejects_unknown_calls_and_times_out():
+    from unittest.mock import Mock
+
+    from tools.profiling.verify_fsdp_turbo_reload import RolloutControl
+
+    remote = object.__new__(RolloutControl)
+    remote.pipe = Mock()
+    remote.pipe.poll.return_value = False
+    with pytest.raises(AttributeError):
+        remote.generate()
+    remote.pipe.send.assert_not_called()
+    with pytest.raises(TimeoutError, match="collective_rpc"):
+        remote.collective_rpc("reset_update_peak")
+    remote.pipe.recv.assert_not_called()

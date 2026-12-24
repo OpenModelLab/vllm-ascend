@@ -15,6 +15,7 @@ from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 from time import perf_counter
+from unittest.mock import patch
 
 from tools.profiling import qwen35_fsdp_turbo as moe
 from tools.profiling.stage_qwen3_revision import save_anonymous
@@ -166,7 +167,7 @@ def cold_checkpoint(rank, module, device, args, root, stack):
 
 
 def synchronize_live(args, rank, device, trainer, states, llm, report):
-    """Both ranks gather the sharded parameters. Only rank zero drives rollout RPCs."""
+    """All training ranks gather the sharded parameters. Only rank zero drives rollout RPCs."""
     import torch
     import torch.distributed as dist
     from vllm.distributed.weight_transfer.base import ModuleSource
@@ -286,7 +287,11 @@ def synchronize_live(args, rank, device, trainer, states, llm, report):
             report["transfers"].append(row)
             if rank == 0:
                 memory = llm.collective_rpc("update_memory")
-                result = capture(llm, tag, args.tp, args.eager)
+                result = (
+                    llm.snapshot(tag, args.tp, args.eager)
+                    if args.qwen35_moe
+                    else capture(llm, tag, args.tp, args.eager)
+                )
                 result.update(
                     published=llm.get_weight_version(), before=before, memory=memory, metadata_count=client.metadata
                 )
@@ -299,6 +304,76 @@ def synchronize_live(args, rank, device, trainer, states, llm, report):
             disconnect(engine)
 
 
+# Only control messages cross the pipe. HCCL transfers the weights directly.
+CONTROL_METHODS = frozenset(
+    (
+        "init_weight_transfer_engine",
+        "shutdown_weight_transfer_engine",
+        "start_weight_update",
+        "update_weights",
+        "finish_weight_update",
+        "get_weight_version",
+        "collective_rpc",
+        "snapshot",
+    )
+)
+
+
+def serve_rollout(args, pipe):
+    with pipe:
+        llm = build_rollout(args)
+        try:
+            while True:
+                try:
+                    method, pos, kw = pipe.recv()
+                except EOFError:
+                    break
+                if method not in CONTROL_METHODS:
+                    raise ValueError(method)
+                if method == "snapshot":
+                    result = capture(llm, *pos, **kw)
+                else:
+                    result = getattr(llm, method)(*pos, **kw)
+                pipe.send(result)
+        finally:
+            llm.llm_engine.engine_core.shutdown(timeout=30)
+
+
+class RolloutControl:
+    """Keep rollout device and stream initialization out of autograd workers."""
+
+    def __init__(self, args):
+        from multiprocessing import get_context
+
+        ctx = get_context("spawn")
+        self.pipe, child = ctx.Pipe()
+        self.proc = ctx.Process(target=serve_rollout, args=(args, child))
+        with child, patch.dict(os.environ, ASCEND_RT_VISIBLE_DEVICES=",".join(args.cards[: args.tp])):
+            self.proc.start()
+
+    def __getattr__(self, name):
+        if name not in CONTROL_METHODS:
+            raise AttributeError(name)
+
+        def call(*pos, **kw):
+            self.pipe.send((name, pos, kw))
+            if not self.pipe.poll(720):
+                raise TimeoutError(f"rollout timeout in {name}")
+            return self.pipe.recv()
+
+        return call
+
+    def close(self):
+        self.pipe.close()
+        self.proc.join(timeout=60)
+        if self.proc.is_alive():
+            self.proc.terminate()
+            self.proc.join(timeout=15)
+            raise TimeoutError("rollout shutdown timed out")
+        if self.proc.exitcode != 0:
+            raise RuntimeError(f"rollout exited with {self.proc.exitcode}")
+
+
 def worker(rank, args, port, ready):
     import torch
     import torch.distributed as dist
@@ -306,7 +381,7 @@ def worker(rank, args, port, ready):
 
     # Make all training devices visible to the shared host's scheduler before
     # the slow rollout load. The inference engine uses its own spawned process.
-    device = torch.device("npu", args.tp + rank)
+    device = torch.device("npu", rank if args.qwen35_moe else args.tp + rank)
     torch.npu.set_device(device)
     torch.npu.init()
     print("TRAINER_DEVICE", rank, device, flush=True)
@@ -315,11 +390,15 @@ def worker(rank, args, port, ready):
         llm = None
         with ExitStack() as running:
             if rank == 0:
-                llm = build_rollout(args)
-                running.callback(llm.llm_engine.engine_core.shutdown, timeout=30)
-                report["rounds"].append(capture(llm, "A", args.tp, args.eager))
-                ready.set()
-            elif not ready.wait(timeout=720):
+                if args.qwen35_moe:
+                    llm = RolloutControl(args)
+                    running.callback(llm.close)
+                else:
+                    llm = build_rollout(args)
+                    running.callback(llm.llm_engine.engine_core.shutdown, timeout=30)
+                    report["rounds"].append(capture(llm, "A", args.tp, args.eager))
+                    ready.set()
+            elif not args.qwen35_moe and not ready.wait(timeout=720):
                 raise TimeoutError("rollout startup did not finish")
 
             torch.npu.set_device(device)
@@ -338,6 +417,10 @@ def worker(rank, args, port, ready):
             report["training"] = stats
             root = args.temp / "B"
             cold_checkpoint(rank, model.model, device, args, root, stack)
+            if args.qwen35_moe:
+                if rank == 0:
+                    report["rounds"].append(llm.snapshot("A", args.tp, args.eager))
+                dist.barrier()
             synchronize_live(args, rank, device, model, states, llm, report)
             (args.temp / f"{rank}.json").write_text(json.dumps(report, allow_nan=False))
         if rank == 0:
@@ -476,7 +559,9 @@ def run(args):
     with tempfile.TemporaryDirectory(dir=".") as temp:
         args.temp = Path(temp).resolve()
         ready = mp.get_context("spawn").Event()
-        mp.spawn(worker, args=(args, open_port(), ready), nprocs=n, join=True)
+        visible = args.cards[args.tp :] if args.qwen35_moe else args.cards
+        with patch.dict(os.environ, ASCEND_RT_VISIBLE_DEVICES=",".join(visible)):
+            mp.spawn(worker, args=(args, open_port(), ready), nprocs=n, join=True)
         trainers = [json.loads((args.temp / f"{i}.json").read_text()) for i in range(n)]
         cold = json.loads((args.temp / "cold.json").read_text())
         if cold["cards"] != args.cards[: args.tp] or cold["eager"] != args.eager:
