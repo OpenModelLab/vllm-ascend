@@ -48,8 +48,13 @@ class ReloadAudit(MxAudit):
         elif self.initial_layout != ptrs:
             bad = [k for k in self.initial_layout.keys() | ptrs.keys() if self.initial_layout.get(k) != ptrs.get(k)]
             raise RuntimeError(f"Changed graph-visible storage: {bad[:4]}")
-        scales = sum(k.endswith(".weight_scale") for k in rows)
-        if scales != 144 or len(rows) != 435:
+        scales = sum(k.endswith("weight_scale") for k in rows)
+        if self.vllm_config.model_config.hf_config.model_type == "qwen3_5_moe":
+            from tools.profiling.qwen35_fsdp_turbo import valid_snapshot
+
+            if not valid_snapshot(rows):
+                raise ValueError(f"Wrong MoE coverage {len(rows)} {scales} {list(rows)[:6]}")
+        elif scales != 144 or len(rows) != 435:
             raise ValueError(f"Wrong coverage {len(rows)} {scales}")
         torch.npu.synchronize()
         return json.dumps(

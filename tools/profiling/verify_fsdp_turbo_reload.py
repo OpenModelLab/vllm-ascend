@@ -16,12 +16,19 @@ from datetime import timedelta
 from pathlib import Path
 from time import perf_counter
 
+from tools.profiling import qwen35_fsdp_turbo as moe
 from tools.profiling.stage_qwen3_revision import save_anonymous
 from tools.profiling.verify_hccl_reload import Rejected, build_rollout, capture, check_round
 
 COUNT = 399
 FULL_BYTES = 16381470720
 TRAINERS = 2
+
+
+def dimensions(is_moe):
+    if is_moe:
+        return moe.TRAINERS, moe.COUNT, moe.FULL_BYTES
+    return TRAINERS, COUNT, FULL_BYTES
 
 
 def open_port():
@@ -116,11 +123,22 @@ def cold_checkpoint(rank, module, device, args, root, stack):
     import torch.distributed as dist
 
     weights = {}
-    for name, x in local_shards(module, device).items():
-        full = torch.empty((2 * x.shape[0], *x.shape[1:]), device=device, dtype=x.dtype)
+    n, _, _ = dimensions(args.qwen35_moe)
+    shards = moe.local_shards if args.qwen35_moe else local_shards
+    params = dict(module.named_parameters())
+    for name, x in shards(module, device).items():
+        # The shared expert gate has one row. Pad zero-row ranks for this
+        # independent reference gather and trim back to the checkpoint shape.
+        rows = params[name].shape[0]
+        chunk = (rows + n - 1) // n
+        if x.shape[0] != chunk:
+            padded = x.new_zeros((chunk, *x.shape[1:]))
+            padded[: x.shape[0]].copy_(x)
+            x = padded
+        full = torch.empty((n * chunk, *x.shape[1:]), device=device, dtype=x.dtype)
         dist.all_gather_single(full, x.contiguous())
         if rank == 0:
-            weights[name] = full.cpu()
+            weights[name] = full[:rows].cpu()
         del full
 
     if rank == 0:
@@ -139,6 +157,8 @@ def cold_checkpoint(rank, module, device, args, root, stack):
             "merges.txt",
             "vocab.json",
             "chat_template.jinja",
+            "preprocessor_config.json",
+            "video_preprocessor_config.json",
         ):
             if (args.model / name).is_file():
                 shutil.copyfile(args.model / name, root / name)
@@ -154,6 +174,10 @@ def synchronize_live(args, rank, device, trainer, states, llm, report):
 
     from vllm_ascend.distributed.weight_transfer.hccl_engine import HCCLTrainerInitInfo, HCCLTrainerWeightTransferEngine
 
+    n, count, full_bytes = dimensions(args.qwen35_moe)
+    shapes = {k: p.shape for k, p in trainer.model.named_parameters()}
+    shards = moe.local_shards if args.qwen35_moe else local_shards
+
     class Source(ModuleSource):
         omit_head = False
 
@@ -163,11 +187,7 @@ def synchronize_live(args, rank, device, trainer, states, llm, report):
             for name, t in trainer.export_hf_weights(super().iter_full()):
                 if self.omit_head and name == "lm_head.weight":
                     continue
-                if (
-                    t.device != device
-                    or t.dtype != torch.bfloat16
-                    or t.shape != (states["A"][name].shape[0] * TRAINERS, *states["A"][name].shape[1:])
-                ):
+                if t.device != device or t.dtype != torch.bfloat16 or t.shape != shapes[name]:
                     raise ValueError(f"bad gather {name}")
                 self.count += 1
                 self.size += t.nbytes
@@ -187,8 +207,8 @@ def synchronize_live(args, rank, device, trainer, states, llm, report):
             super().finish_weight_update(f"revision-{self.version}")
 
     source = Source(trainer.model)
-    if len(source.metadata) != COUNT or any(m.owners != (0, 1) for m in source.metadata):
-        raise ValueError("expected two shard owners")
+    if len(source.metadata) != count or any(m.owners != tuple(range(n)) for m in source.metadata):
+        raise ValueError("unexpected shard owners")
     client = Client(llm) if rank == 0 else None
     info = HCCLTrainerInitInfo(
         master_address="127.0.0.1",
@@ -214,7 +234,7 @@ def synchronize_live(args, rank, device, trainer, states, llm, report):
         partial = Source(trainer.model)
         partial.omit_head = True
         partial.metadata = [m for m in partial.metadata if m.name != "lm_head.weight"]
-        if len(partial.metadata) != COUNT - 1:
+        if len(partial.metadata) != count - 1:
             raise ValueError("expected a single head")
         control = Client(llm) if rank == 0 else None
         if control is not None:
@@ -230,7 +250,7 @@ def synchronize_live(args, rank, device, trainer, states, llm, report):
             else:
                 if rank == 0:
                     raise RuntimeError("partial update was accepted")
-            if partial.count != COUNT - 1:
+            if partial.count != count - 1:
                 raise RuntimeError("incomplete fault injection")
             report["partial_count"] = partial.count
             print("PARTIAL", rank, partial.count, flush=True)
@@ -242,7 +262,7 @@ def synchronize_live(args, rank, device, trainer, states, llm, report):
     try:
         for version, tag in enumerate(["B", "A"] * args.cycles, 1):
             if version > 1:
-                for name, x in local_shards(trainer.model, device).items():
+                for name, x in shards(trainer.model, device).items():
                     x.copy_(states[tag][name])
             torch.npu.synchronize()
             if args.reject and version == 2:
@@ -259,7 +279,7 @@ def synchronize_live(args, rank, device, trainer, states, llm, report):
             start = perf_counter()
             engine.send_weights()
             seconds = perf_counter() - start
-            if source.count != COUNT or source.size != FULL_BYTES:
+            if source.count != count or source.size != full_bytes:
                 raise RuntimeError("incomplete trainer gather")
             print("TRANSFER", rank, version, tag, source.count, seconds, flush=True)
             row = dict(rank=rank, version=version, tag=tag, tensors=source.count, nbytes=source.size, seconds=seconds)
@@ -293,7 +313,7 @@ def worker(rank, args, port, ready):
                 running.callback(llm.llm_engine.engine_core.shutdown, timeout=30)
                 report["rounds"].append(capture(llm, "A", args.tp, args.eager))
                 ready.set()
-            elif not ready.wait(timeout=300):
+            elif not ready.wait(timeout=720):
                 raise TimeoutError("rollout startup did not finish")
             device = torch.device("npu", args.tp + rank)
             torch.npu.set_device(device)
@@ -302,11 +322,12 @@ def worker(rank, args, port, ready):
                 "hccl",
                 init_method=f"tcp://127.0.0.1:{port}",
                 rank=rank,
-                world_size=TRAINERS,
-                timeout=timedelta(seconds=360),
+                world_size=dimensions(args.qwen35_moe)[0],
+                timeout=timedelta(seconds=720),
             )
             running.callback(dist.destroy_process_group)
-            model, states, stats = train(args, rank, device)
+            train_fn = moe.train if args.qwen35_moe else train
+            model, states, stats = train_fn(args, rank, device)
             running.callback(model.close)
             report["training"] = stats
             root = args.temp / "B"
@@ -325,14 +346,24 @@ def worker(rank, args, port, ready):
                 "--tp",
                 str(args.tp),
             ]
+            if args.qwen35_moe:
+                cmd.append("--qwen35-moe")
             if args.eager:
                 cmd.append("--eager")
             env = dict(os.environ, ASCEND_RT_VISIBLE_DEVICES=",".join(args.cards[: args.tp]))
-            subprocess.run(cmd, env=env, check=True, timeout=240)
+            subprocess.run(cmd, env=env, check=True, timeout=600)
+
+
+def valid_snapshot(rows, is_moe):
+    if is_moe:
+        return moe.valid_snapshot(rows)
+    return len(rows) == 435 and sum(k.endswith(".weight_scale") for k in rows) == 144
 
 
 def validate(report):
     """Fail closed on mixed versions, missing ranks, stale scales or a partial transfer."""
+    is_moe = report.get("qwen35_moe", False)
+    n, count, full_bytes = dimensions(is_moe)
     ranks = report["trainers"]
     # Initial no-fault records predate the optional rejection test.
     reject = report.get("reject", False)
@@ -341,7 +372,7 @@ def validate(report):
     tp = report["tp"]
     rounds = report["rounds"]
     cold = report["cold"]
-    if len(ranks) != TRAINERS or len(rounds) != 1 + 2 * report["cycles"] or report["cycles"] < 1:
+    if len(ranks) != n or len(rounds) != 1 + 2 * report["cycles"] or report["cycles"] < 1:
         raise ValueError("incomplete run")
     if (
         len(cold["ranks"]) != tp
@@ -351,7 +382,7 @@ def validate(report):
     ):
         raise ValueError("invalid cold reference")
     cards = report["cards"]
-    if tp not in (1, 2) or len(cards) != tp + TRAINERS or len(set(map(int, cards))) != len(cards):
+    if tp not in (1, 2) or len(cards) != tp + n or len(set(map(int, cards))) != len(cards):
         raise ValueError("invalid device allocation")
     expected_mode = "NONE" if report["eager"] else "FULL_DECODE_ONLY"
     for revision, snap in [(0, cold), *enumerate(rounds)]:
@@ -368,8 +399,7 @@ def validate(report):
                 or worker["generation"] != revision
                 or worker["active"]
                 or worker["incomplete"]
-                or len(worker["rows"]) != 435
-                or sum(k.endswith(".weight_scale") for k in worker["rows"]) != 144
+                or not valid_snapshot(worker["rows"], is_moe)
             ):
                 raise ValueError("bad worker snapshot")
         if any(
@@ -381,9 +411,10 @@ def validate(report):
         step = trainer["training"]
         if (
             step["rank"] != rank
-            or step["local_bytes"] * TRAINERS != FULL_BYTES
-            or step["params"] != COUNT
-            or not 0 < step["changed"] <= COUNT
+            or step["local_bytes"] != (moe.shard_bytes(rank) if is_moe else full_bytes // n)
+            or (is_moe and (step["empty"] != (40 if rank else 0) or not 0 < step["experts_changed"] <= 80))
+            or step["params"] != count
+            or not 0 < step["changed"] <= count
             or not math.isfinite(step["loss"])
             or not 0 < step["norm"] < math.inf
         ):
@@ -393,12 +424,12 @@ def validate(report):
                 tx["rank"] != rank
                 or tx["version"] != v
                 or tx["tag"] != r["tag"]
-                or tx["tensors"] != COUNT
-                or tx["nbytes"] != FULL_BYTES
+                or tx["tensors"] != count
+                or tx["nbytes"] != full_bytes
                 or not 0 < tx["seconds"] < math.inf
             ):
                 raise ValueError("invalid gather")
-        if reject and trainer.get("partial_count") != COUNT - 1:
+        if reject and trainer.get("partial_count") != count - 1:
             raise ValueError("missing partial gather")
     if reject:
         rejection = ranks[0]["rejection"]
@@ -416,10 +447,12 @@ def validate(report):
         ):
             raise ValueError("failed revision was not isolated")
     for a, b in zip(rounds[0]["ranks"], cold["ranks"], strict=True):
+        if is_moe:
+            moe.validate_change(a["rows"], b["rows"])
         if not any(k.endswith(".weight_scale") and b["rows"][k] != v for k, v in a["rows"].items()):
             raise ValueError("expected scale updates on each rank")
     for v, r in enumerate(rounds[1:], 1):
-        if r["published"] != f"revision-{v}" or r["metadata_count"] != (COUNT if v == 1 or (reject and v == 2) else 0):
+        if r["published"] != f"revision-{v}" or r["metadata_count"] != (count if v == 1 or (reject and v == 2) else 0):
             raise ValueError("publication or metadata mismatch")
         check_round(cold if v % 2 else rounds[0], r, v)
         if (
@@ -433,11 +466,12 @@ def validate(report):
 def run(args):
     import torch.multiprocessing as mp
 
+    n, _, _ = dimensions(args.qwen35_moe)
     with tempfile.TemporaryDirectory(dir=".") as temp:
         args.temp = Path(temp).resolve()
         ready = mp.get_context("spawn").Event()
-        mp.spawn(worker, args=(args, open_port(), ready), nprocs=TRAINERS, join=True)
-        trainers = [json.loads((args.temp / f"{i}.json").read_text()) for i in range(TRAINERS)]
+        mp.spawn(worker, args=(args, open_port(), ready), nprocs=n, join=True)
+        trainers = [json.loads((args.temp / f"{i}.json").read_text()) for i in range(n)]
         cold = json.loads((args.temp / "cold.json").read_text())
         if cold["cards"] != args.cards[: args.tp] or cold["eager"] != args.eager:
             raise ValueError("cold launch mismatch")
@@ -450,6 +484,7 @@ def run(args):
             cards=args.cards,
             cycles=args.cycles,
             reject=args.reject,
+            qwen35_moe=args.qwen35_moe,
         )
         validate(report)
         args.output.write_text(json.dumps(report, allow_nan=False))
@@ -465,9 +500,18 @@ if __name__ == "__main__":
     parser.add_argument(
         "--reject", action="store_true", help="Omit the head when returning to A, then retry all weights"
     )
+    parser.add_argument(
+        "--qwen35-moe", action="store_true", help="Use Qwen3.5-35B-A3B, TP1 rollout and four FSDPTurbo ranks"
+    )
     parser.add_argument("--eager", action="store_true")
     args = parser.parse_args()
     args.cards = os.environ["ASCEND_RT_VISIBLE_DEVICES"].split(",")
-    if len(args.cards) != args.tp + 2 or len(set(map(int, args.cards))) != len(args.cards) or args.cycles < 1:
-        parser.error("expose inference ranks then two trainers, use positive cycles")
+    n, _, _ = dimensions(args.qwen35_moe)
+    if (
+        len(args.cards) != args.tp + n
+        or sorted(set(map(int, args.cards))) != list(map(int, args.cards))
+        or args.cycles < 1
+        or (args.qwen35_moe and args.tp != 1)
+    ):
+        parser.error(f"expose rollout ranks then {n} trainers in ascending order, use positive cycles and TP1 for MoE")
     run(args)

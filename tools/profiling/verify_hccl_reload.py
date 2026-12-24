@@ -389,12 +389,14 @@ def validate_profile(profiles, tp, expected_bytes):
 def build_rollout(args):
     from vllm import LLM
 
+    moe = getattr(args, "qwen35_moe", False)
     return LLM(
         model=str(args.model),
         dtype="bfloat16",
         seed=42,
         tensor_parallel_size=args.tp,
-        quantization_config={"linear": "mxfp8"},
+        quantization_config={"linear": "mxfp8", "moe": "mxfp8", "ignore": ["visual.*"]} if moe else {"linear": "mxfp8"},
+        language_model_only=moe,
         weight_transfer_config={"backend": "hccl"},
         additional_config={"rl_config": {"enabled": True}},
         worker_extension_cls="tools.profiling.verify_hccl_reload.HcclAudit",
@@ -407,8 +409,8 @@ def build_rollout(args):
         max_num_batched_tokens=1024,
         enable_prefix_caching=False,
         logprobs_mode="raw_logits",
-        kv_cache_memory_bytes=1024**3,
-        gpu_memory_utilization=0.45,
+        kv_cache_memory_bytes=(6 if moe else 1) * 1024**3,
+        gpu_memory_utilization=0.90 if moe else 0.45,
     )
 
 
@@ -452,6 +454,7 @@ if __name__ == "__main__":
     p.add_argument("--unpacked", action="store_true")
     p.add_argument("--faults", action="store_true")
     p.add_argument("--fault-after", type=int, default=0, help="Complete this many updates before injecting faults")
+    p.add_argument("--qwen35-moe", action="store_true", help="Load a cold Qwen3.5-35B-A3B reference")
     p.add_argument("--eager", action="store_true")
     p.add_argument("--profile", action="store_true", help="Trace HCCL and MXFP8 phases using NPU events")
     args = p.parse_args()
@@ -461,6 +464,8 @@ if __name__ == "__main__":
         or (not args.revision and (args.faults or args.profile or args.unpacked))
     ):
         p.error("fault injection needs a live run and a subsequent complete update")
+    if args.qwen35_moe and (args.revision or args.tp != 1):
+        p.error("Qwen3.5 only supports a TP1 cold reference here")
     if bool(args.revision) != bool(args.reference) or args.cycles < 1:
         p.error("provide --revision and --reference together and a positive cycle count")
     report = run(args)

@@ -22,6 +22,8 @@ def save_anonymous(model, root, stack):
         if p.dtype != torch.bfloat16 or p.device.type != "cpu":
             raise ValueError("expected CPU BF16 parameters")
         group = ".".join(name.split(".")[:3]) if name.startswith("model.layers.") else name
+        if name.startswith(("model.language_model.layers.", "model.visual.blocks.")):
+            group = ".".join(name.split(".")[:4])
         groups[group][name] = p.detach().contiguous()
     mapping = {}
     total = 0
