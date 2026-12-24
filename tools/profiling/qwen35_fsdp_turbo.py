@@ -268,6 +268,36 @@ def compare_single_rank(reference, trial):
             raise ValueError(f"{key} differs from TP1 for {len(bad)} expert tensors: {bad[:2]}")
 
 
+def first_differences(left, right):
+    """Compare only the first differing token of each prompt under a shared prefix."""
+    differences = []
+    pairs = zip(left["outputs"], right["outputs"], left["candidates"], right["candidates"], strict=True)
+    for prompt, (x, y, xrows, yrows) in enumerate(pairs, 1):
+        for position, (u, v, xrow, yrow) in enumerate(zip(x["ids"], y["ids"], xrows, yrows, strict=True), 1):
+            for chosen, output, scores in ((u, x, dict(xrow)), (v, y, dict(yrow))):
+                if (
+                    len(scores) < 5
+                    or not all(math.isfinite(val) for val in scores.values())
+                    or chosen not in scores
+                    or scores[chosen] != output["logits"][position - 1]
+                    or scores[chosen] != max(scores.values())
+                ):
+                    raise ValueError("invalid candidate logits")
+            if u != v:
+                differences.append(
+                    dict(
+                        prompt=prompt,
+                        position=position,
+                        left=u,
+                        right=v,
+                        left_scores=[dict(xrow).get(k) for k in (u, v)],
+                        right_scores=[dict(yrow).get(k) for k in (u, v)],
+                    )
+                )
+                break
+    return differences
+
+
 if __name__ == "__main__":
     import argparse
     import json

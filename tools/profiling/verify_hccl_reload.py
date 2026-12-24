@@ -138,7 +138,7 @@ def full_experts(llm):
     return leader
 
 
-def capture(llm, tag, tp, eager=False):
+def capture(llm, tag, tp, eager=False, *, top5=False):
     from vllm import SamplingParams
 
     prompts = [
@@ -151,13 +151,18 @@ def capture(llm, tag, tp, eager=False):
         llm.collective_rpc("mx_trace_start")
     generate_seconds = 0
     outputs = []
+    candidates = []
     try:
         for prompt in prompts:
-            params = SamplingParams(temperature=0, max_tokens=8, logprobs=1, ignore_eos=True)
+            params = SamplingParams(temperature=0, max_tokens=8, logprobs=5 if top5 else 1, ignore_eos=True)
             start = perf_counter()
             response = llm.generate([prompt], params, use_tqdm=False)[0].outputs[0]
             generate_seconds += perf_counter() - start
             ids = list(response.token_ids)
+            if top5:
+                candidates.append(
+                    [sorted([(int(k), v.logprob) for k, v in step.items()]) for step in response.logprobs]
+                )
             outputs.append(dict(ids=ids, logits=[p[t].logprob for p, t in zip(response.logprobs, ids, strict=True)]))
     finally:
         calls = [{} for _ in range(tp)] if eager else llm.collective_rpc("mx_trace_stop")
@@ -172,7 +177,10 @@ def capture(llm, tag, tp, eager=False):
     if any(r["active"] or r["incomplete"] for r in ranks):
         raise RuntimeError("invalid worker state after successful generation")
     print("ROUND", tag, [(r["rank"], r["device"], r["generation"], len(r["rows"])) for r in ranks], replays, flush=True)
-    return dict(tag=tag, outputs=outputs, ranks=ranks, replays=replays, generate_seconds=generate_seconds)
+    result = dict(tag=tag, outputs=outputs, ranks=ranks, replays=replays, generate_seconds=generate_seconds)
+    if top5:
+        result["candidates"] = candidates
+    return result
 
 
 def check_round(ref, got, version):
@@ -445,7 +453,7 @@ def run(args):
         raise ValueError("expose the inference ranks first, then a separate sender for a live run")
     llm = build_rollout(args)
     try:
-        initial = capture(llm, "A" if args.revision else "B", args.tp, args.eager)
+        initial = capture(llm, "A" if args.revision or args.top5 else "B", args.tp, args.eager, top5=args.top5)
         if args.qwen35_moe and args.tp == 2:
             initial["full_experts"] = full_experts(llm)
         report = dict(cards=cards, tp=args.tp, rounds=[initial], eager=args.eager, ep=args.ep)
@@ -480,6 +488,9 @@ if __name__ == "__main__":
     p.add_argument("--unpacked", action="store_true")
     p.add_argument("--faults", action="store_true")
     p.add_argument("--fault-after", type=int, default=0, help="Complete this many updates before injecting faults")
+    p.add_argument(
+        "--top5", action="store_true", help="Collect five raw candidate logits for the original Qwen3.5 model only"
+    )
     p.add_argument("--ep", action="store_true", help="Shard the Qwen3.5 experts across both rollout ranks")
     p.add_argument("--qwen35-moe", action="store_true", help="Load a cold Qwen3.5-35B-A3B reference")
     p.add_argument("--eager", action="store_true")
@@ -491,6 +502,8 @@ if __name__ == "__main__":
         or (not args.revision and (args.faults or args.profile or args.unpacked))
     ):
         p.error("fault injection needs a live run and a subsequent complete update")
+    if args.top5 and (not args.qwen35_moe or args.revision):
+        p.error("top5 is a standalone Qwen3.5 checkpoint diagnostic")
     if args.ep and (not args.qwen35_moe or args.tp != 2):
         p.error("expert parallel verification requires Qwen3.5 TP2")
     if args.qwen35_moe and args.revision:

@@ -274,3 +274,18 @@ def test_compare_single_rank_detects_wrong_gate_half_and_stale_scale():
         with pytest.raises(ValueError, match=f"{version} differs"):
             compare_single_rank(single, dual)
         row[k] = original
+
+
+def test_first_difference_stops_at_changed_prefix_and_preserves_missing_scores():
+    from tools.profiling.qwen35_fsdp_turbo import first_differences
+
+    top = [[1, 10], [2, 9], [3, 8], [4, 7], [5, 6]]
+    other = [[6, 12], [1, 12], [2, 11], [3, 8], [4, 7]]
+    left = dict(outputs=[dict(ids=[1, 1, 1], logits=[10, 10, 10])], candidates=[[top, top, top]])
+    right = dict(outputs=[dict(ids=[1, 6, 6], logits=[10, 12, 12])], candidates=[[top, other, other]])
+    assert first_differences(left, right) == [
+        dict(prompt=1, position=2, left=1, right=6, left_scores=[10, None], right_scores=[12, 12])
+    ]
+    right["outputs"][0]["logits"][1] = 11
+    with pytest.raises(ValueError, match="candidate"):
+        first_differences(left, right)
