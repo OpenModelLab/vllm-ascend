@@ -1,4 +1,4 @@
-"""Check Qwen3.5-35B-A3B expert layouts and generated tokens on a single A5."""
+"""Check Qwen3.5-35B-A3B expert layouts and generated tokens with TP or EP on A5."""
 
 import argparse
 import json
@@ -6,6 +6,32 @@ from collections import Counter
 from pathlib import Path
 
 from tools.profiling.mxfp8_audit import MxAudit
+
+
+def expert_ids(layer):
+    if not layer.use_ep:
+        return list(range(256))
+    mapping = layer.expert_map.cpu().tolist()
+    local = sorted((slot, global_id) for global_id, slot in enumerate(mapping) if slot >= 0)
+    if [slot for slot, _ in local] != list(range(layer.local_num_experts)):
+        raise ValueError("Invalid local expert mapping")
+    return [global_id for _, global_id in local]
+
+
+def select_shard(source, ids, projection, rank, size):
+    # Checkpoint w13 is [gate ; up]. Each rank gets a slice of both halves.
+    # Keep contiguous expert ranges as views of the memory-mapped checkpoint.
+    local = source[ids[0] : ids[-1] + 1] if ids == list(range(ids[0], ids[-1] + 1)) else source[ids]
+    if size == 1:
+        return local
+    if projection == "gate_up_proj":
+        gate, up = local.chunk(2, dim=1)
+        import torch
+
+        return torch.cat([part.chunk(size, dim=1)[rank] for part in (gate, up)], dim=1)
+    if projection != "down_proj":
+        raise ValueError(f"Unknown expert projection {projection}")
+    return local.chunk(size, dim=2)[rank].contiguous()
 
 
 class ExpertAudit(MxAudit):
@@ -22,6 +48,8 @@ class ExpertAudit(MxAudit):
         for i in range(40):
             prefix = f"language_model.model.layers.{i}.mlp.experts"
             layer = layers[prefix + ".routed_experts"]
+            ids = expert_ids(layer)
+            config = layer.moe_config
             for name, projection in (("w13_weight", "gate_up_proj"), ("w2_weight", "down_proj")):
                 key = f"model.language_model.layers.{i}.mlp.experts.{projection}"
                 path = (root / index[key]).resolve()
@@ -33,13 +61,12 @@ class ExpertAudit(MxAudit):
                     weight = torch_npu.npu_format_cast(weight, 2, customize_dtype=torch.float8_e4m3fn)
                 with safe_open(path, framework="pt", device="cpu") as f:
                     source = f.get_tensor(key)
-                    if source.shape != weight.transpose(1, 2).shape or source.dtype != torch.bfloat16:
+                    if len(source) != 256 or source.dtype != torch.bfloat16:
                         raise ValueError(f"Unexpected source {key}")
-                    for start in range(0, len(source), 32):
+                    for start in range(0, len(ids), 32):
                         sl = slice(start, start + 32)
-                        q, s = torch_npu.npu_dynamic_mx_quant(
-                            source[sl].npu(), dst_type=torch.float8_e4m3fn, scale_alg=0
-                        )
+                        shard = select_shard(source, ids[sl], projection, config.tp_rank, config.tp_size)
+                        q, s = torch_npu.npu_dynamic_mx_quant(shard.npu(), dst_type=torch.float8_e4m3fn, scale_alg=0)
                         if not torch.equal(q.view(torch.uint8), weight[sl].transpose(1, 2).view(torch.uint8)):
                             raise ValueError(f"Weight mismatch at {key}, experts {sl}")
                         if not torch.equal(s.view(torch.uint8), scale[sl].transpose(1, 2)):
@@ -65,12 +92,18 @@ class ExpertAudit(MxAudit):
                 weight = getattr(layer, key, None)
                 if weight is not None:
                     attrs[key] = [list(weight.shape), str(weight.dtype), weight.nbytes]
-            rows[name] = dict(method=type(method).__name__, attrs=attrs)
+            rows[name] = dict(
+                method=type(method).__name__,
+                attrs=attrs,
+                ids=expert_ids(layer),
+                tp_rank=layer.moe_config.tp_rank,
+                ep_rank=layer.moe_config.ep_rank,
+            )
         return json.dumps(
             dict(
                 rows=rows,
                 methods=methods,
-                device=torch.npu.get_device_name(0),
+                device=torch.npu.get_device_name(torch.npu.current_device()),
                 allocated=torch.npu.memory_allocated(),
                 peak=torch.npu.max_memory_allocated(),
                 parameters=sum(p.nbytes for p in model.parameters()),
@@ -78,16 +111,19 @@ class ExpertAudit(MxAudit):
         )
 
 
-def validate(result):
+def validate_rank(result, audit):
     source = result["source"]
-    audit = result["audit"]
     expected = "AscendUnquantizedFusedMoEMethod" if source == "bf16" else "AscendOnlineFusedMoEMethod"
     linear = audit["methods"].get("AscendOnlineLinearMethod", 0)
-    if (source == "mixed") != (linear > 0) or audit["methods"].get(expected) != 40:
+    if linear != (190 if source == "mixed" else 0) or audit["methods"].get(expected) != 40:
         raise ValueError("Unexpected quantization dispatch")
-    shapes = {"w13_weight": [256, 2048, 1024], "w2_weight": [256, 512, 2048]}
+    world = result.get("world", 1)
+    ep = result.get("ep", False)
+    n = 256 // world if ep else 256
+    k = 512 if ep else 512 // world
+    shapes = {"w13_weight": [n, 2048, 2 * k], "w2_weight": [n, k, 2048]}
     if source != "bf16":
-        shapes.update(w13_weight_scale=[256, 32, 1024, 2], w2_weight_scale=[256, 8, 2048, 2])
+        shapes.update(w13_weight_scale=[n, 32, 2 * k, 2], w2_weight_scale=[n, k // 64, 2048, 2])
     if len(audit["rows"]) != 40:
         raise ValueError("Missing experts")
     for i in range(40):
@@ -103,6 +139,28 @@ def validate(result):
             )
             if actual != shape or dtype != target:
                 raise ValueError(f"Invalid {key} at {i}")
+
+
+def validate(result):
+    audits = [result["audit"], *result.get("other_ranks", [])]
+    for audit in audits:
+        validate_rank(result, audit)
+    world = result.get("world", 1)
+    if len(audits) != world:
+        raise ValueError("Missing worker report")
+    if world > 1:
+        for name in audits[0]["rows"]:
+            rows = [audit["rows"][name] for audit in audits]
+            if result["ep"]:
+                if any(len(row["ids"]) != 256 // world for row in rows):
+                    raise ValueError(f"Unexpected local expert count in {name}")
+                if sorted(i for row in rows for i in row["ids"]) != list(range(256)):
+                    raise ValueError(f"Missing or repeated expert in {name}")
+            elif any(row["ids"] != list(range(256)) for row in rows):
+                raise ValueError(f"Missing TP expert in {name}")
+            key = "ep_rank" if result["ep"] else "tp_rank"
+            if sorted(row[key] for row in rows) != list(range(world)):
+                raise ValueError(f"Missing {key} at {name}")
     answers = result["answers"]
     if len(answers) != 4 or not all(a["tokens"] for a in answers):
         raise RuntimeError("Empty output")
@@ -156,7 +214,9 @@ def run(args):
     if args.source != "bf16":
         recipe = {"moe": "mxfp8"}
         if args.source == "mixed":
-            recipe["linear"] = "mxfp8"
+            # The vision tower is constructed even for language_model_only.
+            # Its fc2 K shard splits a 32-element MX group at TP=2.
+            recipe = {"moe": "mxfp8", "linear": "mxfp8", "ignore": ["visual.*"]}
         kwargs["quantization_config"] = recipe
     if args.graph:
         kwargs["compilation_config"] = {"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1, 2, 4]}
@@ -164,7 +224,8 @@ def run(args):
         model=args.model,
         language_model_only=True,
         dtype="bfloat16",
-        tensor_parallel_size=1,
+        tensor_parallel_size=args.tp,
+        enable_expert_parallel=args.ep,
         seed=42,
         enforce_eager=not args.graph,
         max_model_len=1024,
@@ -176,7 +237,8 @@ def run(args):
         worker_extension_cls="tools.profiling.verify_qwen35_mxfp8_moe.ExpertAudit",
         **kwargs,
     )
-    audit = json.loads(llm.collective_rpc("inspect_experts")[0])
+    audits = list(map(json.loads, llm.collective_rpc("inspect_experts")))
+    audit = audits[0]
     print("AUDIT", len(audit["rows"]), audit["methods"], audit["allocated"], audit["peak"], audit["parameters"])
     print("SAMPLE", next(iter(audit["rows"].items()), None))
     questions = [
@@ -201,11 +263,21 @@ def run(args):
                 llm.generate(prompts[:n], SamplingParams(temperature=0, max_tokens=5, ignore_eos=True), use_tqdm=False)
     finally:
         if args.graph:
-            counts = {str(k): v for k, v in llm.collective_rpc("mx_trace_stop")[0].items()}
+            workers = llm.collective_rpc("mx_trace_stop")
+            counts = {str(n): min(row.get(n, row.get(str(n), 0)) for row in workers) for n in (1, 2, 4)}
             print("REPLAY", counts)
     answers = [dict(text=r.outputs[0].text.strip(), tokens=list(r.outputs[0].token_ids)) for r in outputs]
     print("ANSWERS", [r["text"] for r in answers])
-    result = dict(source=args.source, graph=args.graph, audit=audit, answers=answers, replays=counts)
+    result = dict(
+        source=args.source,
+        graph=args.graph,
+        audit=audit,
+        other_ranks=audits[1:],
+        world=args.tp,
+        ep=args.ep,
+        answers=answers,
+        replays=counts,
+    )
     validate(result)
     if args.trace:
         trace = json.loads(llm.collective_rpc("online_load_report")[0])
@@ -213,8 +285,8 @@ def run(args):
         result["summary"] = summarize_trace(trace, audit["methods"].get("AscendOnlineLinearMethod", 0))
         print("SUMMARY", result["summary"])
     if args.verify_sources:
-        checked = llm.collective_rpc("verify_expert_sources", args=(args.model,))[0]
-        if checked != 40 * 256 * 2:
+        checked = llm.collective_rpc("verify_expert_sources", args=(args.model,))
+        if checked != [40 * 256 * 2 // (args.tp if args.ep else 1)] * args.tp:
             raise RuntimeError(f"Only checked {checked} projections")
         print("CHECKED", checked)
         result["verified_projections"] = checked
@@ -230,7 +302,11 @@ if __name__ == "__main__":
     parser.add_argument("--graph", action="store_true")
     parser.add_argument("--verify-sources", action="store_true")
     parser.add_argument("--trace", action="store_true")
+    parser.add_argument("--tp", type=int, choices=[1, 2, 4], default=1)
+    parser.add_argument("--ep", action="store_true")
     args = parser.parse_args()
+    if (args.ep and args.tp == 1) or (args.trace and args.tp != 1):
+        parser.error("EP needs multiple ranks and source traces require TP=1")
     if (args.verify_sources or args.trace) and args.source == "bf16":
         parser.error("--verify-sources and --trace need quantized experts")
     run(args)
