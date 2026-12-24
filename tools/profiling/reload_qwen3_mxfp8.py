@@ -9,6 +9,24 @@ from tools.profiling.mxfp8_audit import MxAudit, _digest
 
 
 class ReloadAudit(MxAudit):
+    def reject_bad_revision(self):
+        # Catch the expected rejection inside the worker so that retry can
+        # exercise the same process and the same captured graphs.
+        before = self._online_reload.generation
+        try:
+            self.finish_weight_update()
+        except ValueError as exc:
+            if (
+                "OQ_RELOAD" not in str(exc)
+                or self._weight_update_active
+                or False not in self._incomplete_weight_updates
+            ):
+                raise
+            if self._online_reload.generation != before:
+                raise RuntimeError("Failed update committed a new revision") from exc
+            return str(exc)
+        raise RuntimeError("Invalid revision was accepted")
+
     def snapshot_revision(self):
         import torch
         import torch_npu
@@ -36,7 +54,11 @@ class ReloadAudit(MxAudit):
         torch.npu.synchronize()
         return json.dumps(
             dict(
-                rows=rows, scales=scales, allocated=torch.npu.memory_allocated(), peak=torch.npu.max_memory_allocated()
+                rows=rows,
+                scales=scales,
+                allocated=torch.npu.memory_allocated(),
+                peak=torch.npu.max_memory_allocated(),
+                generation=self._online_reload.generation,
             )
         )
 
@@ -108,7 +130,7 @@ def snapshot(llm, tag):
     return data
 
 
-def send(llm, root, tag):
+def send(llm, root, tag, fault=None):
     import torch
     from transformers import AutoModelForCausalLM
     from vllm.distributed.weight_transfer.base import ModuleSource
@@ -119,9 +141,28 @@ def send(llm, root, tag):
         NPUIPCTrainerWeightTransferEngine,
     )
 
+    class Source(ModuleSource):
+        def iter_full(self):
+            for name, p in super().iter_full():
+                if name == "model.layers.0.self_attn.k_proj.weight":
+                    if fault == "missing":
+                        continue
+                    if fault == "duplicate":
+                        yield name, p
+                yield name, p
+
     class Client(LLMWeightSyncClient):
         chunks = 0
         tensors = 0
+        rejection = None
+
+        def finish_weight_update(self, weight_version=None):
+            if fault:
+                self.rejection = self.llm.collective_rpc("reject_bad_revision")[0]
+                if fault not in self.rejection:
+                    raise ValueError(self.rejection)
+            else:
+                super().finish_weight_update(weight_version)
 
         def update_weights(self, update_info):
             handles = {}
@@ -141,13 +182,16 @@ def send(llm, root, tag):
     engine = NPUIPCTrainerWeightTransferEngine.trainer_init(
         NPUIPCTrainerInitInfo(rank=0, packed=True, packed_buffer_size_bytes=1536 * 1024**2),
         client=client,
-        source=ModuleSource(trainer),
+        source=Source(trainer),
     )
     try:
         baseline = llm.collective_rpc("reset_update_peak")[0]
         start = perf_counter()
         engine.send_weights()
         seconds = perf_counter() - start
+        if fault:
+            print("REJECTED", fault, client.tensors, client.rejection, flush=True)
+            return dict(fault=fault, tensors=client.tensors, rejection=client.rejection)
         print("UPDATED", tag, client.chunks, client.tensors, seconds, flush=True)
         if client.tensors != 399:
             raise ValueError("Incomplete BF16 transfer")
@@ -183,9 +227,13 @@ def main(args):
         changed = [k for k, v in initial["rows"].items() if b["rows"][k] != v]
         if not any(k.endswith(".weight_scale") for k in changed) or b["outputs"] == initial["outputs"]:
             raise ValueError("B must change scales and outputs")
+        if args.faults:
+            initial["rejected"] = [send(llm, args.revision, "B", fault) for fault in ("missing", "duplicate")]
         for tag, src, ref in [("B", args.revision, b), ("A", args.model, initial)]:
             timing = send(llm, src, tag)
             hot = snapshot(llm, tag)
+            if hot["generation"] != len(rounds):
+                raise RuntimeError("Invalid committed generation")
             hot["update"] = timing
             check_match(ref, hot)
             rounds.append(hot)
@@ -198,6 +246,7 @@ if __name__ == "__main__":
     p.add_argument("model")
     p.add_argument("--revision")
     p.add_argument("--reference", type=Path)
+    p.add_argument("--faults", action="store_true")
     p.add_argument("--output", type=Path, required=True)
     args = p.parse_args()
     if bool(args.revision) != bool(args.reference):

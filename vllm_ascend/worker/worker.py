@@ -544,11 +544,52 @@ class NPUWorker(GPUWorker):
             for module in model.modules():
                 if isinstance(module, WeightReloadValidator):
                     module.validate_weight_reload()
+        guard = getattr(self, "_online_reload", None)
+        if guard is not None:
+            if is_draft or self._weight_update_active:
+                raise RuntimeError("OQ_RELOAD: expected a new full target update")
+            guard.begin(model)
         super()._start_weight_update(is_draft=is_draft)
 
+    def _discard_online_update(self) -> None:
+        # Close the same transport lifecycle that started this update.
+        # Do not publish a version or clear the upstream incomplete marker.
+        with set_current_vllm_config(self.vllm_config):
+            self._online_reload.discard_pending(self.get_model())
+            self.weight_transfer_engine.finish_weight_update()
+
+    def update_weights(self, update_info: dict | list[dict]) -> None:
+        if getattr(self, "_online_reload", None) is None or not self._weight_update_active:
+            return super().update_weights(update_info)
+        try:
+            super().update_weights(update_info)
+        except Exception:
+            # The base worker ended its session, but the engine still owns
+            # the layerwise metadata and any packed IPC buffer.
+            self._discard_online_update()
+            raise
+
     def finish_weight_update(self) -> None:
-        super().finish_weight_update()
-        self._refresh_after_weight_update()
+        guard = getattr(self, "_online_reload", None)
+        if guard is None or not self._weight_update_active:
+            super().finish_weight_update()
+            self._refresh_after_weight_update()
+            return
+        if reason := guard.incomplete():
+            try:
+                self._discard_online_update()
+            finally:
+                self._end_weight_update(refresh=False)
+            raise ValueError(f"OQ_RELOAD: {reason}; retry the full update before serving")
+        try:
+            super().finish_weight_update()
+            self._refresh_after_weight_update()
+            self.synchronize_device()
+            guard.check_layout(self.get_model())
+        except Exception:
+            self._incomplete_weight_updates.add(False)
+            raise
+        guard.generation += 1
 
     def shutdown(self) -> None:
         model = getattr(getattr(self, "model_runner", None), "model", None)
@@ -1042,6 +1083,8 @@ class NPUWorker(GPUWorker):
         self,
         scheduler_output: "SchedulerOutput",
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
+        if getattr(self, "_online_reload", None) is not None and self._incomplete_weight_updates:
+            raise RuntimeError("OQ_RELOAD: cannot serve until a full weight update succeeds")
         self.log_memory_stats()
         # enable msMonitor to monitor the performance of vllm-ascend
         if get_ascend_config().msmonitor_use_daemon:
@@ -1161,6 +1204,12 @@ class NPUWorker(GPUWorker):
                 self.device,
                 self.model_runner.get_model(),
             )
+            from vllm_ascend.quantization.configs.online_config import AscendOnlineQuantizationConfig
+            from vllm_ascend.quantization.online_reload import OnlineReload
+
+            if isinstance(self.vllm_config.quant_config, AscendOnlineQuantizationConfig):
+                self._online_reload = OnlineReload(self.model_runner.get_model(), self.vllm_config)
+                self.weight_transfer_engine.online_reload = self._online_reload
 
     def compile_or_warm_up_model(self) -> CompilationTimes:
         # Note: need to adapt for graph mode.

@@ -39,6 +39,7 @@ from vllm_ascend.distributed.weight_transfer.packed_tensor import (
     packed_broadcast_consumer,
     packed_broadcast_producer,
 )
+from vllm_ascend.quantization.online_reload import checkpoint_loader
 from vllm_ascend.utils import vllm_version_is
 
 if TYPE_CHECKING:
@@ -157,13 +158,14 @@ class HCCLWeightTransferEngine(NCCLWeightTransferEngine):
         # The worker is handed an explicit NPU device, so bind it before touching
         # any stream: the packed helpers resolve the ambient device.
         with torch.npu.device(self.device):
+            load = checkpoint_loader(self)
             metadata = zip(update_info.names, update_info.shapes, update_info.dtype_names)
             if params["packed"]:
                 packed_broadcast_consumer(
                     iterator=((name, (shape, getattr(torch, dtype))) for name, shape, dtype in metadata),
                     group=self.model_update_group,
                     src=0,
-                    post_unpack_func=self.model.load_weights,
+                    post_unpack_func=load,
                     buffer_size_bytes=params["packed_buffer_size_bytes"],
                     num_buffers=params["packed_num_buffers"],
                 )
@@ -171,7 +173,7 @@ class HCCLWeightTransferEngine(NCCLWeightTransferEngine):
                 for name, shape, dtype in metadata:
                     weight = torch.empty(shape, dtype=getattr(torch, dtype), device=self.device)
                     self.model_update_group.broadcast(weight, src=0, stream=torch.npu.current_stream())
-                    self.model.load_weights([(name, weight)])
+                    load([(name, weight)])
 
     def update_weights(self, update_info: dict[str, Any]) -> None:
         """Run the inherited wrapper on the worker's assigned NPU."""

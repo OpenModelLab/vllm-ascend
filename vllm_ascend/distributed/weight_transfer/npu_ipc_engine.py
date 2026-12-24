@@ -26,6 +26,7 @@ from vllm_ascend.distributed.weight_transfer.packed_tensor import (
     packed_npu_ipc_consumer,
     packed_npu_ipc_producer,
 )
+from vllm_ascend.quantization.online_reload import checkpoint_loader
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -215,7 +216,7 @@ class NPUIPCWeightTransferEngine(IPCWeightTransferEngine):
                 weight = rebuild_npu_tensor(*list_args)
                 weights.append((name, weight))
 
-        self.model.load_weights(weights)
+        checkpoint_loader(self)(weights)
 
 
 class NPUIPCTrainerWeightTransferEngine(IPCTrainerWeightTransferEngine):
