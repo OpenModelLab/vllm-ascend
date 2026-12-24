@@ -1,0 +1,156 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Audit Qwen3.5 BF16 to HiFloat8 TP2 and EP2 using independent full-K encoding."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+
+from tools.profiling.benchmark_hif8_graph import PROMPTS
+from tools.profiling.mxfp8_audit import MxAudit, _digest
+from tools.profiling.verify_qwen3_hif8 import SPEC
+from tools.profiling.verify_qwen3_int8 import check_generation
+from tools.profiling.verify_qwen35_mxfp8_moe import expert_ids, select_shard
+
+
+def check_source(root, mapping, i, layer, ids, name, proj):
+    import torch
+    import torch_npu
+    from safetensors import safe_open
+
+    cfg = layer.moe_config
+    key = f"model.language_model.layers.{i}.mlp.experts.{proj}"
+    path = (root / mapping[key]).resolve()
+    if path.parent != root.resolve():
+        raise ValueError("invalid checkpoint path")
+    weight = getattr(layer, name)
+    scale = getattr(layer, name + "_scale")
+    offset = getattr(layer, name + "_offset")
+    assert weight.is_contiguous() and weight.dtype == torch.uint8 and torch_npu.get_npu_format(weight) in (0, 2)
+    assert scale.dtype == torch.float32 and offset.dtype == torch.bfloat16 and offset.shape == scale.shape
+    assert not offset.count_nonzero().item()
+    with safe_open(path, framework="pt", device="cpu") as f:
+        w = f.get_tensor(key)
+        assert w.dtype == torch.bfloat16 and len(w) == 256
+        for j in range(0, len(ids), 8):
+            sl = slice(j, j + 8)
+            # For w2, use every K column when computing the scale even on a TP rank.
+            local = select_shard(w, ids[sl], proj, cfg.tp_rank, cfg.tp_size)
+            full = w[ids[sl]] if proj == "down_proj" and cfg.tp_size > 1 else local
+            lo, hi = torch.aminmax(full.float(), dim=-1)
+            expected = torch.maximum(-lo, hi).clamp_min(1e-12) / 16
+            q = torch_npu.npu_dtype_cast((local.float() / expected[..., None]).bfloat16().npu(), torch_npu.hifloat8)
+            torch.testing.assert_close(scale[sl].cpu(), expected, atol=0, rtol=0)
+            torch.testing.assert_close(weight[sl].transpose(1, 2).cpu(), q.cpu(), atol=0, rtol=0)
+    return dict(
+        shape=list(weight.shape),
+        scale_shape=list(scale.shape),
+        weight=_digest(weight),
+        scale=_digest(scale),
+        checked=len(ids),
+    )
+
+
+class ParallelAudit(MxAudit):
+    def inspect_parallel(self, source):
+        import torch
+        from vllm.distributed import get_tensor_model_parallel_rank
+
+        model = self.model_runner.model
+        rank = get_tensor_model_parallel_rank()
+        root = Path(source)
+        mapping = json.loads((root / "model.safetensors.index.json").read_text())["weight_map"]
+        self.ptrs = {}
+        rows = []
+        for i in range(40):
+            prefix = f"language_model.model.layers.{i}.mlp.experts.routed_experts"
+            layer = model.get_submodule(prefix)
+            cfg = layer.moe_config
+            ids = expert_ids(layer)
+            assert type(layer.quant_method).__name__ == "AscendOnlineHiF8MoEMethod"
+            row = dict(layer=i, ids=ids, tp=cfg.tp_rank, ep=cfg.ep_rank, use_ep=layer.use_ep)
+            for name, proj in (("w13_weight", "gate_up_proj"), ("w2_weight", "down_proj")):
+                row[name] = check_source(root, mapping, i, layer, ids, name, proj)
+                key = prefix + "." + name
+                self.ptrs[key] = (model.get_parameter(key).data_ptr(), model.get_parameter(key + "_scale").data_ptr())
+            rows.append(row)
+            if i % 5 == 4:
+                print("CHECKED", rank, i + 1, flush=True)
+        return json.dumps(
+            dict(
+                rank=rank,
+                rows=rows,
+                total=sum(p.nbytes for p in model.parameters()),
+                linear=sum(
+                    type(getattr(m, "quant_method", None)).__name__ == "AscendOnlineHiF8LinearMethod"
+                    for m in model.modules()
+                ),
+                graph_mode=str(self.vllm_config.compilation_config.cudagraph_mode),
+                captured=self.model_runner.cudagraph_manager.captured_token_counts(),
+                peak=torch.npu.max_memory_allocated(),
+            )
+        )
+
+    def stable_parallel(self):
+        model = self.model_runner.model
+        for key, pair in self.ptrs.items():
+            if (model.get_parameter(key).data_ptr(), model.get_parameter(key + "_scale").data_ptr()) != pair:
+                raise RuntimeError(f"changed storage at {key}")
+        return len(self.ptrs)
+
+
+def run(args):
+    from vllm import LLM, SamplingParams
+
+    llm = LLM(
+        model=str(args.root),
+        language_model_only=True,
+        dtype="bfloat16",
+        tensor_parallel_size=2,
+        enable_expert_parallel=args.ep,
+        seed=42,
+        load_format="ascend_online",
+        quantization_config=dict(linear=SPEC, moe=SPEC, ignore=["visual.*"]),
+        max_model_len=1024,
+        max_num_batched_tokens=2048,
+        max_num_seqs=4,
+        enable_prefix_caching=False,
+        kv_cache_memory_bytes=2 * 1024**3,
+        compilation_config={"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1, 2, 3, 4]},
+        worker_extension_cls="tools.profiling.verify_hif8_parallel.ParallelAudit",
+    )
+    try:
+        text = check_generation(llm)
+        print("GENERATED", text, flush=True)
+        audits = list(map(json.loads, llm.collective_rpc("inspect_parallel", args=(str(args.root),))))
+        print("AUDIT", [(r["rank"], r["linear"], r["total"], r["captured"]) for r in audits], flush=True)
+        params = SamplingParams(temperature=0, ignore_eos=True, max_tokens=32)
+        llm.collective_rpc("mx_trace_start")
+        tokens = []
+        for _ in range(2):
+            tokens.append([list(llm.generate([p], params, use_tqdm=False)[0].outputs[0].token_ids) for p in PROMPTS])
+        calls = llm.collective_rpc("mx_trace_stop")
+        stable = llm.collective_rpc("stable_parallel")
+        print("REPLAY", calls, stable, flush=True)
+        return dict(
+            cards=os.environ["ASCEND_RT_VISIBLE_DEVICES"],
+            ep=args.ep,
+            audits=audits,
+            text=text,
+            tokens=tokens,
+            calls=[{str(k): v for k, v in row.items()} for row in calls],
+            stable=stable,
+        )
+    finally:
+        llm.llm_engine.engine_core.shutdown(timeout=30)
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser()
+    p.add_argument("root", type=Path)
+    p.add_argument("output", type=Path)
+    p.add_argument("--ep", action="store_true")
+    args = p.parse_args()
+    result = run(args)
+    args.output.write_text(json.dumps(result, ensure_ascii=False))
+    print("PASS", args.output)
