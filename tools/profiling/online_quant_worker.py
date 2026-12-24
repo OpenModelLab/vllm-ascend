@@ -120,6 +120,7 @@ class LoadPeakWorker(NPUWorker):
     """Measure only DefaultModelLoader.load_model, before KV cache and warmup."""
 
     trace_sources = False
+    parallel_load = False
 
     def load_model(self):
         loader = default_loader.DefaultModelLoader
@@ -127,8 +128,9 @@ class LoadPeakWorker(NPUWorker):
         self.report = None
 
         def measure(instance, *args, **kwargs):
-            if self.report is not None or torch.npu.device_count() != 1:
-                raise RuntimeError("Expected one cold load on one visible NPU")
+            world = self.vllm_config.parallel_config.tensor_parallel_size if self.parallel_load else 1
+            if self.report is not None or torch.npu.device_count() != world:
+                raise RuntimeError("Expected one cold load with exactly one visible NPU per TP rank")
             observer = SourceTrace() if self.trace_sources else None
             with ExitStack() as stack:
                 if observer:
@@ -147,6 +149,8 @@ class LoadPeakWorker(NPUWorker):
                     "load_seconds": elapsed,
                     "loader": type(instance).__name__,
                 }
+                if self.parallel_load:
+                    self.report.update(rank=self.rank, device=torch.npu.current_device(), world=world)
                 if observer:
                     self.report.update(observer.finish())
             self.report["bf16"] = {name: p.nbytes for name, p in model.named_parameters() if p.dtype == torch.bfloat16}
@@ -178,4 +182,12 @@ class LoadPeakWorker(NPUWorker):
 
 
 class LayerwiseTraceWorker(LoadPeakWorker):
+    trace_sources = True
+
+
+class ParallelLoadWorker(LoadPeakWorker):
+    parallel_load = True
+
+
+class ParallelTraceWorker(ParallelLoadWorker):
     trace_sources = True
