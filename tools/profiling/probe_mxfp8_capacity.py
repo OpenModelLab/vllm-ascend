@@ -8,10 +8,15 @@ import os
 import re
 import subprocess
 import sys
+from contextlib import ExitStack
 from pathlib import Path
+
+from tools.profiling.diagnose_mxfp8_schedule import generate
 
 BUDGETS = {"dense": {"regular": 0.25, "limited": 0.125}, "moe": {"regular": 0.5, "limited": 0.30}}
 LENGTH = 32768
+GRAPH_SIZES = (1, 2, 4)
+GRAPH_MODE = "FULL_DECODE_ONLY"
 NO_BLOCKS = "ValueError: No available memory for the cache blocks."
 SHORT_CACHE = f"ValueError: To serve at least one request with the model's max seq len ({LENGTH}),"
 
@@ -21,11 +26,11 @@ def check_cards(cards):
         raise ValueError("Expose one or two distinct NPUs in ascending order")
 
 
-def service(kind, profile):
-    return dict(
+def service(kind, profile, graph=False):
+    config = dict(
         dtype="bfloat16",
         seed=42,
-        enforce_eager=True,
+        enforce_eager=not graph,
         enable_prefix_caching=False,
         language_model_only=kind == "moe",
         max_model_len=LENGTH,
@@ -33,6 +38,40 @@ def service(kind, profile):
         max_num_batched_tokens=2048,
         gpu_memory_utilization=BUDGETS[kind][profile],
         safetensors_load_strategy="lazy",
+    )
+    if graph:
+        config["compilation_config"] = dict(cudagraph_mode=GRAPH_MODE, cudagraph_capture_sizes=list(GRAPH_SIZES))
+    return config
+
+
+def graph_trial(llm, params, batch, prompt_length, fixed=False):
+    """Bound the replay counter to just one generation, excluding graph warmup."""
+    inputs = [[42 + i] * prompt_length for i in range(batch)]
+    prompts = [{"prompt_token_ids": ids} for ids in inputs]
+    details = {}
+
+    def finish(method, key):
+        details[key] = llm.collective_rpc(method)
+
+    with ExitStack() as stack:
+        if fixed:
+            llm.collective_rpc("start_batch_trace")
+            stack.callback(finish, "finish_batch_trace", "steps")
+        llm.collective_rpc("mx_trace_start")
+        stack.callback(finish, "mx_trace_stop", "calls")
+        results = generate(llm, prompts, params, fixed)
+    calls = details.pop("calls")
+    by_prompt = {tuple(r.prompt_token_ids): r for r in results}
+    if len(results) != batch or set(by_prompt) != set(map(tuple, inputs)):
+        raise ValueError("Unexpected graph request inputs")
+    results = [by_prompt[tuple(ids)] for ids in inputs]
+    return dict(
+        **details,
+        batch=batch,
+        prompt_length=prompt_length,
+        tokens=[list(r.outputs[0].token_ids) for r in results],
+        finish=[r.outputs[0].finish_reason for r in results],
+        replays=[{str(k): v for k, v in counts.items()} for counts in calls],
     )
 
 
@@ -49,7 +88,8 @@ def trial(args, cards):
         quantization_config=recipe if online else None,
         load_format="ascend_online" if online else "auto",
         worker_cls="tools.profiling.capacity_worker.CapacityWorker",
-        **service(args.kind, args.profile),
+        worker_extension_cls="tools.profiling.mxfp8_audit.MxAudit" if args.graph else "",
+        **service(args.kind, args.profile, args.graph),
     )
     try:
         prompt = llm.get_tokenizer().apply_chat_template(
@@ -68,7 +108,13 @@ def trial(args, cards):
         )
         if list(long.prompt_token_ids) != tokens:
             raise ValueError("Unexpected truncation of capacity request")
+        details = {}
+        if args.graph:
+            params = SamplingParams(temperature=0, max_tokens=4, ignore_eos=True, seed=42)
+            details["graph_trials"] = [graph_trial(llm, params, batch, 32, args.fixed_batch) for batch in GRAPH_SIZES]
+            details["graph_trials"].append(graph_trial(llm, params, 1, LENGTH - 4, args.fixed_batch))
         return dict(
+            **details,
             audits=[json.loads(x) for x in llm.collective_rpc("capacity_projections")],
             short_input=list(short.prompt_token_ids),
             short_tokens=list(short.outputs[0].token_ids),
@@ -127,7 +173,7 @@ def record(args, cards):
         mode=args.mode,
         cards=cards,
         profile=args.profile,
-        service=service(args.kind, args.profile),
+        service=service(args.kind, args.profile, args.graph),
         hashes=hashes,
         status=status,
         reason=reason,
@@ -135,6 +181,8 @@ def record(args, cards):
         plans=plans,
         output=output,
     )
+    if args.fixed_batch:
+        row["fixed_batch"] = True
     with (dst / "result.json").open("x") as out:
         json.dump(row, out, allow_nan=False)
     print(status, [p["kv_bytes"] for p in plans], flush=True)
@@ -147,8 +195,16 @@ if __name__ == "__main__":
     p.add_argument("mode", choices=("online", "offline"))
     p.add_argument("profile", choices=("regular", "limited"))
     p.add_argument("output", type=Path)
+    p.add_argument("--graph", action="store_true", help="Require actual ACL Graph replay during decode")
+    p.add_argument(
+        "--fixed-batch",
+        action="store_true",
+        help="Enqueue each graph probe as one batch and trace actual scheduling steps",
+    )
     p.add_argument("--child", action="store_true", help=argparse.SUPPRESS)
     args = p.parse_args()
+    if args.fixed_batch and not args.graph:
+        p.error("--fixed-batch requires --graph")
     cards = list(map(int, os.environ["ASCEND_RT_VISIBLE_DEVICES"].split(",")))
     check_cards(cards)
     if args.child:

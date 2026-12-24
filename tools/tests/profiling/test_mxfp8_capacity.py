@@ -5,7 +5,17 @@ import pytest
 
 from tools.profiling.compare_mxfp8_capacity import compare
 from tools.profiling.compare_parallel_load_memory import expected_shapes
-from tools.profiling.probe_mxfp8_capacity import NO_BLOCKS, SHORT_CACHE, check_cards, rejection, service
+from tools.profiling.probe_mxfp8_capacity import (
+    GRAPH_MODE,
+    GRAPH_SIZES,
+    LENGTH,
+    NO_BLOCKS,
+    SHORT_CACHE,
+    check_cards,
+    graph_trial,
+    rejection,
+    service,
+)
 
 GIB = 1 << 30
 SHORT = SHORT_CACHE + " (4.5 GiB KV cache is needed, which is larger than the available KV cache memory (2.0 GiB)."
@@ -203,4 +213,194 @@ def test_tp1_can_be_second_in_sorted_pair():
     for r in rows[::2]:
         r["cards"] = [5]
     with pytest.raises(ValueError, match="include"):
+        compare(rows)
+
+
+def graph_record(mode="online", tp=1, fail=False):
+    r = trial(mode, tp, fail)
+    r["service"] = service(r["kind"], r["profile"], True)
+    for p in r["plans"]:
+        p.update(eager=False, graph_mode=GRAPH_MODE)
+    if not fail:
+        out = r["output"]
+        for audit in out["audits"]:
+            audit["captured"] = list(GRAPH_SIZES)
+        out["graph_trials"] = [
+            dict(
+                batch=n,
+                prompt_length=length,
+                tokens=[[1, 2, 3, 4] for _ in range(n)],
+                finish=["length"] * n,
+                replays=[{str(n): 3} for _ in range(tp)],
+            )
+            for n, length in ((1, 32), (2, 32), (4, 32), (1, LENGTH - 4))
+        ]
+    return r
+
+
+def test_graph_two_card_minimum_and_csv_evidence():
+    rows = compare([graph_record(m, t, t == 1) for m in ("online", "offline") for t in (1, 2)])
+    assert len(rows) == 6
+    for r in rows:
+        assert r["minimum"] == 2 and r["graph_mode"] == GRAPH_MODE
+        for col in ("replay_b1", "replay_b2", "replay_b4", "replay_32k"):
+            assert r[col] == (3 if r["tp"] == 2 else None)
+
+
+@pytest.mark.parametrize(
+    "issue",
+    [
+        "plan",
+        "capture",
+        "zero",
+        "missing",
+        "wrong_size",
+        "length",
+        "tokens",
+        "finish",
+        "eager",
+        "order",
+        "duplicate",
+        "short",
+        "rank",
+        "different_ids",
+        "mode",
+        "config",
+    ],
+)
+def test_graph_evidence_cannot_be_inferred_from_capture(issue):
+    rows = [graph_record(m, t, t == 1) for m in ("online", "offline") for t in (1, 2)]
+    r = rows[1]
+    out = r["output"]
+    records = out["graph_trials"]
+    long = records[-1]
+    if issue == "plan":
+        rows[0]["plans"][0]["graph_mode"] = "NONE"
+    if issue == "capture":
+        out["audits"][1]["captured"] = [1, 2]
+    if issue == "zero":
+        long["replays"][1] = {"1": 0}
+    if issue == "missing":
+        del out["graph_trials"]
+    if issue == "wrong_size":
+        records[2]["replays"][1] = {"2": 3}
+    if issue == "length":
+        long["prompt_length"] -= 1
+    if issue == "tokens":
+        long["tokens"][0] = [1]
+    if issue == "finish":
+        long["finish"] = ["stop"]
+    if issue == "eager":
+        rows[0] = trial("online", 1, True)
+    if issue == "order":
+        records.reverse()
+    if issue == "duplicate":
+        records.append(long)
+    if issue == "short":
+        records[1]["replays"][0] = {"2": 2}
+    if issue == "rank":
+        long["replays"].pop()
+    if issue == "different_ids":
+        records[1]["tokens"][1][1] += 1
+    if issue == "mode":
+        r["plans"][1]["eager"] = True
+    if issue == "config":
+        r["service"]["compilation_config"]["cudagraph_capture_sizes"] = [1]
+    with pytest.raises(ValueError):
+        compare(rows)
+
+
+def test_trace_stops_even_if_generation_fails():
+    class Broken:
+        def __init__(self):
+            self.calls = []
+
+        def collective_rpc(self, method):
+            self.calls.append(method)
+
+        def generate(self, *args, **kwargs):
+            raise RuntimeError("generation failed")
+
+    llm = Broken()
+    with pytest.raises(RuntimeError, match="generation failed"):
+        graph_trial(llm, None, 2, 32)
+    assert llm.calls == ["mx_trace_start", "mx_trace_stop"]
+
+
+def test_eager_output_stays_compatible():
+    rows = [trial(m) for m in ("online", "offline")]
+    assert "replay_32k" not in compare(rows)[0]
+    rows[0]["output"]["graph_trials"] = []
+    with pytest.raises(ValueError, match="Eager"):
+        compare(rows)
+
+
+def fixed_record(mode):
+    r = graph_record(mode)
+    r["fixed_batch"] = True
+    for q in r["output"]["graph_trials"]:
+        b = q["batch"]
+        prefill = [[32] * b] if q["prompt_length"] == 32 else [[2048]] * 15 + [[2044]]
+        q["steps"] = [prefill + [[1] * b] * 3]
+    return r
+
+
+def test_partial_admission_is_visible_in_csv():
+    rows = [graph_record(m) for m in ("online", "offline")]
+    rows[0]["output"]["graph_trials"][1]["replays"] = [{"1": 1, "2": 2}]
+    off, on = compare(rows)
+    assert (off["replay_b2"], off["b2_as_b1"]) == (3, 0)
+    assert (on["replay_b2"], on["b2_as_b1"]) == (2, 1)
+
+
+def test_fixed_schedule_verified():
+    rows = compare([fixed_record(m) for m in ("online", "offline")])
+    assert all(r["fixed_batch"] and r["replay_b2"] == 3 and r["b2_as_b1"] == 0 for r in rows)
+
+
+@pytest.mark.parametrize(
+    "issue", ["policy", "decode", "split", "short", "missing", "partial", "extra", "larger", "zero", "boolean"]
+)
+def test_fixed_trace_corruption(issue):
+    rows = [fixed_record(m) for m in ("online", "offline")]
+    trials = rows[0]["output"]["graph_trials"]
+    q = trials[1]
+    if issue == "policy":
+        rows[1] = graph_record("offline")
+    if issue == "decode":
+        q["steps"][0][-1] = [1]
+    if issue == "split":
+        q["steps"][0][:1] = [[32], [1, 32]]
+    if issue == "short":
+        trials[-1]["steps"][0][15] = [2043]
+    if issue == "missing":
+        del q["steps"]
+    if issue == "partial":
+        q["replays"] = [{"1": 1, "2": 2}]
+    if issue == "extra":
+        q["replays"] = [{"2": 4}]
+    if issue == "larger":
+        q["replays"] = [{"4": 3}]
+    if issue == "zero":
+        q["replays"] = [{"1": 0, "2": 3}]
+    if issue == "boolean":
+        q["replays"] = [{"2": 2, "1": True}]
+    with pytest.raises(ValueError):
+        compare(rows)
+
+
+def test_staggered_completion_can_take_more_than_three_replays():
+    rows = [graph_record(m) for m in ("online", "offline")]
+    rows[0]["output"]["graph_trials"][1]["replays"] = [{"1": 3, "2": 1}]
+    rows[0]["output"]["graph_trials"][2]["replays"] = [{"1": 1, "4": 3}]
+    off, on = compare(rows)
+    assert off["actual_replays"] == 12 and off["full_batches"]
+    assert on["actual_replays"] == 14 and not on["full_batches"]
+
+
+@pytest.mark.parametrize("counts", [{"1": 6}, {"2": 4}, {"2": 2, "1": 3}, {"1": 1, "4": 2}])
+def test_impossible_or_absent_requested_replay(counts):
+    rows = [graph_record(m) for m in ("online", "offline")]
+    rows[0]["output"]["graph_trials"][1]["replays"] = [counts]
+    with pytest.raises(ValueError, match="replay"):
         compare(rows)

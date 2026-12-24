@@ -31,6 +31,8 @@ class CapacityWorker(ParallelLoadWorker):
             eager=self.model_config.enforce_eager,
             prefix_cache=self.cache_config.enable_prefix_caching,
         )
+        if not record["eager"]:
+            record["graph_mode"] = str(self.vllm_config.compilation_config.cudagraph_mode)
         path = Path(os.environ["OQ_CAPACITY_DIR"]) / f"rank{self.rank}.json"
         with path.open("x") as out:
             json.dump(record, out, allow_nan=False)
@@ -51,4 +53,8 @@ class CapacityWorker(ParallelLoadWorker):
                 projections[unit] = dict(
                     weight=_digest(w), scale=_digest(scale), weight_shape=list(w.shape), scale_shape=list(scale.shape)
                 )
-        return json.dumps(dict(rank=self.rank, projections=projections))
+        audit = dict(rank=self.rank, projections=projections)
+        if not self.model_config.enforce_eager:
+            manager = self.model_runner.cudagraph_manager
+            audit["captured"] = sorted(manager.captured_token_counts())
+        return json.dumps(audit)
