@@ -118,6 +118,20 @@ def train(args, rank, device):
     return trainer, {"A": shard_a, "B": shard_b}, stats
 
 
+def copy_reference(full, rows, staging):
+    """Own the CPU result before reusing the pinned transfer window."""
+    src = full[:rows]
+    if staging is None:
+        return src.cpu()
+    buf = staging[: src.numel()].view_as(src)
+    buf.copy_(src, non_blocking=True)
+    if src.device.type == "npu":
+        import torch
+
+        torch.npu.current_stream(src.device).synchronize()
+    return buf.clone()
+
+
 def cold_checkpoint(rank, module, device, args, root, stack):
     """Reconstruct B by rank order, independently of ModuleSource and DTensor.full_tensor."""
     import torch
@@ -127,6 +141,13 @@ def cold_checkpoint(rank, module, device, args, root, stack):
     n, _, _ = dimensions(args.qwen35_moe)
     shards = moe.local_shards if args.qwen35_moe else local_shards
     params = dict(module.named_parameters())
+    # Only rank zero exports an independent BF16 checkpoint. Reuse one
+    # pinned window rather than DMA into a growing set of pageable tensors.
+    staging = None
+    if rank == 0 and args.qwen35_moe:
+        staging = torch.empty(
+            max(p.numel() for p in params.values()), dtype=torch.bfloat16, device="cpu", pin_memory=True
+        )
     for name, x in shards(module, device).items():
         # The shared expert gate has one row. Pad zero-row ranks for this
         # independent reference gather and trim back to the checkpoint shape.
@@ -139,7 +160,7 @@ def cold_checkpoint(rank, module, device, args, root, stack):
         full = torch.empty((n * chunk, *x.shape[1:]), device=device, dtype=x.dtype)
         dist.all_gather_single(full, x.contiguous())
         if rank == 0:
-            weights[name] = full[:rows].cpu()
+            weights[name] = copy_reference(full, rows, staging)
         del full
 
     if rank == 0:
@@ -416,7 +437,10 @@ def worker(rank, args, port, ready):
             running.callback(model.close)
             report["training"] = stats
             root = args.temp / "B"
+            cold_start = perf_counter()
             cold_checkpoint(rank, model.model, device, args, root, stack)
+            report["reference_seconds"] = perf_counter() - cold_start
+            print("REFERENCE", rank, report["reference_seconds"], flush=True)
             if args.qwen35_moe:
                 if rank == 0:
                     report["rounds"].append(llm.snapshot("A", args.tp, args.eager))

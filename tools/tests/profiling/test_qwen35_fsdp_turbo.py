@@ -142,3 +142,16 @@ def test_control_rejects_unknown_calls_and_times_out():
     with pytest.raises(TimeoutError, match="collective_rpc"):
         remote.collective_rpc("reset_update_peak")
     remote.pipe.recv.assert_not_called()
+
+
+def test_reference_owns_trimmed_rows_after_staging_reuse():
+    torch = pytest.importorskip("torch")
+    from tools.profiling.verify_fsdp_turbo_reload import copy_reference
+
+    data = torch.arange(16, dtype=torch.bfloat16).view(4, 4)
+    window = torch.empty(16, dtype=torch.bfloat16)
+    first = copy_reference(data, 1, window)
+    second = copy_reference(data + 16, 4, window)
+    window.zero_()
+    assert torch.equal(first, data[:1])
+    assert torch.equal(second, data + 16)
