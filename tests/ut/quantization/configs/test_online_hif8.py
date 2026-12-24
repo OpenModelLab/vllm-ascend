@@ -72,6 +72,7 @@ class TestHiF8Preparation(TestBase):
         torch.testing.assert_close(layer.weight_scale, expected)
         torch.testing.assert_close(layer.weight, (w.float() / expected[:, None]).bfloat16().byte().T)
         self.assertTrue(layer.weight.is_contiguous())
+        self.assertEqual(layer.weight_offset.dtype, torch.bfloat16)
         self.assertEqual(layer.weight_offset.count_nonzero().item(), 0)
         with (
             patch.object(

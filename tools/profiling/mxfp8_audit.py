@@ -22,6 +22,23 @@ def _digest(tensor):
 
 
 class MxAudit:
+    def start_batch_trace(self):
+        self.batch_steps = []
+        original = self.model_runner.execute_model
+
+        def trace(scheduler_output, *args, **kwargs):
+            if scheduler_output.total_num_scheduled_tokens:
+                self.batch_steps.append(sorted(scheduler_output.num_scheduled_tokens.values()))
+            return original(scheduler_output, *args, **kwargs)
+
+        self.original_execute = original
+        self.model_runner.execute_model = trace
+
+    def finish_batch_trace(self):
+        self.model_runner.execute_model = self.original_execute
+        del self.original_execute
+        return self.batch_steps
+
     def mx_inspect(self):
         import torch
 
@@ -55,6 +72,13 @@ class MxAudit:
                 scale_dtype=str(scale.dtype) if scale is not None else None,
                 scale_shape=list(scale.shape) if scale is not None else None,
             )
+            if weight.dtype == torch.uint8 and scale is not None and scale.dtype == torch.float32:
+                offset = layer.weight_offset
+                rows[name].update(
+                    offset_dtype=str(offset.dtype),
+                    offset_size=offset.numel(),
+                    offset_nonzero=int(offset.count_nonzero()),
+                )
         return json.dumps(
             dict(
                 rows=rows,

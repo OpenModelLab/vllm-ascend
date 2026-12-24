@@ -52,6 +52,11 @@ def run(args):
                 )
                 assert r["dtype"] == "torch.uint8" and r["scale_dtype"] == "torch.float32"
                 assert r["scale_shape"] == [r["shape"][1]]
+                assert (
+                    r["offset_dtype"] == "torch.bfloat16"
+                    and r["offset_size"] == r["shape"][1]
+                    and r["offset_nonzero"] == 0
+                )
         if args.graph:
             assert audit["graph_mode"] == "FULL_DECODE_ONLY"
             llm.collective_rpc("mx_trace_start")
@@ -63,8 +68,24 @@ def run(args):
             "Write Python code to reverse a list.",
         ]
 
+        if args.fixed:
+            llm.collective_rpc("start_batch_trace")
+
         def generate():
-            return llm.generate(prompts, SamplingParams(temperature=0, ignore_eos=True, max_tokens=64), use_tqdm=False)
+            params = SamplingParams(temperature=0, ignore_eos=True, max_tokens=64)
+            if not args.fixed:
+                return llm.generate(prompts, params, use_tqdm=False)
+            # Hold this isolated test engine while all requests are enqueued.
+            core = llm.llm_engine.engine_core
+            core.call_utility("pause_scheduler", "keep", False)
+            try:
+                llm.enqueue(prompts, params, use_tqdm=False)
+            finally:
+                core.call_utility("resume_scheduler")
+            # enqueue returns internal IDs while RequestOutput exposes external ones.
+            outputs = {o.prompt: o for o in llm.wait_for_completion(use_tqdm=False)}
+            assert len(outputs) == len(prompts)
+            return [outputs[key] for key in prompts]
 
         tokens = [list(o.outputs[0].token_ids) for o in generate()]
         assert all(len(row) == 64 for row in tokens)
@@ -84,6 +105,12 @@ def run(args):
                     for left, right in zip(tokens, current, strict=True)
                 ]
             )
+        steps = llm.collective_rpc("finish_batch_trace")[0] if args.fixed else []
+        if args.fixed:
+            assert len(steps) == 6 * 64, (len(steps), [(i, s) for i, s in enumerate(steps) if s != [1] * 4][:24])
+            for start_step in range(0, len(steps), 64):
+                assert len(steps[start_step]) == 4 and min(steps[start_step]) > 1
+                assert steps[start_step + 1 : start_step + 64] == [[1] * 4] * 63
         # Isolate individual requests from dynamic per-tensor batch scaling.
         single = []
         for prompt in prompts:
@@ -100,6 +127,8 @@ def run(args):
         result = dict(
             online=args.online,
             graph=args.graph,
+            fixed=args.fixed,
+            steps=steps,
             init_s=start,
             median_tps=statistics.median(speeds),
             tps=speeds,
@@ -114,7 +143,7 @@ def run(args):
         )
         print(
             "AUDIT",
-            json.dumps({k: v for k, v in result.items() if k not in ("tokens", "repeats", "single", "audit")}),
+            json.dumps({k: v for k, v in result.items() if k not in ("tokens", "repeats", "single", "audit", "steps")}),
             flush=True,
         )
     finally:
@@ -128,5 +157,6 @@ if __name__ == "__main__":
     p.add_argument("model", type=Path)
     p.add_argument("output", type=Path)
     p.add_argument("--online", action="store_true")
+    p.add_argument("--fixed", action="store_true", help="Enqueue 4 requests before the first scheduler step")
     p.add_argument("--graph", action="store_true")
     run(p.parse_args())

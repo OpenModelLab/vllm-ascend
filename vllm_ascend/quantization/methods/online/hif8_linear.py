@@ -72,9 +72,11 @@ class AscendOnlineHiF8LinearMethod(OnlineLinearBase):
         weight = self.get_weight_for_quantization(layer)
         group = _k_group(layer, weight.shape[1], self.global_k)
         codes, scale = encode_linear(weight, layer.prefix, group)
+        # weight aliases layer.weight, whose dtype changes when codes are installed.
+        offset = torch.zeros_like(scale, dtype=weight.dtype)
         layer.weight.data = codes
         replace_parameter(layer, "weight_scale", scale)
-        replace_parameter(layer, "weight_offset", torch.zeros_like(scale, dtype=weight.dtype))
+        replace_parameter(layer, "weight_offset", offset)
         self.adapter.process_weights_after_loading(layer)
         layer._already_called_process_weights_after_loading = True
 

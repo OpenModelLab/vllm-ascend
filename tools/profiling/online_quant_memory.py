@@ -94,8 +94,11 @@ def validate(report: dict) -> None:
     expected = {f"model.layers.{i}.{key}": value for i in range(36) for key, value in PROJECTIONS.items()}
     if set(report["converted"]) != expected.keys():
         raise ValueError("Expected all 144 quantized projections")
-    if report["bf16"] != expected_bf16():
-        raise ValueError("Retained BF16 parameters differ from Qwen3-8B embeddings, head and norms")
+    retained = expected_bf16()
+    for name in report.get("hif8", []):
+        retained[name + ".weight_offset"] = 2 * sum(expected[name][1].values())
+    if report["bf16"] != retained:
+        raise ValueError("Retained BF16 parameters differ from expected Qwen3-8B parameters")
     if report["control"]:
         return
     units = report["units"]
