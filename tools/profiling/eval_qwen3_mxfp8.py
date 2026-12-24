@@ -45,7 +45,7 @@ def questions(data):
         )
 
 
-def score(llm, data):
+def score(llm, data, *, batch_size=16):
     from vllm import SamplingParams
 
     tokenizer = llm.get_tokenizer()
@@ -70,8 +70,8 @@ def score(llm, data):
         raise ValueError("Expected all 198 GPQA Diamond questions")
     scores = []
     prompt_hash = hashlib.sha256()
-    for start in range(0, len(prompts), 16):
-        for r in llm.generate(prompts[start : start + 16], params, use_tqdm=False):
+    for start in range(0, len(prompts), batch_size):
+        for r in llm.generate(prompts[start : start + batch_size], params, use_tqdm=False):
             prompt_hash.update(json.dumps(list(r.prompt_token_ids)).encode())
             row = r.outputs[0].logprobs[0]
             scores.append([row[x].logprob for x in ids])

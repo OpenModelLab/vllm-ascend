@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Independent, temporary ModelSlim-style HiFloat8 checkpoint for Qwen3.5 FP8."""
+"""Independent, temporary ModelSlim-style HiFloat8 checkpoint for Qwen3.5 BF16 or FP8."""
 
 import json
 import os
@@ -31,6 +31,34 @@ def convert(weight, scale):
     codes = torch_npu.npu_dtype_cast((values / target).bfloat16().npu(), torch_npu.hifloat8).cpu()
     assert codes.dtype == torch.uint8
     return codes, target, torch.zeros_like(target, dtype=torch.bfloat16)
+
+
+def transform_bf16(keys, read):
+    """Expand fused BF16 experts into the same serialized projection names as FP8."""
+    from tools.profiling.export_qwen35_mxfp8 import target
+
+    outputs = {}
+    for key in keys:
+        kind = target(key)
+        weight = read(key)
+        if kind is None:
+            outputs[key] = weight
+        elif kind == "linear":
+            for suffix, value in zip(("", "_scale", "_offset"), convert(weight, None), strict=True):
+                outputs[key + suffix] = value
+        else:
+            gate_up = key.endswith(".gate_up_proj")
+            if weight.shape != ((256, 1024, 2048) if gate_up else (256, 2048, 512)):
+                raise ValueError(f"Unexpected fused expert shape at {key}")
+            prefix = key.rsplit(".", 1)[0]
+            names = ("gate_proj", "up_proj") if gate_up else ("down_proj",)
+            for start in range(0, 256, 8):
+                block = weight[start : start + 8]
+                for name, part in zip(names, block.chunk(len(names), dim=1), strict=True):
+                    for suffix, values in zip(("", "_scale", "_offset"), convert(part, None), strict=True):
+                        for expert, value in enumerate(values, start):
+                            outputs[f"{prefix}.{expert}.{name}.weight{suffix}"] = value.clone()
+    return outputs
 
 
 def transform(keys, read):
@@ -72,7 +100,10 @@ def reference(src):
     assert torch.npu.device_count() == 1
     cfg = json.loads((src / "config.json").read_text())
     assert cfg["model_type"] == "qwen3_5_moe" and cfg["text_config"]["num_hidden_layers"] == 40
-    assert cfg.pop("quantization_config")["weight_block_size"] == [128, 128]
+    quantization = cfg.pop("quantization_config", None)
+    if quantization is not None and quantization.get("weight_block_size") != [128, 128]:
+        raise ValueError("Expected 128x128 block FP8 or BF16")
+    converter = transform if quantization is not None else transform_bf16
     assert not cfg["text_config"].get("quantization_config")
     idx = "model.safetensors.index.json"
     mapping = json.loads((src / idx).read_text())["weight_map"]
@@ -101,7 +132,7 @@ def reference(src):
         total = 0
         for i, keys in sorted(groups.items()):
             shard = f"model-{i + 2:05}-of-00041.safetensors"
-            tensors = transform(keys, read)
+            tensors = converter(keys, read)
             assert not set(tensors).intersection(out)
             out.update(dict.fromkeys(tensors, shard))
             for key, t in tensors.items():
