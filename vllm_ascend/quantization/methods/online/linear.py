@@ -56,9 +56,13 @@ class AscendOnlineLinearMethod(OnlineLinearBase):
     ) -> None:
         if params_dtype not in (torch.bfloat16, torch.float16) or self.requantization_source is not None:
             raise ValueError(f"{layer.prefix}: online MXFP8 requires a BF16 or FP16 checkpoint.")
-        # Each E8M0 pair represents two complete groups on the local K axis.
-        if input_size_per_partition % (2 * self.quant_method.group_size):
-            raise ValueError(f"{layer.prefix}: online MXFP8 requires local K divisible by 64.")
+        # Only a global tail may be partial. Independent K shards must never
+        # compute separate scales for two halves of the same MX group.
+        group_size = self.quant_method.group_size
+        if group_size != 32 or not 0 < input_size_per_partition <= input_size:
+            raise ValueError(f"{layer.prefix}: online MXFP8 requires group size 32 and a valid local K.")
+        if input_size_per_partition != input_size and input_size_per_partition % group_size:
+            raise ValueError(f"{layer.prefix}: sharded MXFP8 requires local K divisible by {group_size}.")
         super().create_weights(
             layer,
             input_size_per_partition,
@@ -78,6 +82,13 @@ class AscendOnlineLinearMethod(OnlineLinearBase):
         if weight.is_meta or weight.dtype not in (torch.bfloat16, torch.float16):
             raise ValueError(f"{layer.prefix}: expected a materialized floating-point weight.")
         qweight, scale = _mx_quantize(weight.contiguous(), self.quant_method.dynamic_mx_quant_scale_alg)
+        # CANN returns E8M0 pairs, including a spare byte for an odd group
+        # count. Let the existing offline layout code own the final padding.
+        groups = (weight.shape[-1] + self.quant_method.group_size - 1) // self.quant_method.group_size
+        if scale.shape != (weight.shape[0], groups + groups % 2):
+            raise ValueError(f"{layer.prefix}: unexpected MXFP8 scale shape {tuple(scale.shape)}.")
+        if groups % 2:
+            scale = scale[:, :groups]
         # Rebind instead of reusing the larger BF16 storage. Preserve loader attributes.
         layer.weight.data = qweight
         replace_parameter(layer, "weight_scale", scale)

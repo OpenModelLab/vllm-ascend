@@ -332,7 +332,9 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
             reshaped_scale = layer.weight_scale.data.reshape(n_dim, k_dim // 2, 2)
         target_scale = reshaped_scale.transpose(0, 1)
 
-        transposed_weight = padded_weight.transpose(0, 1).contiguous()
+        # QMM infers transpose flags from strides. A singleton K or a single
+        # scale pair can be contiguous even with the wrong transpose strides.
+        transposed_weight = padded_weight.transpose(0, 1).clone(memory_format=torch.contiguous_format)
         skip_weight_nz_conversion = getattr(layer, "skip_weight_nz_conversion", False)
         layer._mxfp8_gmm_nz_layout = (
             getattr(layer, "_single_group_gmm_nz", False)
@@ -352,7 +354,7 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
             fused_preprocess_managed = getattr(layer, "_fused_preprocess_managed", False)
             if not fused_preprocess_managed and not skip_weight_nz_conversion:
                 layer._mxfp8_weight_buf = maybe_trans_nz(layer._mxfp8_weight_buf, **mxfp8_nz().cast_kwargs())
-            layer._mxfp8_scale_buf = target_scale.contiguous()
+            layer._mxfp8_scale_buf = target_scale.clone(memory_format=torch.contiguous_format)
         else:
             # Subsequent calls (RL reload path): copy in place to keep data_ptr stable.
             if layer._mxfp8_gmm_nz_layout:
@@ -401,25 +403,22 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
             raise RuntimeError(err_msg)
 
         orig_shapes = layer._mxfp8_original_shapes
-        orig_scale_shape = orig_shapes["weight_scale"]
-
-        if getattr(layer, "_mxfp8_gmm_nz_layout", False):
-            restored_weight = torch_npu.npu_format_cast(layer.weight.data, 2, customize_dtype=torch.float8_e4m3fn)
-            target_weight = restored_weight.squeeze(0).transpose(0, 1).contiguous()
-            layer.weight.data = target_weight
-            target_scale = layer.weight_scale.data.squeeze(0).transpose(0, 1).reshape(orig_scale_shape).contiguous()
-            layer.weight_scale.data = target_scale
-            # Retain the transformed buffers captured by ACL graphs.
-            # process_weights_after_loading copies reloaded data into them.
+        scale = layer.weight_scale.data
+        gmm_nz = getattr(layer, "_mxfp8_gmm_nz_layout", False)
+        if gmm_nz:
+            weight = torch_npu.npu_format_cast(layer.weight.data, 2, customize_dtype=torch.float8_e4m3fn).squeeze(0)
+            scale = scale.squeeze(0)
             layer._mxfp8_gmm_nz_layout = False
         else:
-            target_weight = layer.weight.data.transpose(0, 1).contiguous()
-            layer.weight.data = layer.weight.data.transpose(0, 1)
-            layer.weight.data.copy_(target_weight)
+            weight = layer.weight.data
 
-            target_scale = layer.weight_scale.data.transpose(0, 1).reshape(orig_scale_shape).contiguous()
-            layer.weight_scale.data = layer.weight_scale.data.transpose(0, 1).reshape(orig_scale_shape)
-            layer.weight_scale.data.copy_(target_scale)
+        # Undo TP padding and discard the unused byte of an odd E8M0 pair.
+        # Preserve the ordinary loader's view to avoid a second weight copy.
+        start, _ = layer.mxfp8_tp_padding
+        weight = weight.narrow(0, start, orig_shapes["weight"][1]).transpose(0, 1)
+        layer.weight.data = weight.contiguous() if gmm_nz else weight
+        scale = scale.transpose(0, 1).flatten(1)[:, : orig_shapes["weight_scale"][1]]
+        layer.weight_scale.data = scale.contiguous()
 
         # Mark as not transformed (ready for weight loading)
         layer._mxfp8_transformed = False

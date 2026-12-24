@@ -49,15 +49,15 @@ class TestOnlineLinear(TestBase):
         layer = torch.nn.Module()
         layer.prefix = "model.qkv_proj"
         with self.assertRaisesRegex(ValueError, "local K"):
-            method.create_weights(layer, 96, [64], 96, 64, torch.bfloat16)
+            method.create_weights(layer, 80, [64], 160, 64, torch.bfloat16)
         with patch("vllm.model_executor.layers.quantization.online.fp8.initialize_online_processing") as wrap:
-            method.create_weights(layer, 128, [64, 32, 32], 128, 128, torch.bfloat16, weight_loader=MagicMock())
+            method.create_weights(layer, 96, [64, 32, 32], 192, 128, torch.bfloat16, weight_loader=MagicMock())
             wrap.assert_called_once_with(layer)
         self.assertTrue(layer.weight.is_meta)
-        self.assertEqual(layer.weight.shape, (128, 128))
-        layer.weight = torch.nn.Parameter(torch.ones(128, 128, dtype=torch.bfloat16), requires_grad=False)
-        quantized = torch.zeros(128, 128, dtype=torch.float8_e4m3fn)
-        scale = torch.zeros(128, 4, dtype=torch.uint8)
+        self.assertEqual(layer.weight.shape, (128, 96))
+        layer.weight = torch.nn.Parameter(torch.ones(128, 96, dtype=torch.bfloat16), requires_grad=False)
+        quantized = torch.zeros(128, 96, dtype=torch.float8_e4m3fn)
+        scale = torch.tensor([1, 2, 3, 255], dtype=torch.uint8).repeat(128, 1)
         with patch(
             "vllm_ascend.quantization.methods.online.linear._mx_quantize", return_value=(quantized, scale)
         ) as op:
@@ -67,7 +67,8 @@ class TestOnlineLinear(TestBase):
         scheme.return_value.process_weights_after_loading.assert_called_once_with(layer)
         self.assertEqual(layer.weight.data_ptr(), quantized.data_ptr())
         self.assertEqual(layer.weight_scale.dtype, torch.uint8)
+        torch.testing.assert_close(layer.weight_scale, scale[:, :3])
         self.assertFalse(layer.weight_scale.requires_grad)
-        x = torch.ones(1, 128, dtype=torch.bfloat16)
+        x = torch.ones(1, 96, dtype=torch.bfloat16)
         self.assertIs(method.apply(layer, x), scheme.return_value.apply.return_value)
         scheme.return_value.apply.assert_called_once_with(layer, x, None, 0)
