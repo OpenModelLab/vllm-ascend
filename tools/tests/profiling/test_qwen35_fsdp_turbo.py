@@ -224,3 +224,53 @@ def test_parallel_expert_layout(ep):
         validate_parallel(workers, ep)
     with pytest.raises(ValueError):
         validate_parallel(parallel_workers(ep), not ep)
+
+
+@pytest.mark.parametrize("name", ["w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"])
+def test_restore_projection_from_distinct_tp_and_ep_slices(name):
+    torch = pytest.importorskip("torch")
+    from tools.profiling.qwen35_fsdp_turbo import restore_projection
+
+    shape = (4, 6, 8, 2) if name.endswith("_scale") else (4, 6, 8)
+    x = torch.arange(math.prod(shape)).reshape(shape)
+    if name.startswith("w13_"):
+        shards = torch.cat([x[:, :, [0, 1, 4, 5]], x[:, :, [2, 3, 6, 7]]])
+    else:
+        shards = torch.cat([x[:, :3], x[:, 3:]])
+    assert torch.equal(restore_projection(shards, name), x)
+    ids = [2, 0, 3, 1]
+    assert torch.equal(restore_projection(x[ids], name, ids), x)
+    with pytest.raises(ValueError, match="ownership"):
+        restore_projection(x, name, [0, 0, 2, 3])
+
+
+def test_restored_digest_requires_both_projections_and_scales():
+    from tools.profiling.qwen35_fsdp_turbo import validate_full_experts
+
+    rows = {name: "a" * 64 for name in snapshot("A", 0)["ranks"][0]["rows"] if ".experts." in name}
+    assert len(rows) == 160
+    validate_full_experts(rows)
+    rows.pop(next(k for k in rows if k.endswith("w2_weight_scale")))
+    with pytest.raises(ValueError, match="incomplete"):
+        validate_full_experts(rows)
+
+
+def test_compare_single_rank_detects_wrong_gate_half_and_stale_scale():
+    from tools.profiling.qwen35_fsdp_turbo import compare_single_rank
+
+    def hashes(tag):
+        return {k: tag * 64 for k in snapshot(tag, 0)["ranks"][0]["rows"] if ".experts." in k}
+
+    single = dict(
+        tp=1, eager=True, rounds=[dict(ranks=[dict(rows=hashes("a"))])], cold=dict(ranks=[dict(rows=hashes("b"))])
+    )
+    dual = dict(tp=2, eager=True, rounds=[dict(full_experts=hashes("a"))], cold=dict(full_experts=hashes("b")))
+    compare_single_rank(single, dual)
+    for version, record, suffix in [("A", dual["rounds"][0], "w13_weight"), ("B", dual["cold"], "w2_weight_scale")]:
+        row = record["full_experts"]
+        k = next(k for k in row if k.endswith(suffix))
+        original = row[k]
+        row[k] = "0" * 64
+        with pytest.raises(ValueError, match=f"{version} differs"):
+            compare_single_rank(single, dual)
+        row[k] = original

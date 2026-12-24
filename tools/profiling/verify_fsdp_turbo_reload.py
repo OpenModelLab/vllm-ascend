@@ -19,7 +19,7 @@ from unittest.mock import patch
 
 from tools.profiling import qwen35_fsdp_turbo as moe
 from tools.profiling.stage_qwen3_revision import save_anonymous
-from tools.profiling.verify_hccl_reload import Rejected, build_rollout, capture, check_round
+from tools.profiling.verify_hccl_reload import Rejected, build_rollout, capture, check_round, full_experts
 
 COUNT = 399
 FULL_BYTES = 16381470720
@@ -318,6 +318,8 @@ def synchronize_live(args, rank, device, trainer, states, llm, report):
                 )
                 if tag == "A":
                     check_round(report["rounds"][0], result, version)
+                if args.qwen35_moe and args.tp == 2 and version == 2 * args.cycles:
+                    result["full_experts"] = full_experts(llm)
                 report["rounds"].append(result)
             dist.barrier()
     finally:
@@ -571,6 +573,10 @@ def validate(report):
             )
         ):
             raise ValueError("failed revision was not isolated")
+    if is_moe and tp == 2 and ("full_experts" in cold or "full_experts" in rounds[-1]):
+        for reference in (cold, rounds[-1]):
+            moe.validate_full_experts(reference.get("full_experts", {}))
+        moe.validate_change(rounds[-1]["full_experts"], cold["full_experts"])
     for a, b in zip(rounds[0]["ranks"], cold["ranks"], strict=True):
         if is_moe:
             moe.validate_change(a["rows"], b["rows"])

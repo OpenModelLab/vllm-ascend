@@ -100,6 +100,11 @@ class HcclAudit(ReloadAudit):
             blocked=True,
         )
 
+    def full_expert_hashes(self):
+        from tools.profiling.qwen35_fsdp_turbo import collect_full_experts
+
+        return collect_full_experts(self.get_model())
+
     def inspect_rank(self):
         import torch
         from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
@@ -121,6 +126,16 @@ class HcclAudit(ReloadAudit):
             active=self._weight_update_active,
         )
         return json.dumps(data)
+
+
+def full_experts(llm):
+    from tools.profiling.qwen35_fsdp_turbo import validate_full_experts
+
+    leader, peer = llm.collective_rpc("full_expert_hashes")
+    if peer:
+        raise ValueError("unexpected secondary expert digest")
+    validate_full_experts(leader)
+    return leader
 
 
 def capture(llm, tag, tp, eager=False):
@@ -431,6 +446,8 @@ def run(args):
     llm = build_rollout(args)
     try:
         initial = capture(llm, "A" if args.revision else "B", args.tp, args.eager)
+        if args.qwen35_moe and args.tp == 2:
+            initial["full_experts"] = full_experts(llm)
         report = dict(cards=cards, tp=args.tp, rounds=[initial], eager=args.eager, ep=args.ep)
         if args.revision:
             reference = json.loads(args.reference.read_text())

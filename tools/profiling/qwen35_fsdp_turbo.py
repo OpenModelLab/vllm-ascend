@@ -177,3 +177,110 @@ def validate_parallel(workers, ep):
         for name, row in workers[0]["experts"]["rows"].items():
             if sorted(row["ids"] + workers[1]["experts"]["rows"][name]["ids"]) != list(range(256)):
                 raise ValueError(f"missing or duplicate expert at {name}")
+
+
+def restore_projection(shards, projection, ep_ids=None):
+    """Reassemble postprocessed [E, K, N, ...] bytes in original expert order."""
+    import torch
+
+    if projection not in ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale"):
+        raise ValueError(projection)
+    if ep_ids is not None:
+        if sorted(ep_ids) != list(range(len(shards))):
+            raise ValueError("inconsistent expert ownership")
+        if ep_ids == sorted(ep_ids):
+            return shards
+        order = sorted(range(len(ep_ids)), key=ep_ids.__getitem__)
+        return shards.index_select(0, torch.tensor(order, dtype=torch.int32, device=shards.device))
+    left, right = shards.chunk(2, dim=0)
+    if projection.startswith("w2_"):
+        return torch.cat((left, right), dim=1)
+    # Each rank holds [gate_i, up_i]. Scales separate the final pair axis.
+    lgate, lup = left.chunk(2, dim=2)
+    rgate, rup = right.chunk(2, dim=2)
+    return torch.cat((lgate, rgate, lup, rup), dim=2)
+
+
+def collect_full_experts(model):
+    """Use the rollout group after timed steps, hashing one projection at a time."""
+    import torch
+    import torch.distributed as dist
+    import torch_npu
+    from vllm.distributed import get_tp_group
+
+    from tools.profiling.mxfp8_audit import _digest
+    from tools.profiling.verify_qwen35_mxfp8_moe import expert_ids
+
+    group = get_tp_group()
+    if group.world_size != 2:
+        raise ValueError("two rollout ranks required")
+
+    def gather(tensor):
+        joined = tensor.new_empty((2 * len(tensor), *tensor.shape[1:]))
+        dist.all_gather_single(joined, tensor.contiguous(), group=group.device_group)
+        return joined
+
+    result = {}
+    for i in range(40):
+        prefix = f"language_model.model.layers.{i}.mlp.experts.routed_experts"
+        layer = model.get_submodule(prefix)
+        ids = None
+        if layer.use_ep:
+            ids = (
+                gather(torch.tensor(expert_ids(layer), dtype=torch.int32, device=layer.w2_weight.device)).cpu().tolist()
+            )
+        for name in ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale"):
+            tensor = getattr(layer, name).detach()
+            if torch_npu.get_npu_format(tensor) not in (0, 2):
+                tensor = torch_npu.npu_format_cast(tensor, 2, customize_dtype=tensor.dtype)
+            shards = gather(tensor.contiguous().view(torch.uint8))
+            if group.rank_in_group == 0:
+                whole = restore_projection(shards, name, ids)
+                result[f"{prefix}.{name}"] = _digest(whole)
+                del whole
+            else:
+                torch.npu.current_stream().synchronize()
+            del shards
+    return result
+
+
+def validate_full_experts(rows):
+    from tools.profiling.eval_qwen35_mxfp8 import expected_shapes
+
+    keys = {name + suffix for name in expected_shapes() if ".experts." in name for suffix in ("", "_scale")}
+    if rows.keys() != keys or not all(len(v) == 64 and set(v) <= set("0123456789abcdef") for v in rows.values()):
+        raise ValueError("incomplete reconstructed expert digest")
+
+
+def compare_single_rank(reference, trial):
+    """Cross-check the restored A and independently loaded B against TP1."""
+    if reference["tp"] != 1 or trial["tp"] != 2 or reference["eager"] != trial["eager"]:
+        raise ValueError("expected matching execution modes for TP1 and TP2")
+    for key, snap, base in (
+        ("A", trial["rounds"][-1], reference["rounds"][0]),
+        ("B", trial["cold"], reference["cold"]),
+    ):
+        actual = snap["full_experts"]
+        validate_full_experts(actual)
+        expected = base["ranks"][0]["rows"]
+        bad = [name for name, v in actual.items() if expected.get(name) != v]
+        if bad:
+            raise ValueError(f"{key} differs from TP1 for {len(bad)} expert tensors: {bad[:2]}")
+
+
+if __name__ == "__main__":
+    import argparse
+    import json
+    from pathlib import Path
+
+    from tools.profiling.verify_fsdp_turbo_reload import validate
+
+    parser = argparse.ArgumentParser(description="Compare reconstructed Qwen3.5 MXFP8 expert projections against TP1")
+    parser.add_argument("single", type=Path)
+    parser.add_argument("parallel", type=Path)
+    options = parser.parse_args()
+    reference, trial = (json.loads(p.read_text()) for p in (options.single, options.parallel))
+    validate(reference)
+    validate(trial)
+    compare_single_rank(reference, trial)
+    print("PASS: all 160 expert weights and scales match TP1 in both A and B")
