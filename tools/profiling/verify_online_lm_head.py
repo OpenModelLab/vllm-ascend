@@ -261,6 +261,7 @@ def main():
     p.add_argument("output", type=Path)
     p.add_argument("--graph", action="store_true")
     p.add_argument("--tp", type=int, choices=(1, 2), default=1)
+    p.add_argument("--serial", action="store_true", help="Issue one prompt at a time for cross-host checks")
     args = p.parse_args()
     if args.tp == 2:
         cards = os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "").split(",")
@@ -287,7 +288,7 @@ def main():
     )
     try:
         llm.collective_rpc("start_head_audit", args=(args.graph,))
-        text = check_generation(llm)
+        text = check_generation(llm, serial=args.serial)
         ranks = list(
             map(json.loads, llm.collective_rpc("inspect_head", args=(str(args.model), args.scheme, args.graph)))
         )
@@ -295,6 +296,9 @@ def main():
             raise ValueError("unexpected number of workers")
         result = ranks[0] if args.tp == 1 else dict(cards=cards, ranks=ranks, checked=validate_gather(ranks))
         result["model"] = args.model.name
+        result["serial"] = args.serial
+        if args.serial and any(r["generation_rows"] != r["generation_calls"] for r in ranks):
+            raise ValueError("serial generation should project exactly one row per call")
         result["text"] = text
         print("AUDIT", result if args.tp == 1 else (args.scheme, args.graph, result["checked"]), flush=True)
     finally:

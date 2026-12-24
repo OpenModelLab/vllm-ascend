@@ -117,7 +117,7 @@ def run(model, expected):
     return dict(rows=rows, text=text)
 
 
-def check_generation(llm):
+def check_generation(llm, *, serial=False):
     from vllm import SamplingParams
 
     questions = [
@@ -131,7 +131,12 @@ def check_generation(llm):
         )
         for q in questions
     ]
-    outputs = llm.generate(prompts, SamplingParams(temperature=0, max_tokens=24), use_tqdm=False)
+    batches = [[prompt] for prompt in prompts] if serial else [prompts]
+    outputs = [
+        output
+        for batch in batches
+        for output in llm.generate(batch, SamplingParams(temperature=0, max_tokens=24), use_tqdm=False)
+    ]
     text = [o.outputs[0].text for o in outputs]
     assert all(s in t for s, t in zip(["Paris", "42", "北京"], text, strict=True)), text
     return text
