@@ -126,6 +126,11 @@ class _HiF8Activation:
     act_quant_mode: str
     dst_type_max: float
 
+    @property
+    def requires_exact_graph_tokens(self) -> bool:
+        # Padded rows participate in the same reduction as live tokens.
+        return self.act_quant_mode == "dynamic_pertensor"
+
     def _quantize_activation(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Quantize ``x`` to HiFloat8 according to the configured mode.
 

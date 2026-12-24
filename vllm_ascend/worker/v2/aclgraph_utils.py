@@ -116,8 +116,48 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         self.breakable_cg_runner: BreakableACLGraphWrapper | None = None
         self.model_runner = model_runner
         self.update_stream = self.model_runner.update_stream
+        # Check installed schemes once, including checkpoint-composed targets.
+        # The top-level quantization name may be "fp8" for an online model.
+        self._exact_graph_tokens = any(
+            getattr(
+                getattr(getattr(layer, "quant_method", None), "quant_method", None),
+                "requires_exact_graph_tokens",
+                False,
+            )
+            is True
+            for layer in model_runner.model.modules()
+        )
         expert_offload.prepare_graph_capture(self, super().needs_capture)
         self.recovery_replayed_graphs: set[BatchExecutionDescriptor] | None = None
+
+    def dispatch(
+        self,
+        num_reqs: int,
+        num_tokens: int,
+        uniform_token_count: int | None,
+        num_active_loras: int,
+        max_query_len: int | None = None,
+        num_ubatches: int = 1,
+    ) -> BatchExecutionDescriptor:
+        desc = super().dispatch(
+            num_reqs, num_tokens, uniform_token_count, num_active_loras, max_query_len, num_ubatches
+        )
+        if not self._exact_graph_tokens or desc.num_tokens == num_tokens or desc.cg_mode == CUDAGraphMode.NONE:
+            return desc
+        # Never include unused graph rows in dynamic per-tensor activation
+        # statistics. Keep replay for exact matches and use the upstream
+        # eager descriptor for this batch before DP synchronization.
+        logger.warning_once(
+            "HiFloat8 dynamic per-tensor quantization requires unpadded ACL Graphs. "
+            "Running unmatched batches eagerly. Capture the exact token counts for replay."
+        )
+        return BatchExecutionDescriptor(
+            cg_mode=CUDAGraphMode.NONE,
+            num_tokens=num_tokens,
+            num_reqs=num_reqs,
+            num_active_loras=desc.num_active_loras,
+            num_ubatches=num_ubatches,
+        )
 
     def run_pw_graph(self, model: nn.Module, model_inputs: dict[str, Any]) -> Any:
         try:

@@ -46,6 +46,22 @@ def _graph_config(pcp_size: int = 1) -> SimpleNamespace:
     )
 
 
+@pytest.mark.parametrize("dynamic,tokens,expected", [(True, 3, 3), (True, 4, 4), (False, 3, 4)])
+def test_dynamic_hif8_dispatch(dynamic, tokens, expected):
+    manager = aclgraph_utils.ModelAclGraphManager.__new__(aclgraph_utils.ModelAclGraphManager)
+    manager._exact_graph_tokens = dynamic
+    desc = cudagraph_utils.BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.FULL, num_tokens=4, num_reqs=4, num_active_loras=2
+    )
+    with patch.object(aclgraph_utils.ModelCudaGraphManager, "dispatch", return_value=desc):
+        result = manager.dispatch(tokens, tokens, 1, 2)
+    assert result.num_tokens == result.num_reqs == expected and result.num_active_loras == 2
+    if expected == 4:
+        assert result is desc
+    else:
+        assert result.cg_mode == CUDAGraphMode.NONE
+
+
 def _query_shape(query_len):
     return {"decode_query_lens": {query_len: 8}}
 
