@@ -2,7 +2,7 @@
 """Preflight local, indexed model source weights before layerwise conversion."""
 
 import json
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -56,7 +56,9 @@ def _check_keys(expected, actual, label):
         raise ValueError(f"{label}: missing {sorted(missing)[:3]}, unexpected {sorted(extra)[:3]}")
 
 
-def ordered_weights(root: Path, config) -> Iterator[tuple[str, torch.Tensor]]:
+def ordered_weights(
+    root: Path, config, *, prefetch: Callable[[list[str]], None] | None = None
+) -> Iterator[tuple[str, torch.Tensor]]:
     """Validate the entire manifest and all shard headers before the first yield.
 
     Each iteration owns its file handles and its manifest. No tensor cache is
@@ -119,5 +121,10 @@ def ordered_weights(root: Path, config) -> Iterator[tuple[str, torch.Tensor]]:
                 raise ValueError(
                     f"{name}: expected {'/'.join(types)} {expected}, got {view.get_dtype()} {view.get_shape()}"
                 )
+        if prefetch is not None:
+            # All ranks must derive the same file order, even when the JSON
+            # index is shuffled. Read ahead only into the host page cache.
+            files = dict.fromkeys(owners[name] for name in shapes)
+            prefetch([str(paths[file]) for file in files])
         for name in shapes:
             yield name, handles[owners[name]].get_tensor(name)

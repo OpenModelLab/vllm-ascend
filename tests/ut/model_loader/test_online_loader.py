@@ -3,6 +3,7 @@ import json
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 from safetensors.torch import save_file
@@ -126,6 +127,42 @@ class TestOnlineLoader(TestBase):
         shapes = qwen3_shapes(self.config)
         self.assertNotIn("model.layers.0.self_attn.q_norm.weight", shapes)
         self.assertEqual(shapes["model.layers.0.self_attn.k_proj.weight"], (4, 8))
+
+    @patch("vllm.model_executor.model_loader.weight_utils._prefetch_all_checkpoints")
+    def test_prefetch_follows_preflight_and_preserves_delivery(self, prefetch):
+        from vllm.config.load import LoadConfig
+        from vllm.model_executor.model_loader import get_model_loader
+
+        cfg = SimpleNamespace(model=str(self.root), hf_text_config=self.config, quantization="online")
+        for strategy in (None, "lazy", "prefetch"):
+            loader = get_model_loader(
+                LoadConfig(
+                    load_format="ascend_online",
+                    safetensors_load_strategy=strategy,
+                    safetensors_prefetch_num_threads=2,
+                    safetensors_prefetch_block_size=65536,
+                )
+            )
+            stream = loader.get_all_weights(cfg, SimpleNamespace())
+            prefetch.assert_not_called()
+            first = next(stream)
+            if strategy == "prefetch":
+                files = list(dict.fromkeys(str(self.root / self.mapping[k]) for k in self.shapes))
+                prefetch.assert_called_once_with(files, num_prefetch_threads=2, block_size=65536)
+            else:
+                prefetch.assert_not_called()
+            rows = [first, *stream]
+            self.assertEqual([k for k, _ in rows], list(self.shapes))
+            for name, tensor in rows:
+                self.assertTrue(torch.equal(tensor, self.data[name]))
+            self.assertEqual(prefetch.call_count, int(strategy == "prefetch"))
+
+        prefetch.reset_mock()
+        self.data[next(reversed(self.shapes))] = torch.zeros(3)
+        self.write()
+        with self.assertRaisesRegex(ValueError, "expected"):
+            next(loader.get_all_weights(cfg, SimpleNamespace()))
+        prefetch.assert_not_called()
 
     def test_registered_loader_and_modes(self):
         from vllm.config.load import LoadConfig

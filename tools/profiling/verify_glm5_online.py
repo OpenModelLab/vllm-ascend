@@ -86,6 +86,8 @@ def run(args):
         language_model_only=True,
         quantization_config=dict(linear=SPEC, moe=SPEC, ignore=["*.self_attn.*", "visual.*", "*.visual.*"]),
         load_format="ascend_online",
+        safetensors_load_strategy="prefetch" if args.prefetch else None,
+        safetensors_prefetch_num_threads=2,
         dtype="bfloat16",
         tensor_parallel_size=len(cards),
         enable_expert_parallel=True,
@@ -128,6 +130,7 @@ if __name__ == "__main__":
     p.add_argument("model", type=Path)
     p.add_argument("output", type=Path)
     p.add_argument("--controls", action="store_true", help="Repeat arithmetic with explicit tasks and different sums")
+    p.add_argument("--prefetch", action="store_true", help="Use two host page-cache prefetch threads per rank")
     args = p.parse_args()
     report = run(args)
     with args.output.open("x") as f:
