@@ -70,7 +70,7 @@ def check_rank(r, rank, ordered):
             raise ValueError(f"Bad layout or digest for {key}")
 
 
-def validate(record, mode):
+def validate(record, mode, *, benchmark=None):
     ordered = mode == "ordered"
     cards = record["cards"]
     if (
@@ -103,6 +103,12 @@ def validate(record, mode):
             load_format="ascend_online",
             quantization_config=dict(linear="mxfp8", moe="mxfp8", ignore=["*.self_attn.*", "visual.*", "*.visual.*"]),
         )
+    if benchmark is not None:
+        if benchmark not in ("eager", "graph"):
+            raise ValueError("Invalid benchmark execution mode")
+        config.update(enforce_eager=benchmark == "eager", max_num_seqs=8, disable_log_stats=False)
+        if benchmark == "graph":
+            config["compilation_config"] = dict(cudagraph_mode="FULL_DECODE_ONLY", cudagraph_capture_sizes=[1, 2, 4, 8])
     if record["config"] != config:
         raise ValueError("Service configuration mismatch")
     if set(record["hashes"]) != {
@@ -118,9 +124,9 @@ def validate(record, mode):
     validate_answers(record)
 
 
-def compare(default, ordered, reference):
-    validate(default, "default")
-    validate(ordered, "ordered")
+def compare(default, ordered, reference, *, benchmark=None):
+    validate(default, "default", benchmark=benchmark)
+    validate(ordered, "ordered", benchmark=benchmark)
     if default["hashes"] != ordered["hashes"] or reference["pairs"] != 36467 or len(reference["ranks"]) != 4:
         raise ValueError("Missing reference or mismatched checkpoints")
     for name in ("config.json", "model.safetensors.index.json"):

@@ -49,9 +49,7 @@ class GlmBlockAudit:
         return json.dumps(report)
 
 
-def run(model, mode, *, startup=False, batch_audit=False):
-    from vllm import LLM
-
+def setup(model, mode):
     cards = list(map(int, os.environ["ASCEND_RT_VISIBLE_DEVICES"].split(",")))
     if len(cards) != 4 or cards != sorted(set(cards)) or cards[0] < 0:
         raise ValueError("Expected four distinct Ascend devices")
@@ -88,6 +86,13 @@ def run(model, mode, *, startup=False, batch_audit=False):
         safetensors_load_strategy="lazy",
         **options,
     )
+    return cards, hashes, config
+
+
+def run(model, mode, *, startup=False, batch_audit=False):
+    from vllm import LLM
+
+    cards, hashes, config = setup(model, mode)
     workers = (
         {}
         if startup or batch_audit

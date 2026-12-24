@@ -358,6 +358,46 @@ temporary links to the source shards and leave the checkpoint untouched.
 python -m tools.profiling.verify_fp8_manifest /models/GLM-5.3-Flash manifest.json
 ```
 
+For decode-only ACL Graphs, use the same four-card configuration and replace
+`enforce_eager=True` and `max_num_seqs=2` in the example with
+`**graph_options`. Define these options before constructing `LLM`. Prefill
+stays in Eager mode.
+
+```python
+graph_options = {
+    "enforce_eager": False,
+    "max_num_seqs": 8,
+    "compilation_config": {
+        "cudagraph_mode": "FULL_DECODE_ONLY",
+        "cudagraph_capture_sizes": [1, 2, 4, 8],
+    },
+}
+```
+
+To compare the default and ordered loaders, run the probes sequentially in
+the repository root with fresh output filenames. The first command builds
+an independent reference using one idle NPU. Replace the device IDs and
+model path as needed.
+
+```bash
+export VLLM_USE_V2_MODEL_RUNNER=1 VLLM_WORKER_MULTIPROC_METHOD=spawn
+export HCCL_OP_EXPANSION_MODE=AIV
+src=/models/GLM-5.3-Flash
+ASCEND_RT_VISIBLE_DEVICES=0 python -m tools.profiling.reference_glm5_block_fp8 "$src" reference.json
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
+python -m tools.profiling.probe_glm5_graph "$src" default default.json
+python -m tools.profiling.probe_glm5_graph "$src" ordered ordered.json
+python -m tools.profiling.compare_glm5_graph default.json ordered.json reference.json > graph.csv
+```
+
+The checker verifies all four ranks, including the actual decode replays
+in a separate 16-token probe. The timing runs use 128 input and 128 output
+tokens per request and exclude two warmup batches. Inspect `matching_samples`
+and `distinct_outputs` alongside `ratio_pct`, which compares throughput with
+the default loader for this same FP8 source. To collect an Eager control,
+repeat both probes with `--eager` and new filenames, then compare those
+files with `--execution eager`.
+
 ### Convert Qwen3.5 block FP8 directly to HiF8
 
 The same recipe works with the BF16 Qwen3.5-35B-A3B source. This example

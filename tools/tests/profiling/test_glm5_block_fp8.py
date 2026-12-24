@@ -3,12 +3,15 @@
 
 import copy
 import json
+from types import SimpleNamespace
 
 import pytest
 import torch
 
 from tools.profiling import compare_glm5_block_fp8 as audit
+from tools.profiling.compare_glm5_graph import analyze
 from tools.profiling.eval_glm5_arithmetic import ARITHMETIC, problems
+from tools.profiling.probe_glm5_graph import GlmGraphAudit
 from tools.profiling.reference_block_fp8_parallel import shard
 
 
@@ -170,3 +173,95 @@ def test_timing():
     assert audit.cache("4096 8192\n" * 62) == 0.5
     with pytest.raises(ValueError):
         audit.cache("4096 8192\n" * 61)
+
+
+def extend_benchmark(record, graph):
+    record["config"].update(enforce_eager=not graph, disable_log_stats=False, max_num_seqs=8)
+    record["trials"] = []
+    record["bench"] = {}
+    if graph:
+        record["config"]["compilation_config"] = dict(
+            cudagraph_mode="FULL_DECODE_ONLY", cudagraph_capture_sizes=[1, 2, 4, 8]
+        )
+        for r in record["ranks"]:
+            r["captured"] = [1, 2, 4, 8]
+    for key in ("before", "after"):
+        record[key] = [dict(rank=i, count=498, peak=200) for i in range(4)]
+    for batch in (1, 2, 4, 8):
+        if graph:
+            record["trials"].append(
+                dict(
+                    batch=batch,
+                    prompt_length=128,
+                    steps=[[[128] * batch] + [[1] * batch] * 15 for _ in range(4)],
+                    replays=[{str(batch): 15} for _ in range(4)],
+                    finish=["length"] * batch,
+                    tokens=[[42] * 16] * batch,
+                )
+            )
+        record["bench"][str(batch)] = dict(
+            inputs=[[i] * 128 for i in range(batch)],
+            samples=[
+                dict(seconds=t, ttft=[100] * batch, tpot=[8] * batch, digest="a" * 64)
+                for t in (10, 11, 1, 1, 1, 2, 3, 3, 3)
+            ],
+        )
+
+
+@pytest.mark.parametrize("graph", [True, False])
+def test_glm_benchmark_excludes_warmup(trials, graph):
+    a, b, ref = trials
+    for rec in (a, b):
+        extend_benchmark(rec, graph)
+    b["bench"]["8"]["samples"][4]["digest"] = "b" * 64
+    b["bench"]["8"]["samples"][8]["ttft"] = [200] * 8
+    rows = analyze(a, b, ref, "graph" if graph else "eager")
+    row = rows[-1]
+    assert len(rows) == 8 and row["median_tps"] == 512 and row["ratio_pct"] == 100
+    assert row["ttft_ms"] == 100 and row["ttft_p95_ms"] == 200
+    assert row["matching_samples"] == 8 and row["distinct_outputs"] == 2
+    assert row["replays_per_rank"] == (15 if graph else 0)
+
+
+@pytest.mark.parametrize(
+    "path,value",
+    [
+        (("cards", 3), 4),
+        (("after", 2, "count"), 497),
+        (("ranks", 3, "captured"), [1, 2, 4]),
+        (("trials", 0, "replays", 3), {"1": 14}),
+        (("trials", 1, "steps", 1, 2), [1]),
+        (("trials", 2, "finish", 0), "stop"),
+        (("bench", "4", "inputs", 2, 0), 100),
+        (("bench", "1", "samples", 1, "ttft"), []),
+        (("bench", "2", "samples", 0, "digest"), "x" * 64),
+        (("bench", "8", "samples", 5, "seconds"), float("inf")),
+        (("config", "enforce_eager"), True),
+    ],
+)
+def test_reject_glm_graph_mismatch(trials, path, value):
+    a, b, ref = trials
+    for rec in (a, b):
+        extend_benchmark(rec, True)
+    target = b
+    for element in path[:-1]:
+        target = target[element]
+    target[path[-1]] = value
+    with pytest.raises(ValueError):
+        analyze(a, b, ref)
+
+
+def test_glm_address_check_rejects_replacement(monkeypatch):
+    worker = GlmGraphAudit()
+    worker.rank = 0
+    model = torch.nn.Linear(4, 4, bias=False)
+    worker.model_runner = SimpleNamespace(model=model)
+    npu = SimpleNamespace(synchronize=lambda: None, max_memory_allocated=lambda: 64)
+    monkeypatch.setattr(torch, "npu", npu, raising=False)
+    worker.glm_addresses(["weight"])
+    with torch.no_grad():
+        model.weight.add_(1)
+    assert worker.glm_addresses()["count"] == 1
+    model.weight = torch.nn.Parameter(model.weight.detach().clone())
+    with pytest.raises(RuntimeError, match="parameter moved"):
+        worker.glm_addresses()
