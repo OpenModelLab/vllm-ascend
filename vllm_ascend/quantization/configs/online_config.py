@@ -32,6 +32,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 
+from vllm_ascend.quantization.methods.online.hif8_linear import AscendOnlineHiF8LinearMethod
 from vllm_ascend.quantization.methods.online.int8 import AscendOnlineInt8LinearMethod
 from vllm_ascend.quantization.methods.online.int8_moe import AscendOnlineInt8MoEMethod
 from vllm_ascend.quantization.methods.online.linear import AscendOnlineLinearMethod
@@ -55,14 +56,39 @@ class AscendOnlineQuantizationConfig(OnlineQuantizationConfig):
             for name in ("hif8_per_channel_static", "hif8_per_tensor_dynamic")
             if name in QUANT_KEY_NAMES
         }
-        for spec in (args.linear, args.moe, args.lm_head, args.draft_lm_head, *(args.targets or {}).values()):
-            if isinstance(spec, QuantSpec) and (spec.weight in hif8_keys or spec.activation in hif8_keys):
-                raise ValueError("OQ_CAPABILITY: HiF8 online execution requires a validated Ascend W8A8_HIF8 scheme")
+        for kind, spec in (
+            ("linear", args.linear),
+            ("moe", args.moe),
+            ("lm_head", args.lm_head),
+            ("draft_lm_head", args.draft_lm_head),
+            *(("target", t) for t in (args.targets or {}).values()),
+        ):
+            if not isinstance(spec, QuantSpec) or not (spec.weight in hif8_keys or spec.activation in hif8_keys):
+                continue
+            if (
+                kind not in ("linear", "target")
+                or spec.hadamard_size is not None
+                or spec.weight is None
+                or spec.weight != QUANT_KEY_NAMES.get("hif8_per_channel_static")
+                or spec.activation is None
+                or spec.activation != AscendOnlineHiF8LinearMethod.activation_quant_key
+            ):
+                raise ValueError(
+                    "OQ_CAPABILITY: HiF8 requires Linear with static channel weights and dynamic tensor activations"
+                )
         super().__init__(args)
 
     def _get_method_cls(
         self, spec: QuantSpec | None, table: dict[QuantKey, type], layer_cls: type[torch.nn.Module]
     ) -> type | None:
+        if (
+            spec is not None
+            and spec.weight is not None
+            and spec.weight == QUANT_KEY_NAMES.get("hif8_per_channel_static")
+        ):
+            if not issubclass(layer_cls, LinearBase) or issubclass(layer_cls, (ParallelLMHead, RoutedExperts)):
+                raise ValueError("OQ_CAPABILITY: HiF8 targets must be Linear projections")
+            return AscendOnlineHiF8LinearMethod
         if (
             spec is not None
             and spec.weight == kInt8StaticChannelSym
@@ -129,6 +155,8 @@ class BlockFp8OnlineConfig(AscendOnlineQuantizationConfig):
         _, key, pattern, _, method = resolved
         if issubclass(layer_cls, ParallelLMHead):
             raise NotImplementedError(f"{prefix}: block FP8 requires an explicitly excluded floating-point lm_head")
+        if method is AscendOnlineHiF8LinearMethod:
+            raise ValueError(f"OQ_CAPABILITY: {prefix} block FP8 to HiF8 requires direct source conversion")
         if method not in (AscendOnlineLinearMethod, AscendOnlineFusedMoEMethod):
             raise NotImplementedError(f"{prefix}: block FP8 supports only MXFP8 repacking")
         # Upstream otherwise sets a requantization source and constructs

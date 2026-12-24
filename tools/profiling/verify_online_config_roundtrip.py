@@ -16,6 +16,7 @@ from vllm.model_executor.model_loader.weight_utils import get_quant_config
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 
 from vllm_ascend.quantization.configs.online_config import AscendOnlineQuantizationConfig
+from vllm_ascend.quantization.methods.online.hif8_linear import AscendOnlineHiF8LinearMethod
 from vllm_ascend.quantization.methods.online.int8 import AscendOnlineInt8LinearMethod
 from vllm_ascend.quantization.methods.online.int8_moe import AscendOnlineInt8MoEMethod
 from vllm_ascend.quantization.methods.online.linear import AscendOnlineLinearMethod
@@ -52,10 +53,12 @@ CASES = [
         {QKV: AscendOnlineInt8LinearMethod},
     ),
     ("unmatched", dict(targets={"*.missing": "mxfp8"}), {}),
-    ("hif8_linear", dict(linear=HIF8), "OQ_CAPABILITY"),
+    ("hif8_linear", dict(linear=HIF8), {QKV: AscendOnlineHiF8LinearMethod, OUT_PROJ: AscendOnlineHiF8LinearMethod}),
     ("hif8_experts", dict(moe=HIF8), "OQ_CAPABILITY"),
     ("hif8_head", dict(lm_head=HIF8), "OQ_CAPABILITY"),
-    ("hif8_target", dict(targets={"*.o_proj": HIF8}), "OQ_CAPABILITY"),
+    ("hif8_target", dict(targets={"*.o_proj": HIF8}), {OUT_PROJ: AscendOnlineHiF8LinearMethod}),
+    ("hif8_moe_target", dict(targets={"*.experts": HIF8}), "OQ_CAPABILITY"),
+    ("hif8_head_target", dict(targets={"lm_head": HIF8}), "OQ_CAPABILITY"),
     ("hif8_weight_only", dict(linear=HIF8["weight"]), "OQ_CAPABILITY"),
     ("hif8_act_only", dict(linear=dict(weight="mxfp8", activation=HIF8["activation"])), "OQ_CAPABILITY"),
     ("hif8_from_fp8", dict(linear=HIF8), "OQ_CAPABILITY"),

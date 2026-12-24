@@ -11,7 +11,12 @@ def _digest(tensor):
 
     data = tensor.detach()
     if torch_npu.get_npu_format(data) not in (0, 2):
-        data = torch_npu.npu_format_cast(data, 2)
+        # A5 HiFloat8 matmul uses a transposed view of an NZ allocation.
+        # Restore the storage orientation for the cast, then hash the logical view.
+        if data.ndim == 2 and not data.is_contiguous() and data.T.is_contiguous():
+            data = torch_npu.npu_format_cast(data.T, 2).T
+        else:
+            data = torch_npu.npu_format_cast(data, 2)
     raw = data.contiguous().view(torch.uint8).cpu()
     return hashlib.sha256(raw.numpy()).hexdigest()
 

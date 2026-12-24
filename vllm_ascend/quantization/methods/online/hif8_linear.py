@@ -1,0 +1,82 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Online floating-point Linear using the same HiFloat8 scheme as ModelSlim."""
+
+import torch
+from vllm.config.quantization import QUANT_KEY_NAMES
+from vllm.model_executor.layers.linear import register_weight_loader_v2_supported_method
+from vllm.model_executor.layers.quantization.online.fp8 import OnlineLinearBase
+from vllm.model_executor.utils import is_weights_pre_processed, replace_parameter
+
+from vllm_ascend.quantization.method_adapters import AscendLinearMethod
+from vllm_ascend.quantization.methods.online.hif8 import _cast_hif8
+from vllm_ascend.quantization.methods.online.int8 import _k_group, reduced_row_maxima
+from vllm_ascend.quantization.methods.w8a8.w8a8_hif8 import AscendW8A8HIF8LinearMethod
+
+
+@torch.no_grad()
+def encode_linear(weight, prefix, group=None):
+    # Maxima are reduced once per matrix. Avoid synchronizing for every band.
+    maxima = reduced_row_maxima(weight, f"HiF8/{weight.dtype}/{prefix}", group, allow_fp16=True)
+    scale = maxima.clamp_min_(1e-12).div_(16.0)
+    codes = torch.empty(weight.shape, device=weight.device, dtype=torch.uint8)
+    for start in range(0, len(weight), 128):
+        rows = slice(start, start + 128)
+        codes[rows].copy_(_cast_hif8((weight[rows].float() / scale[rows]).bfloat16()))
+    return codes, scale
+
+
+@register_weight_loader_v2_supported_method
+class AscendOnlineHiF8LinearMethod(OnlineLinearBase):
+    accepts_activation_override = True
+    activation_quant_key = QUANT_KEY_NAMES.get("hif8_per_tensor_dynamic")
+
+    @classmethod
+    def resolve_activation_quant_key(cls, activation_quant_key, explicit):
+        if not explicit or cls.activation_quant_key is None or activation_quant_key != cls.activation_quant_key:
+            raise ValueError("OQ_CAPABILITY: HiF8 Linear requires explicit hif8_per_tensor_dynamic")
+        return activation_quant_key
+
+    def __init__(self, activation_quant_key=None):
+        super().__init__()
+        self.quant_method = AscendW8A8HIF8LinearMethod()
+        self.adapter = AscendLinearMethod(self.quant_method)
+
+    def create_weights(
+        self,
+        layer,
+        input_size_per_partition,
+        output_partition_sizes,
+        input_size,
+        output_size,
+        params_dtype,
+        **extra_weight_attrs,
+    ):
+        if params_dtype not in (torch.bfloat16, torch.float16) or self.requantization_source is not None:
+            raise ValueError(f"OQ_CAPABILITY: {layer.prefix} requires BF16/FP16 source for online HiF8 Linear")
+        self.global_k = input_size
+        super().create_weights(
+            layer,
+            input_size_per_partition,
+            output_partition_sizes,
+            input_size,
+            output_size,
+            params_dtype,
+            **extra_weight_attrs,
+        )
+
+    def process_weights_after_loading(self, layer):
+        if getattr(layer, "_already_called_process_weights_after_loading", False):
+            return
+        if is_weights_pre_processed():
+            raise RuntimeError("Ascend online HiF8 cannot process pre-processed weights")
+        weight = self.get_weight_for_quantization(layer)
+        group = _k_group(layer, weight.shape[1], self.global_k)
+        codes, scale = encode_linear(weight, layer.prefix, group)
+        layer.weight.data = codes
+        replace_parameter(layer, "weight_scale", scale)
+        replace_parameter(layer, "weight_offset", torch.zeros_like(scale, dtype=weight.dtype))
+        self.adapter.process_weights_after_loading(layer)
+        layer._already_called_process_weights_after_loading = True
+
+    def apply(self, layer, x, bias=None):
+        return self.adapter.apply(layer, x, bias)

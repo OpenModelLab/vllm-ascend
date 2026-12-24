@@ -1,27 +1,94 @@
 # SPDX-License-Identifier: Apache-2.0
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import torch
 from vllm.config.quantization import QuantizationConfigArgs
+from vllm.model_executor.layers.linear import LinearBase
 
 from tests.ut.base import TestBase
 from vllm_ascend.quantization.configs.online_config import AscendOnlineQuantizationConfig
-from vllm_ascend.quantization.methods.online import hif8
+from vllm_ascend.quantization.methods.online import hif8, hif8_linear
+from vllm_ascend.quantization.methods.registry import get_scheme_class
+from vllm_ascend.quantization.methods.w8a8 import w8a8_hif8 as scheme
 
 
 class TestHiF8Preparation(TestBase):
-    def test_no_online_dispatch_without_execution_scheme(self):
+    def test_reject_unsupported_configurations(self):
         hif8 = dict(weight="hif8_per_channel_static", activation="hif8_per_tensor_dynamic")
         for spec in (
-            dict(linear=hif8),
+            dict(linear={"weight": hif8["weight"]}),
             dict(moe=hif8),
             dict(lm_head=hif8),
             dict(linear="mxfp8", draft_lm_head=hif8),
-            dict(targets={"*.missing": hif8}),
+            dict(targets={"*.missing": dict(hif8, activation=None)}),
             dict(linear=dict(weight="mxfp8", activation=hif8["activation"])),
         ):
             with self.subTest(spec=spec), self.assertRaisesRegex(ValueError, "OQ_CAPABILITY"):
                 AscendOnlineQuantizationConfig(QuantizationConfigArgs(**spec))
+
+    @patch("vllm.model_executor.layers.quantization.online.fp8.get_current_vllm_config")
+    def test_linear_dispatch_and_capability(self, config):
+        config.return_value.model_config.dtype = torch.bfloat16
+        args = QuantizationConfigArgs(
+            linear=dict(weight="hif8_per_channel_static", activation="hif8_per_tensor_dynamic")
+        )
+        cfg = AscendOnlineQuantizationConfig(args)
+        self.assertIs(
+            cfg.resolve_quant_method_cls(LinearBase, "model.proj")[-1], hif8_linear.AscendOnlineHiF8LinearMethod
+        )
+        self.assertIs(get_scheme_class("W8A8_HIF8", "linear"), scheme.AscendW8A8HIF8LinearMethod)
+        with patch.object(scheme, "get_current_hardware_profile") as profile:
+            profile.return_value.supports_weight_format.return_value = False
+            with self.assertRaisesRegex(ValueError, "OQ_CAPABILITY"):
+                hif8_linear.AscendOnlineHiF8LinearMethod()
+
+    @patch("vllm.model_executor.layers.quantization.online.fp8.get_current_vllm_config")
+    @patch("vllm.model_executor.parameter.get_tensor_model_parallel_rank", new=lambda: 0)
+    @patch("vllm.model_executor.parameter.get_tensor_model_parallel_world_size", new=lambda: 1)
+    def test_online_storage_and_forward(self, config):
+        config.return_value.model_config.dtype = torch.bfloat16
+        layer = torch.nn.Module()
+        layer.prefix = "model.proj"
+        with (
+            patch.object(scheme, "require_hif8_weight_format"),
+            patch.object(scheme.torch_npu, "hifloat8", 290, create=True),
+            patch.object(scheme, "_resolve_hif8_options", return_value=("dynamic_pertensor", 16.0)),
+            patch("vllm.model_executor.layers.quantization.online.fp8.initialize_online_processing"),
+        ):
+            method = hif8_linear.AscendOnlineHiF8LinearMethod()
+            method.create_weights(layer, 8, [3, 2], 8, 5, torch.bfloat16, weight_loader=MagicMock())
+        self.assertTrue(layer.weight.is_meta)
+        w = torch.arange(40, dtype=torch.bfloat16).view(5, 8)
+        layer.weight = torch.nn.Parameter(w, requires_grad=False)
+        with (
+            patch.object(hif8_linear, "_cast_hif8", side_effect=lambda t: t.byte()) as cast,
+            patch.object(scheme, "maybe_trans_nz", side_effect=lambda t: t) as nz,
+        ):
+            method.process_weights_after_loading(layer)
+            method.process_weights_after_loading(layer)
+            cast.assert_called_once()
+            nz.assert_called_once()
+        expected = w.float().amax(1) / 16
+        torch.testing.assert_close(layer.weight_scale, expected)
+        torch.testing.assert_close(layer.weight, (w.float() / expected[:, None]).bfloat16().byte().T)
+        self.assertTrue(layer.weight.is_contiguous())
+        self.assertEqual(layer.weight_offset.count_nonzero().item(), 0)
+        with (
+            patch.object(
+                scheme.torch_npu,
+                "npu_dynamic_quant",
+                create=True,
+                return_value=(torch.zeros(6, 8, dtype=torch.uint8), torch.tensor([0.25])),
+            ) as quant,
+            patch.object(
+                scheme.torch_npu, "npu_quant_matmul", create=True, return_value=torch.zeros(6, 5, dtype=torch.bfloat16)
+            ) as mm,
+        ):
+            out = method.apply(layer, torch.ones(2, 3, 8, dtype=torch.bfloat16), torch.ones(5))
+            self.assertEqual(out.shape, (2, 3, 5))
+            self.assertTrue((out == 1).all())
+            self.assertEqual(quant.call_args.kwargs["quant_mode"], "pertensor")
+            torch.testing.assert_close(mm.call_args.kwargs["pertoken_scale"], torch.full((6,), 0.25))
 
     def test_full_rows_and_zero_tail(self):
         for dtype in (torch.bfloat16, torch.float16):

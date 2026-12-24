@@ -27,12 +27,13 @@ def _k_group(layer, local_k, global_k):
         or group.rank_in_group != layer.tp_rank
         or local_k * group.world_size != global_k
     ):
-        raise ValueError(f"{layer.prefix}: inconsistent INT8 reduction group for K={global_k}, local K={local_k}")
+        raise ValueError(f"{layer.prefix}: inconsistent reduction group for K={global_k}, local K={local_k}")
     return group
 
 
-def row_maxima(weight: torch.Tensor, prefix: str) -> torch.Tensor:
-    if weight.ndim != 2 or min(weight.shape) == 0 or weight.dtype != torch.bfloat16 or weight.is_meta:
+def row_maxima(weight: torch.Tensor, prefix: str, *, allow_fp16: bool = False) -> torch.Tensor:
+    valid_dtype = weight.dtype == torch.bfloat16 or (allow_fp16 and weight.dtype == torch.float16)
+    if weight.ndim != 2 or min(weight.shape) == 0 or not valid_dtype or weight.is_meta:
         raise ValueError(f"{prefix}: expected a nonempty materialized BF16 matrix")
     rows, k = weight.shape
     step = max(1, _TILE_ELEMENTS // k)
@@ -44,7 +45,12 @@ def row_maxima(weight: torch.Tensor, prefix: str) -> torch.Tensor:
 
 def quantize_rows(weight: torch.Tensor, prefix: str, group=None):
     """Compute symmetric scales from the entire K axis and quantize using stored scales."""
-    maxima = row_maxima(weight, prefix)
+    return quantize_with_maxima(weight, reduced_row_maxima(weight, prefix, group))
+
+
+def reduced_row_maxima(weight: torch.Tensor, prefix: str, group=None, *, allow_fp16: bool = False):
+    """Validate Linear row shards before computing the shared INT8 or HiF8 maxima."""
+    maxima = row_maxima(weight, prefix, allow_fp16=allow_fp16)
     rows, k = weight.shape
     finite = bool(torch.isfinite(maxima).all())
     if group is not None:
@@ -54,13 +60,13 @@ def quantize_rows(weight: torch.Tensor, prefix: str, group=None):
         peers = [None] * group.world_size
         dist.all_gather_object(peers, state, group=group.cpu_group)
         if any(peer[:3] != state[:3] for peer in peers):
-            raise ValueError(f"{prefix}: inconsistent INT8 row shards or load order: {peers}")
+            raise ValueError(f"{prefix}: inconsistent row shards or load order: {peers}")
         finite = all(peer[3] for peer in peers)
     if not finite:
-        raise ValueError(f"{prefix}: non-finite weights in INT8 input")
+        raise ValueError(f"{prefix}: non-finite weights in Linear input")
     if group is not None:
         dist.all_reduce(maxima, op=dist.ReduceOp.MAX, group=group.device_group)
-    return quantize_with_maxima(weight, maxima)
+    return maxima
 
 
 def quantize_with_maxima(weight: torch.Tensor, maxima: torch.Tensor):
