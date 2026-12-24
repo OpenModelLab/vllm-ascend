@@ -156,14 +156,23 @@ below, Ascend 950 (A5) and native HiFloat8 support in torch-npu.
 | BF16 to dynamic INT8 | Use the explicit weight and activation pair below | Linear and routed experts. Validate on the target device before deploying on A2 or A3. |
 | BF16 to HiF8 | Use the explicit HiF8 pair below | A5. The MoE path needs stacked experts and native grouped matmul. Disable fused MC2 and quantized communication. |
 | Official block FP8 to MXFP8 | Use the default checkpoint loader | The backend converts eligible FP8 layers once. An explicit MXFP8 target reuses this path and conflicts with `fp8_mode=native`. Selecting additional BF16 projections changes coverage. |
-| Block FP8 to HiF8 | Use the HiF8 example below | Qwen3.5-35B-A3B-FP8 text path on A5. Decode the source blocks with their scales and encode HiF8 directly. Mixed FP4/FP8 models need separate validation. |
+| Block FP8 to HiF8 | Use the HiF8 example below | Qwen3.5-35B-A3B-FP8 text path on A5. Decode the source blocks with their scales and encode HiF8 directly. For DeepSeek-V4-Flash-0731, target only the shared experts as shown below. |
 | Main output head | Add `"lm_head": "mxfp8"` or the INT8 pair | Opt in explicitly. Requires untied floating-point weights. Exclude the head from checkpoint quantization. Classification, speculative decoding and HiF8 heads are unsupported here. |
 
-The ordered loader in these examples accepts local indexed safetensors for
-Qwen3 dense and Qwen3.5 MoE. It checks the source layout and groups tensors by
-loading unit. Keep lazy loading enabled, use one source, and disable file
-shuffling, multithreaded loading and page cache release. The loader does
-not create an offline model directory. Activation quantization runs at inference time.
+The `ascend_online` loader accepts local indexed safetensors for Qwen3
+dense, Qwen3.5 MoE and GLM-5.3-Flash-BF16. It checks all shard headers
+before yielding any tensor and delivers one loading unit at a time. Use
+one checkpoint source. Keep file shuffling, multithreaded tensor delivery
+and page cache release disabled. The loader creates no offline checkpoint.
+Dynamic activation quantization still runs during inference.
+
+The default ordered path reads lazily. To try host page cache prefetch on
+shared storage, pass `safetensors_load_strategy="prefetch"` and
+`safetensors_prefetch_num_threads=2` to `LLM`. The threads read files
+after validation. They do not change the order in which the model receives
+tensors. Each local rank reads a subset of files. Check available host
+memory and network bandwidth first. Compare repeated loads at the same
+cache residency before enabling prefetch in production.
 
 ### Load a BF16 Qwen3 dense model
 
@@ -186,6 +195,38 @@ llm = LLM(
 )
 print(llm.generate("The capital of France is", SamplingParams(temperature=0, max_tokens=8))[0].outputs[0].text)
 ```
+
+### Run the Qwen3.5 MoE text path with MXFP8
+
+This single-card A5 example selects language-model projections and routed
+experts. The vision tower is excluded even when `language_model_only` is set.
+On Qwen3.5-35B-A3B, check the startup summary for 190 online Linear modules
+and 40 online MoE groups. A group contains both fused Gate/Up and Down
+weights. Leave the router, embeddings and output head in their original
+precision.
+
+```python
+from vllm import LLM, SamplingParams
+
+llm = LLM(
+    model="/models/Qwen3.5-35B-A3B",
+    language_model_only=True,
+    dtype="bfloat16",
+    quantization_config={"linear": "mxfp8", "moe": "mxfp8", "ignore": ["visual.*"]},
+    safetensors_load_strategy="lazy",
+    enforce_eager=True,
+    max_model_len=512,
+    max_num_batched_tokens=512,
+    max_num_seqs=2,
+    kv_cache_memory_bytes=2 * 1024**3,
+    gpu_memory_utilization=0.92,
+)
+print(llm.generate("The capital of France is", SamplingParams(temperature=0, max_tokens=8))[0].outputs[0].text)
+```
+
+Use `load_format="ascend_online"` when the deployment requires the checked
+loading order. Measure that configuration separately from the default
+loader above.
 
 ### Convert Qwen3.5 block FP8 directly to HiF8
 
@@ -218,6 +259,45 @@ back to eager execution if replay would add padding. Include common decode
 batch sizes in the capture list. For example, a batch of three misses
 `[1, 2, 4]`. Compare outputs under the same schedule and check actual replay
 counts before attributing a throughput difference to the conversion.
+
+### Select a four-card HiF8 recipe on A5
+
+Both examples below use TP4, expert parallelism and eager execution.
+Choose four idle devices in ascending order, set
+`VLLM_WORKER_MULTIPROC_METHOD=spawn` and run from the vllm-ascend repository
+root with the matching vLLM build. Supply the local model directory.
+Each command uses a fresh output file.
+
+**GLM-5.3-Flash-BF16.** Use the ordered loader with the HiF8 pair for
+`linear` and `moe`. Exclude `*.self_attn.*`, `visual.*` and `*.visual.*`.
+The text path selects 90 MLP and shared-expert projections plus 42 routed
+expert groups. The checkpoint still needs the full index, including the
+vision and MTP entries. The example validates text generation only.
+
+```bash
+export HCCL_OP_EXPANSION_MODE=AIV
+python -m tools.profiling.verify_glm5_online /models/GLM-5.3-Flash-BF16 glm.json --controls
+python -m tools.profiling.audit_hif8_tp4 glm glm.json
+```
+
+**DeepSeek-V4-Flash-0731.** Keep the model's original FP8 metadata and the
+default checkpoint loader. Select only the shared projections with
+`quantization_config={"targets": {"*.shared_experts.*": hif8}}`, where
+`hif8` is the explicit pair above. The 86 projections use their original
+block FP8 weights and scales to produce HiF8 directly. The 43 routed expert
+groups retain the packed FP4 path. Selecting all experts for HiF8 fails
+because the routed source has a different format.
+
+```bash
+python -m tools.profiling.verify_deepseek_v4_online /models/DeepSeek-V4-Flash-0731 ds.json
+python -m tools.profiling.verify_deepseek_v4_online /models/DeepSeek-V4-Flash-0731 ref.json --reference
+python -m tools.profiling.audit_hif8_tp4 deepseek ds.json --reference ref.json
+```
+
+The reference uses the default MXFP8 shared projections on the same cards.
+The audit checks projection coverage, shapes and short continuations.
+It reports differences on the common token prefix. Evaluate task quality
+on the intended dataset before rollout.
 
 ### Diagnose configuration errors
 
