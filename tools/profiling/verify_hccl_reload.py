@@ -417,7 +417,9 @@ def validate_profile(profiles, tp, expected_bytes):
             raise ValueError("invalid phase duration")
 
 
-def build_rollout(args, *, worker_extension_cls="tools.profiling.verify_hccl_reload.HcclAudit"):
+def build_rollout(
+    args, *, worker_extension_cls="tools.profiling.verify_hccl_reload.HcclAudit", context=512, bf16=False
+):
     from vllm import LLM
 
     moe = getattr(args, "qwen35_moe", False)
@@ -427,7 +429,11 @@ def build_rollout(args, *, worker_extension_cls="tools.profiling.verify_hccl_rel
         seed=42,
         tensor_parallel_size=args.tp,
         enable_expert_parallel=getattr(args, "ep", False),
-        quantization_config={"linear": "mxfp8", "moe": "mxfp8", "ignore": ["visual.*"]} if moe else {"linear": "mxfp8"},
+        quantization_config=None
+        if bf16
+        else {"linear": "mxfp8", "moe": "mxfp8", "ignore": ["visual.*"]}
+        if moe
+        else {"linear": "mxfp8"},
         language_model_only=moe,
         weight_transfer_config={"backend": "hccl"},
         additional_config={"rl_config": {"enabled": True}},
@@ -436,9 +442,9 @@ def build_rollout(args, *, worker_extension_cls="tools.profiling.verify_hccl_rel
         compilation_config={}
         if args.eager
         else {"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1, 2, 4]},
-        max_model_len=512,
+        max_model_len=context,
         max_num_seqs=4,
-        max_num_batched_tokens=1024,
+        max_num_batched_tokens=1024 if context <= 1024 else 8192,
         enable_prefix_caching=False,
         logprobs_mode="raw_logits",
         kv_cache_memory_bytes=(6 if moe else 1) * 1024**3,
