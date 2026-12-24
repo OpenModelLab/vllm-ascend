@@ -4,7 +4,7 @@ import argparse
 import json
 from pathlib import Path
 
-from tools.profiling.verify_qwen3_int8 import RECIPE
+from tools.profiling.verify_qwen3_int8 import RECIPE, check_generation
 
 
 class ExpertWeights:
@@ -72,7 +72,7 @@ class ExpertWeights:
 
 
 def main():
-    from vllm import LLM, SamplingParams
+    from vllm import LLM
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", type=Path)
@@ -94,23 +94,13 @@ def main():
         kv_cache_memory_bytes=2 * 1024**3,
         worker_extension_cls="tools.profiling.verify_qwen35_int8_npu.ExpertWeights",
     )
-    qs = [
-        "What is the capital of France? Only the city name.",
-        "17+25=? Only the number.",
-        "中国的首都是哪里？只回答城市名。",
-    ]
-    prompts = [
-        llm.get_tokenizer().apply_chat_template(
-            [dict(role="user", content=q)], tokenize=False, add_generation_prompt=True, enable_thinking=False
-        )
-        for q in qs
-    ]
-    outputs = llm.generate(prompts, SamplingParams(temperature=0, max_tokens=24), use_tqdm=False)
-    text = [o.outputs[0].text for o in outputs]
-    print("GENERATED", text, flush=True)
-    rows = json.loads(llm.collective_rpc("check_int8_experts", args=(str(args.model),))[0])
+    try:
+        text = check_generation(llm)
+        print("GENERATED", text, flush=True)
+        rows = json.loads(llm.collective_rpc("check_int8_experts", args=(str(args.model),))[0])
+    finally:
+        llm.llm_engine.engine_core.shutdown(timeout=30)
     args.output.write_text(json.dumps({"rows": rows, "text": text}, ensure_ascii=False), encoding="utf8")
-    assert all(s in t for s, t in zip(["Paris", "42", "北京"], text, strict=True)), text
     print("PASS", args.output, len(rows), text)
 
 

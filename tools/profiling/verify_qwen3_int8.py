@@ -92,7 +92,7 @@ class Int8Audit:
 
 
 def run(model, expected):
-    from vllm import LLM, SamplingParams
+    from vllm import LLM
 
     llm = LLM(
         model=str(model),
@@ -106,10 +106,20 @@ def run(model, expected):
         seed=42,
         worker_extension_cls="tools.profiling.verify_qwen3_int8.Int8Audit",
     )
-    rows = json.loads(llm.collective_rpc("inspect_int8")[0])
+    try:
+        rows = json.loads(llm.collective_rpc("inspect_int8")[0])
+        text = check_generation(llm)
+    finally:
+        llm.llm_engine.engine_core.shutdown(timeout=30)
     assert len(rows) == 144 and rows.keys() == expected.keys()
     for key, value in rows.items():
         assert value == expected[key], key
+    return dict(rows=rows, text=text)
+
+
+def check_generation(llm):
+    from vllm import SamplingParams
+
     questions = [
         "What is the capital of France? Only the city name.",
         "17+25=? Only the number.",
@@ -124,7 +134,7 @@ def run(model, expected):
     outputs = llm.generate(prompts, SamplingParams(temperature=0, max_tokens=24), use_tqdm=False)
     text = [o.outputs[0].text for o in outputs]
     assert all(s in t for s, t in zip(["Paris", "42", "北京"], text, strict=True)), text
-    return dict(rows=rows, text=text)
+    return text
 
 
 def main():
