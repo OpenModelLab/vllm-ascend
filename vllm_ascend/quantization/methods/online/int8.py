@@ -1,0 +1,125 @@
+"""BF16 to dynamic W8A8 Linear. The checkpoint has no quantization parameters."""
+
+import torch
+import torch.distributed as dist
+from vllm.distributed.parallel_state import get_tp_group
+from vllm.model_executor.layers.linear import register_weight_loader_v2_supported_method
+from vllm.model_executor.layers.quantization.online.fp8 import OnlineLinearBase
+from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey, kInt8DynamicTokenSym
+from vllm.model_executor.utils import is_weights_pre_processed, replace_parameter
+
+from vllm_ascend.quantization.method_adapters import AscendLinearMethod
+from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLinearMethod
+
+# Bound a float32 tile to 16 MiB. The collective operates on the full
+# vector of per-row maxima, so its shape is independent of the tile size.
+_TILE_ELEMENTS = 4 * 1024 * 1024
+
+
+def _k_group(layer, local_k, global_k):
+    if local_k == global_k:
+        return None
+    op = getattr(layer, "custom_op", None)
+    group = op.comm_group if op is not None else get_tp_group()
+    if (
+        group is None
+        or group.world_size != layer.tp_size
+        or group.rank_in_group != layer.tp_rank
+        or local_k * group.world_size != global_k
+    ):
+        raise ValueError(f"{layer.prefix}: inconsistent INT8 reduction group for K={global_k}, local K={local_k}")
+    return group
+
+
+def quantize_rows(weight: torch.Tensor, prefix: str, group=None):
+    """Compute symmetric scales from the entire K axis and quantize using stored scales."""
+    if weight.ndim != 2 or min(weight.shape) == 0 or weight.dtype != torch.bfloat16 or weight.is_meta:
+        raise ValueError(f"{prefix}: expected a nonempty materialized BF16 matrix")
+    rows, k = weight.shape
+    step = max(1, _TILE_ELEMENTS // k)
+    maxima = torch.empty((rows, 1), device=weight.device, dtype=torch.float32)
+    for start in range(0, rows, step):
+        maxima[start : start + step] = weight[start : start + step].float().abs().amax(dim=1, keepdim=True)
+    finite = bool(torch.isfinite(maxima).all())
+    if group is not None:
+        # Compare metadata and propagate failures *before* a shape-dependent
+        # device collective. A bad shard must not strand peers in all_reduce.
+        state = (prefix, rows, k, finite)
+        peers = [None] * group.world_size
+        dist.all_gather_object(peers, state, group=group.cpu_group)
+        if any(peer[:3] != state[:3] for peer in peers):
+            raise ValueError(f"{prefix}: inconsistent INT8 row shards or load order: {peers}")
+        finite = all(peer[3] for peer in peers)
+    if not finite:
+        raise ValueError(f"{prefix}: non-finite weights in INT8 input")
+    if group is not None:
+        dist.all_reduce(maxima, op=dist.ReduceOp.MAX, group=group.device_group)
+    scale = (maxima / 127.0).to(weight.dtype)
+    stored = scale.float()
+    valid = stored > 0
+    denominator = torch.where(valid, stored, 1.0)
+    quantized = torch.empty(weight.shape, dtype=torch.int8, device=weight.device)
+    for start in range(0, rows, step):
+        tile = slice(start, start + step)
+        values = weight[tile].float().div_(denominator[tile]).round_().clamp_(-127, 127)
+        quantized[tile] = torch.where(valid[tile], values, 0.0).to(torch.int8)
+    return quantized, scale, int((maxima == 0).sum()), int(((maxima > 0) & ~valid).sum())
+
+
+@register_weight_loader_v2_supported_method
+class AscendOnlineInt8LinearMethod(OnlineLinearBase):
+    """Use the checkpoint-free meta loader and the existing dynamic W8A8 scheme."""
+
+    accepts_activation_override = True
+    activation_quant_key = kInt8DynamicTokenSym
+
+    @classmethod
+    def resolve_activation_quant_key(cls, activation_quant_key: QuantKey | None, explicit: bool) -> QuantKey:
+        if not explicit or activation_quant_key != kInt8DynamicTokenSym:
+            raise ValueError("Ascend online INT8 requires explicit int8_per_token_dynamic activations")
+        return kInt8DynamicTokenSym
+
+    def __init__(self, activation_quant_key: QuantKey | None = None):
+        super().__init__()
+        self.quant_method = AscendW8A8DynamicLinearMethod()
+        self.adapter = AscendLinearMethod(self.quant_method)
+
+    def create_weights(
+        self,
+        layer,
+        input_size_per_partition,
+        output_partition_sizes,
+        input_size,
+        output_size,
+        params_dtype,
+        **extra_weight_attrs,
+    ):
+        if params_dtype != torch.bfloat16 or self.requantization_source is not None:
+            raise ValueError(f"{layer.prefix}: online INT8 requires a BF16 checkpoint")
+        self.global_k = input_size
+        super().create_weights(
+            layer,
+            input_size_per_partition,
+            output_partition_sizes,
+            input_size,
+            output_size,
+            params_dtype,
+            **extra_weight_attrs,
+        )
+
+    def process_weights_after_loading(self, layer):
+        if getattr(layer, "_already_called_process_weights_after_loading", False):
+            return
+        if is_weights_pre_processed():
+            raise RuntimeError("Ascend online INT8 cannot process pre-processed weights")
+        weight = self.get_weight_for_quantization(layer)
+        group = _k_group(layer, weight.shape[1], self.global_k)
+        q, scale, self.zero_rows, self.underflow_rows = quantize_rows(weight, layer.prefix, group)
+        layer.weight.data = q
+        replace_parameter(layer, "weight_scale", scale)
+        replace_parameter(layer, "weight_offset", torch.zeros_like(scale))
+        self.adapter.process_weights_after_loading(layer)
+        layer._already_called_process_weights_after_loading = True
+
+    def apply(self, layer, x, bias=None):
+        return self.adapter.apply(layer, x, bias)
