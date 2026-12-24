@@ -127,3 +127,32 @@ def test_completion_order_does_not_change_digest():
     results[-1] = results[0]
     with pytest.raises(ValueError, match="duplicate"):
         study.trial(llm, prompts, None, False, False)
+
+
+def test_continuous_split_mixed_and_full_batches():
+    steps = sample(False, True)["steps"][0] + sample(True, True)["steps"][0]
+    events = [(i, len(s)) for i, s in enumerate(steps) if 128 not in s]
+    batches = study.split_stream([steps, steps], [events, events], 2)
+    assert batches[0][1] == {8: 62, 4: 1}
+    assert batches[1][1] == {8: 63}
+
+
+@pytest.mark.parametrize("fault", ["duplicate", "missing", "mixed", "size", "short", "rank", "boundary"])
+def test_continuous_rejects_bad_boundaries_and_replays(fault):
+    steps = sample(True, True)["steps"][0]
+    events = [(i, 8) for i in range(1, 64)]
+    if fault == "duplicate":
+        events.append(events[1])
+    if fault == "missing":
+        events.clear()
+    if fault == "mixed":
+        events.append((0, 8))
+    if fault == "size":
+        events[1] = (2, 4)
+    if fault == "short":
+        steps.pop()
+        events.pop()
+    if fault == "boundary":
+        steps[-1].append(1)
+    with pytest.raises(ValueError):
+        study.split_stream([steps, steps], [events, events if fault != "rank" else []], 1)

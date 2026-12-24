@@ -95,16 +95,19 @@ class MxAudit:
             )
         )
 
-    def mx_trace_start(self):
+    def mx_trace_start(self, record_steps=False):
         manager = self.model_runner.cudagraph_manager
         if not manager or not manager.captured_token_counts():
             raise RuntimeError("No captured ACL Graphs")
         self.mx_calls = Counter()
+        self.mx_events = [] if record_steps else None
         original = manager.run_fullgraph
 
         def traced(desc):
             result = original(desc)
             self.mx_calls[desc.num_tokens] += 1
+            if record_steps:
+                self.mx_events.append((len(self.batch_steps) - 1, desc.num_tokens))
             return result
 
         self.mx_original = original
@@ -113,6 +116,8 @@ class MxAudit:
     def mx_trace_stop(self):
         self.model_runner.cudagraph_manager.run_fullgraph = self.mx_original
         del self.mx_original
+        if self.mx_events is not None:
+            return self.mx_events
         return dict(self.mx_calls)
 
     def mx_check_stability(self):

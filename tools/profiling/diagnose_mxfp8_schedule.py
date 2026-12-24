@@ -10,6 +10,7 @@ import hashlib
 import json
 import math
 import os
+from collections import Counter
 from contextlib import ExitStack
 from pathlib import Path
 from statistics import median
@@ -87,6 +88,72 @@ def trial(llm, prompts, params, fixed, traced):
     return row
 
 
+def split_stream(steps, calls, count):
+    """Split serial, completed batches by scheduled token count, including mixed steps."""
+    if len(steps) != 2 or steps[0] != steps[1] or len(calls) != 2 or calls[0] != calls[1]:
+        raise ValueError("Inconsistent continuous trace")
+    replay = {}
+    for index, size in calls[0]:
+        if (
+            index in replay
+            or index < 0
+            or index >= len(steps[0])
+            or INPUT in steps[0][index]
+            or size < len(steps[0][index])
+        ):
+            raise ValueError("Unmatched graph event")
+        replay[index] = size
+    budget = BATCH * (INPUT + OUTPUT - 1)
+    used = start = 0
+    batches = []
+    for end, step in enumerate(steps[0], 1):
+        used += sum(step)
+        if used > budget:
+            raise ValueError("Batch boundary exceeded")
+        if used == budget:
+            trace = [worker[start:end] for worker in steps]
+            sizes = dict(Counter(replay[i] for i in range(start, end) if i in replay))
+            check_trace(trace, [sizes, sizes], False)
+            batches.append((trace, sizes))
+            used = 0
+            start = end
+    if start != len(steps[0]) or len(batches) != count:
+        raise ValueError("Short continuous trace")
+    return batches
+
+
+def continuous(llm, prompts, params, repeats, digest):
+    # No utility RPC between generate calls. The first two batches warm up.
+    with ExitStack() as stack:
+        trace = {}
+
+        def collect(key, method):
+            trace[key] = llm.collective_rpc(method)
+
+        llm.collective_rpc("start_batch_trace")
+        stack.callback(collect, "steps", "finish_batch_trace")
+        llm.collective_rpc("mx_trace_start", args=(True,))
+        stack.callback(collect, "calls", "mx_trace_stop")
+        samples = [trial(llm, prompts, params, False, False) for _ in range(repeats + 2)]
+    split_stream(trace["steps"], trace["calls"], len(samples))
+    if any(row["token_digest"] != digest for row in samples):
+        raise ValueError("Output changed in continuous trace")
+    for row in samples:
+        row["traced"] = True
+    return dict(samples=samples, **trace)
+
+
+def validate_sample(row, digest):
+    if row["token_digest"] != digest:
+        raise ValueError("Wrong generated tokens")
+    if (
+        len(row["ttft_ms"]) != BATCH
+        or len(row["tpot_ms"]) != BATCH
+        or not all(math.isfinite(x) and x > 0 for x in [row["elapsed"], *row["ttft_ms"], *row["tpot_ms"]])
+    ):
+        raise ValueError("Invalid request timings")
+
+
 def measure_schedule(llm, prompts, repeats, digest):
     from vllm import SamplingParams
 
@@ -101,6 +168,7 @@ def measure_schedule(llm, prompts, repeats, digest):
                 if index >= 0:
                     result["samples"].append(row)
         print("SCHEDULE", traced, repeats, flush=True)
+    result["continuous"] = continuous(llm, prompts, params, repeats, digest)
     return result
 
 
@@ -118,18 +186,21 @@ def validate(run):
         fixed = bool((i // 2 % count + i) % 2)
         if row["fixed"] is not fixed or row["traced"] is not traced:
             raise ValueError("Unexpected scheduling order")
-        if row["token_digest"] != run["bench"][1]["token_digest"]:
-            raise ValueError("Wrong generated tokens")
-        if (
-            len(row["ttft_ms"]) != BATCH
-            or len(row["tpot_ms"]) != BATCH
-            or not all(math.isfinite(x) and x > 0 for x in [row["elapsed"], *row["ttft_ms"], *row["tpot_ms"]])
-        ):
-            raise ValueError("Invalid request timings")
+        validate_sample(row, run["bench"][1]["token_digest"])
         if traced:
             check_trace(row["steps"], row["calls"], fixed)
         elif "steps" in row or "calls" in row:
             raise ValueError("Unexpected instrumentation")
+
+    if "continuous" in schedule:
+        stream = schedule["continuous"]
+        if len(stream["samples"]) != count + 2:
+            raise ValueError("Missing continuous samples")
+        for row in stream["samples"]:
+            if row["fixed"] or not row["traced"]:
+                raise ValueError("Expected default continuous trace")
+            validate_sample(row, run["bench"][1]["token_digest"])
+        split_stream(stream["steps"], stream["calls"], count + 2)
 
 
 def compare_schedules(offline, online):
@@ -141,6 +212,8 @@ def compare_schedules(offline, online):
         or base["max_logit_delta"] != 0
     ):
         raise ValueError("Expected paired MXFP8 runs with identical weights and outputs")
+    if ("continuous" in offline["schedule"]) != ("continuous" in online["schedule"]):
+        raise ValueError("Different trace modes")
     if offline["schedule"]["cpus"] != online["schedule"]["cpus"]:
         raise ValueError("CPU affinity mismatch")
     result = {}
