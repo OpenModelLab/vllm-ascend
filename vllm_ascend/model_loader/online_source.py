@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Preflight local, indexed Qwen3 source weights before layerwise conversion."""
+"""Preflight local, indexed model source weights before layerwise conversion."""
 
 import json
 from collections.abc import Iterator
@@ -63,7 +63,12 @@ def ordered_weights(root: Path, config) -> Iterator[tuple[str, torch.Tensor]]:
     needed to reorder interleaved shards, even across different files.
     """
     quantized: set[str] = set()
-    if config.model_type == "qwen3_5_moe":
+    fp32: set[str] = set()
+    if config.model_type == "glm5_next":
+        from .glm5_source import glm5_shapes
+
+        shapes, fp32 = glm5_shapes(config)
+    elif config.model_type == "qwen3_5_moe":
         from .qwen35_source import qwen35_fp8_shapes, qwen35_shapes
 
         if getattr(config, "quantization_config", None):
@@ -102,7 +107,9 @@ def ordered_weights(root: Path, config) -> Iterator[tuple[str, torch.Tensor]]:
                 raise ValueError(f"{name}: checkpoint index points to the wrong shard")
             view = handles[owners[name]].get_slice(name)
             types = ("BF16", "F16")
-            if name in quantized:
+            if config.model_type == "glm5_next":
+                types = ("F32",) if name in fp32 else ("BF16",)
+            elif name in quantized:
                 types = ("F8_E4M3",)
             elif name.endswith(".weight_scale_inv"):
                 types = ("BF16", "F32")

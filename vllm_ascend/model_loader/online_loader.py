@@ -30,7 +30,7 @@ class AscendOnlineLoader(DefaultModelLoader):
     def get_all_weights(self, model_config, model):
         self.download_model(model_config)
         config = getattr(model_config, "hf_config", None)
-        if getattr(config, "model_type", None) != "qwen3_5_moe":
+        if getattr(config, "model_type", None) not in ("qwen3_5_moe", "glm5_next"):
             config = model_config.hf_text_config
         block_source = (
             config.model_type == "qwen3_5_moe"
