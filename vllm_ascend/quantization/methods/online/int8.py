@@ -40,30 +40,42 @@ def row_maxima(weight: torch.Tensor, prefix: str, *, allow_fp16: bool = False) -
     return weight_amax(weight, dim=-1, keepdim=True).float()
 
 
-def quantize_rows(weight: torch.Tensor, prefix: str, group=None):
+def quantize_rows(weight: torch.Tensor, prefix: str, group=None, *, expected_shape: tuple[int, int] | None = None):
     """Compute symmetric scales from the entire K axis and quantize using stored scales."""
-    # Ranks sharing K must agree on the source dtype and scale format.
-    if weight.dtype == torch.float16:
-        prefix = f"INT8/FP16/{prefix}"
-    return quantize_with_maxima(weight, reduced_row_maxima(weight, prefix, group, allow_fp16=True))
+    maxima = reduced_row_maxima(weight, prefix, group, allow_fp16=True, expected_shape=expected_shape)
+    return quantize_with_maxima(weight, maxima)
 
 
-def reduced_row_maxima(weight: torch.Tensor, prefix: str, group=None, *, allow_fp16: bool = False):
+def reduced_row_maxima(
+    weight: torch.Tensor,
+    prefix: str,
+    group=None,
+    *,
+    allow_fp16: bool = False,
+    expected_shape: tuple[int, int] | None = None,
+):
     """Validate Linear row shards before computing the shared INT8 or HiF8 maxima."""
-    maxima = row_maxima(weight, prefix, allow_fp16=allow_fp16)
-    rows, k = weight.shape
-    finite = bool(torch.isfinite(maxima).all())
+    error = None
+    maxima = None
+    try:
+        if expected_shape is not None and weight.shape != expected_shape:
+            raise ValueError(f"{prefix}: expected shard {expected_shape}, got {tuple(weight.shape)}")
+        maxima = row_maxima(weight, prefix, allow_fp16=allow_fp16)
+        if not torch.isfinite(maxima).all():
+            raise ValueError(f"{prefix}: non-finite weights in Linear input")
+    except ValueError as exc:
+        if group is None:
+            raise
+        error = str(exc)
     if group is not None:
-        # Compare metadata and propagate failures *before* a shape-dependent
-        # device collective. A bad shard must not strand peers in all_reduce.
-        state = (prefix, rows, k, finite)
+        # A rank rejecting its input must still participate in the CPU check.
+        # Never enter the device collective with an invalid or mismatched shard.
+        state = (prefix, tuple(weight.shape), weight.dtype, error)
         peers = [None] * group.world_size
         dist.all_gather_object(peers, state, group=group.cpu_group)
-        if any(peer[:3] != state[:3] for peer in peers):
+        if any(peer[:-1] != state[:-1] or peer[-1] for peer in peers):
             raise ValueError(f"{prefix}: inconsistent row shards or load order: {peers}")
-        finite = all(peer[3] for peer in peers)
-    if not finite:
-        raise ValueError(f"{prefix}: non-finite weights in Linear input")
+    assert maxima is not None
     if group is not None:
         dist.all_reduce(maxima, op=dist.ReduceOp.MAX, group=group.device_group)
     return maxima
@@ -125,6 +137,7 @@ class AscendOnlineInt8LinearMethod(OnlineLinearBase):
         if params_dtype not in (torch.bfloat16, torch.float16) or self.requantization_source is not None:
             raise ValueError(f"{layer.prefix}: online INT8 requires a BF16 or FP16 checkpoint")
         self.global_k = input_size
+        self.local_shape = (sum(output_partition_sizes), input_size_per_partition)
         super().create_weights(
             layer,
             input_size_per_partition,
@@ -142,8 +155,12 @@ class AscendOnlineInt8LinearMethod(OnlineLinearBase):
         if is_weights_pre_processed():
             raise RuntimeError("Ascend online INT8 cannot process pre-processed weights")
         weight = self.get_weight_for_quantization(layer)
-        group = _k_group(layer, weight.shape[1], self.global_k)
-        q, scale, self.zero_rows, self.underflow_rows = quantize_rows(weight, layer.prefix, group)
+        # Resolve the group from the partition plan, even if one rank
+        # accidentally received a full-width tensor.
+        group = _k_group(layer, self.local_shape[1], self.global_k)
+        q, scale, self.zero_rows, self.underflow_rows = quantize_rows(
+            weight, layer.prefix, group, expected_shape=self.local_shape
+        )
         layer.weight.data = q
         replace_parameter(layer, "weight_scale", scale)
         replace_parameter(layer, "weight_offset", torch.zeros_like(scale))

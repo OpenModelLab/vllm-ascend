@@ -124,6 +124,7 @@ class TestHead(TestBase):
             head.weight_loader(head.weight, src)
             method = AscendOnlineInt8LMHeadMethod()
             method.global_k = 64
+            method.local_shape = tuple(head.weight.shape)
             with patch("vllm_ascend.quantization.methods.w8a8.w8a8_dynamic.maybe_trans_nz", side_effect=lambda t: t):
                 method.process_weights_after_loading(head)
             shards.append(head.weight.T)

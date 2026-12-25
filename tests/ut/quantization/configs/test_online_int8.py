@@ -104,10 +104,50 @@ class TestOnlineInt8(TestBase):
             self.assertIs(int8._k_group(layer, 8, 16), group)
             default.assert_called_once()
 
+    @patch("vllm.model_executor.layers.quantization.online.fp8.get_current_vllm_config")
+    def test_invalid_local_shard_still_joins_cpu_preflight(self, config):
+        config.return_value.model_config.dtype = torch.bfloat16
+        group = SimpleNamespace(world_size=2, rank_in_group=0, cpu_group=object(), device_group=object())
+        method = int8.AscendOnlineInt8LinearMethod()
+        method.global_k = 64
+        method.local_shape = (8, 32)
+
+        def gather(peers, state, group):
+            peers[:] = [state, ("proj", (8, 32), torch.bfloat16, None)]
+
+        for weight in (
+            torch.zeros(8, 64, dtype=torch.bfloat16),
+            torch.zeros(8, 32),
+            torch.zeros(8, dtype=torch.bfloat16),
+        ):
+            layer = torch.nn.Module()
+            layer.weight = torch.nn.Parameter(weight, requires_grad=False)
+            layer.prefix = "proj"
+            layer.tp_size, layer.tp_rank = 2, 0
+            layer.custom_op = SimpleNamespace(comm_group=group)
+            with (
+                self.subTest(shape=weight.shape, dtype=weight.dtype),
+                patch.object(int8.dist, "all_gather_object", side_effect=gather) as check,
+                patch.object(int8.dist, "all_reduce") as reduce,
+            ):
+                with self.assertRaisesRegex(ValueError, "inconsistent row shards"):
+                    method.process_weights_after_loading(layer)
+                check.assert_called_once()
+                self.assertTrue(check.call_args.args[1][-1])
+                reduce.assert_not_called()
+                self.assertFalse(hasattr(layer, "weight_scale"))
+
     def test_split_k_preflight_and_reduction(self):
         group = SimpleNamespace(world_size=2, cpu_group=object(), device_group=object())
         w = torch.tensor([[0, 1]], dtype=torch.bfloat16)
-        for peer in [("proj", 1, 2, False), ("other", 1, 2, True), ("proj", 2, 2, True), ("proj", 1, 2, True)]:
+        valid = ("proj", (1, 2), torch.bfloat16, None)
+        for peer in [
+            ("proj", (1, 2), torch.bfloat16, "non-finite"),
+            ("other", (1, 2), torch.bfloat16, None),
+            ("proj", (2, 2), torch.bfloat16, None),
+            ("proj", (1, 2), torch.float16, None),
+            valid,
+        ]:
 
             def gather(out, state, group, peer=peer):
                 out[:] = [peer, state]
@@ -116,7 +156,7 @@ class TestOnlineInt8(TestBase):
                 patch.object(int8.dist, "all_gather_object", side_effect=gather) as g,
                 patch.object(int8.dist, "all_reduce") as reduce,
             ):
-                if peer != ("proj", 1, 2, True):
+                if peer != valid:
                     with self.assertRaises(ValueError):
                         int8.quantize_rows(w, "proj", group)
                     reduce.assert_not_called()

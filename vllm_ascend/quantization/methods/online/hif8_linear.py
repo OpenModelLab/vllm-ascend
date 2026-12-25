@@ -16,9 +16,9 @@ from vllm_ascend.quantization.online_report import report_conversion
 
 
 @torch.no_grad()
-def encode_linear(weight, prefix, group=None):
+def encode_linear(weight, prefix, group=None, *, expected_shape: tuple[int, int] | None = None):
     # Maxima are reduced once per matrix. Avoid synchronizing for every band.
-    maxima = reduced_row_maxima(weight, f"HiF8/{weight.dtype}/{prefix}", group, allow_fp16=True)
+    maxima = reduced_row_maxima(weight, f"HiF8/{prefix}", group, allow_fp16=True, expected_shape=expected_shape)
     return encode_with_maxima(weight, maxima)
 
 
@@ -65,6 +65,7 @@ class AscendOnlineHiF8LinearMethod(OnlineLinearBase):
         ):
             raise ValueError(f"OQ_CAPABILITY: {layer.prefix} requires BF16/FP16 or block FP8 for online HiF8 Linear")
         self.global_k = input_size
+        self.local_shape = (sum(output_partition_sizes), input_size_per_partition)
         super().create_weights(
             layer,
             input_size_per_partition,
@@ -81,9 +82,9 @@ class AscendOnlineHiF8LinearMethod(OnlineLinearBase):
             return
         if is_weights_pre_processed():
             raise RuntimeError("Ascend online HiF8 cannot process pre-processed weights")
-        group = _k_group(layer, layer.weight.shape[1], self.global_k)
+        group = _k_group(layer, self.local_shape[1], self.global_k)
         if self.requantization_source is None:
-            codes, scale = encode_linear(layer.weight, layer.prefix, group)
+            codes, scale = encode_linear(layer.weight, layer.prefix, group, expected_shape=self.local_shape)
             layer.weight.data = codes
         else:
             codes, scale = encode_block_linear(layer, self.requantization_source, group)
