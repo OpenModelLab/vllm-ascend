@@ -46,9 +46,29 @@ def expected_shapes(kind, world, ep):
     return shapes
 
 
-def check_lifetimes(load, shapes, experts):
+def check_qwen_fragments(key, shape, layer, unit, experts, world):
+    shards = unit["shards"]
+    if len(shape) == 3:
+        # The stacked Gate/Up checkpoint comes before Down. Materialization
+        # starts as soon as the last locally owned Down expert arrives.
+        ids = experts[layer + ".routed_experts"]
+        expected = {"w1": 256, "w3": 256} if key.endswith("w13_weight") else {"w2": max(ids) + 1}
+        if (
+            len(shards) != sum(expected.values())
+            or any(s[3] != 2048 * 512 for s in shards)
+            or any(sum(s[0] == label for s in shards) != count for label, count in expected.items())
+        ):
+            raise ValueError(f"Missing expert fragments at {key}")
+    elif key.startswith("language_model.") and key.endswith(".self_attn.qkv_proj"):
+        if len(shards) != 3 or {s[0]: s[3] for s in shards} != {"q": 8192 * 2048, "k": 512 * 2048, "v": 512 * 2048}:
+            raise ValueError(f"Incorrect gated QKV fragments at {key}")
+    elif sum(s[3] for s in shards) != math.prod(shape) * world:
+        raise ValueError(f"Incomplete source fragments at {key}")
+
+
+def check_lifetimes(load, shapes, experts, *, check_fragments=check_qwen_fragments, history_limit=500000):
     units = load["units"]
-    if units.keys() != shapes.keys() or not 0 < load["trace_length"] < 500000:
+    if units.keys() != shapes.keys() or not 0 < load["trace_length"] < history_limit:
         raise ValueError("Incomplete allocation history")
     spans = {}
     for key, shape in shapes.items():
@@ -65,23 +85,7 @@ def check_lifetimes(load, shapes, experts):
             raise ValueError(f"Bad local source or lifetime at {key}")
         if not unit["shards"] or any(s[1:3] != ["cpu", "torch.bfloat16"] or s[3] <= 0 for s in unit["shards"]):
             raise ValueError(f"Invalid CPU source fragments at {key}")
-        shards = unit["shards"]
-        if len(shape) == 3:
-            # The stacked Gate/Up checkpoint comes before Down. Materialization
-            # starts as soon as the last locally owned Down expert arrives.
-            ids = experts[layer + ".routed_experts"]
-            expected = {"w1": 256, "w3": 256} if key.endswith("w13_weight") else {"w2": max(ids) + 1}
-            if (
-                len(shards) != sum(expected.values())
-                or any(s[3] != 2048 * 512 for s in shards)
-                or any(sum(s[0] == label for s in shards) != count for label, count in expected.items())
-            ):
-                raise ValueError(f"Missing expert fragments at {key}")
-        elif key.startswith("language_model.") and key.endswith(".self_attn.qkv_proj"):
-            if len(shards) != 3 or {s[0]: s[3] for s in shards} != {"q": 8192 * 2048, "k": 512 * 2048, "v": 512 * 2048}:
-                raise ValueError(f"Incorrect gated QKV fragments at {key}")
-        elif sum(s[3] for s in shards) != math.prod(shape) * load["world"]:
-            raise ValueError(f"Incomplete source fragments at {key}")
+        check_fragments(key, shape, layer, unit, experts, load["world"])
         span = spans.setdefault(layer, dict(alloc=unit["alloc"], free=unit["free"], size=0, block_bytes=0))
         span["alloc"] = min(span["alloc"], unit["alloc"])
         span["free"] = max(span["free"], unit["free"])

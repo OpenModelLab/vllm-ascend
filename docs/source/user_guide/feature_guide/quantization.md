@@ -590,6 +590,34 @@ the same device type and a fixed 2 GiB KV budget per device. It excludes
 CPU offload. BF16 inference and full source reconstruction still require
 the eight-device probe.
 
+#### Measure GLM HiF8 source residency during loading
+
+Use the same BF16 checkpoint and four idle A5 devices. Run the two
+processes sequentially. These probes skip GPQA and the offline export.
+
+```bash
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
+python -m tools.profiling.probe_glm5_hif8 "$src" online trace.json \
+    --tp 4 --digests --load-audit trace
+python -m tools.profiling.probe_glm5_hif8 "$src" online control.json \
+    --tp 4 --digests --load-audit control
+python -m tools.profiling.compare_glm5_load_memory trace.json control.json > loads.csv
+```
+
+The trace matches each local BF16 allocation to its completed free and
+checks the previous conversion event before materializing the next
+module. Gate/Up and Down count as a single routed expert module, with
+two source tensors. The comparator checks EP ownership, HiF8 weights
+and scales, and fixed graph outputs. Inspect `peak_layers`,
+`pending_reads` and `peak_delta_bytes` per rank. A failed residency
+check exits nonzero after writing the measurements.
+
+The loader peak excludes KV cache allocation and graph capture.
+The source limit covers only the targeted BF16 weights. Retained BF16
+parameters and temporary conversion buffers also contribute to the
+loader peak. Both runs quantize online, so their elapsed times cannot
+measure startup overhead against BF16 inference.
+
 ### Convert Qwen3.5 block FP8 directly to HiF8
 
 The same recipe works with the BF16 Qwen3.5-35B-A3B source. This example

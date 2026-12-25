@@ -566,3 +566,184 @@ def test_reject_incomplete_timing(fault):
         r["bench"]["1"]["samples"].pop()
     with pytest.raises(ValueError):
         list(timing_rows(r))
+
+
+def load_pair():
+    from copy import deepcopy
+
+    from tools.profiling.compare_glm5_load_memory import source_shapes
+    from tools.profiling.probe_glm5_hif8 import BATCHES, settings
+
+    _, trace, _ = hif8_pair_fixture()
+    trace.update(
+        cards=list("0246"),
+        ranks=trace["ranks"][:4],
+        config=settings("online", 4),
+        load_audit="trace",
+        loads=[],
+        trials=[],
+    )
+    for b in BATCHES:
+        trace["trials"].append(
+            dict(
+                batch=b,
+                prompt_length=128,
+                steps=[[[128] * b] + [[1] * b] * 15] * 4,
+                replays=[{str(b): 15}] * 4,
+                finish=["length"] * b,
+                tokens=[[1] * 16] * b,
+            )
+        )
+    for key in ("before", "after"):
+        trace[key] = [dict(rank=i, count=348, peak=100) for i in range(4)]
+    shapes = source_shapes()
+    targets = layout(True, 4)
+    linear = [k for k, v in shapes.items() if len(v) == 2]
+    for i, r in enumerate(trace["ranks"]):
+        count = (i + 1) * 72
+        r.update(capacity_bytes=96 * 2**30, captured=list(BATCHES))
+        r["placement"] = {k: list(range(count - 72, count)) for k in r["placement"]}
+        for row in r["rows"]:
+            shape, n = targets[row["name"], row["key"]]
+            row.update(shape=shape, scales=n, bytes=math.prod(shape))
+        trace["loads"].append(
+            dict(
+                rank=i,
+                device=i,
+                loader="AscendOnlineLoader",
+                world=4,
+                load_seconds=1,
+                before=dict(allocated=0, peak_allocated=0),
+                after=dict(
+                    allocated=80 * 2**30, reserved=84 * 2**30, peak_allocated=83 * 2**30, peak_reserved=85 * 2**30
+                ),
+                hif8=linear,
+                converted=linear,
+                bf16={
+                    "lm_head.weight": 2048,
+                    **{name + "." + key + "_offset": 2 * n for (name, key), (_, n) in targets.items()},
+                },
+            )
+        )
+    control = deepcopy(trace)
+    control["load_audit"] = "control"
+    for i, load in enumerate(trace["loads"]):
+        units = {}
+        for j, (key, shape) in enumerate(shapes.items()):
+            expert = len(shape) == 3
+            size = math.prod(shape) * 2
+            unit = units[key] = dict(
+                shape=shape,
+                layer=key.rsplit(".", 1)[0] if expert else key,
+                size=size,
+                block_bytes=size,
+                alloc=j * 4,
+                free=j * 4 + 2,
+                conversion=80 * 2**30,
+                prior_read_done=True,
+            )
+            if expert:
+                labels = ["w1", "w3"] if key.endswith("w13_weight") else ["w2"]
+                unit["expert_ids"] = [idx for idx in range((i + 1) * 72) for _ in labels]
+                unit["shards"] = [[label, "cpu", "torch.bfloat16", 4096 * 2048] for label in labels] * ((i + 1) * 72)
+                if key.endswith("w13_weight"):
+                    unit["free"] += 5
+            else:
+                labels = [0, 1] if key.endswith("gate_up_proj") else [None]
+                unit["shards"] = [[slot, "cpu", "torch.bfloat16", size * 2 // len(labels)] for slot in labels]
+        load.update(trace_length=600000, history_limit=2_000_000, units=units)
+    return trace, control
+
+
+def test_glm_load_live_sources():
+    from tools.profiling.compare_glm5_load_memory import compare as audit
+
+    trace, control = load_pair()
+    rows = audit(trace, control)
+    assert len(rows) == 4
+    for r in rows:
+        assert r["passed"] and r["modules"] == 132 and r["tensors"] == 174
+        assert r["peak_layers"] == 1 and r["peak_tensors"] == 2 and r["peak_source_bytes"] == 3456 * 2**20
+        assert r["target_bytes"] == 76629049344 and r["offset_bytes"] == 50036736
+        assert r["source_bytes"] == 2 * r["code_bytes"] == 2 * 76478939136
+    first, second, *_ = trace["loads"][0]["units"].values()
+    first["free"] = second["alloc"] + 1
+    second["prior_read_done"] = False
+    row = audit(trace, control)[0]
+    assert row["peak_layers"] == 2 and row["pending_reads"] == 1 and not row["passed"]
+    assert row["peak_source_bytes"] == row["local_limit_bytes"]
+    first["free"] = 2
+    assert not audit(trace, control)[0]["passed"]
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "free",
+        "duplicate",
+        "shard",
+        "ep",
+        "retained",
+        "digest",
+        "replay",
+        "control",
+        "truncated",
+        "capacity",
+        "partial",
+        "offset",
+    ],
+)
+def test_reject_glm_load_fault(fault):
+    from tools.profiling.compare_glm5_load_memory import compare as audit
+
+    trace, control = load_pair()
+    load = trace["loads"][0]
+    units = load["units"]
+    first = next(iter(units.values()))
+    if fault == "free":
+        first["free"] = first["alloc"]
+    elif fault == "duplicate":
+        units["language_model.model.layers.3.mlp.experts.w13_weight"]["expert_ids"][0] = 1
+    elif fault == "shard":
+        first["shards"].pop()
+    elif fault == "ep":
+        for record in (trace, control):
+            next(iter(record["ranks"][0]["placement"].values()))[0] = 72
+    elif fault == "retained":
+        for record in (trace, control):
+            record["loads"][0]["bf16"]["language_model.model.layers.3.mlp.experts.routed_experts.w2_weight"] = 1
+    elif fault == "digest":
+        control["ranks"][0]["rows"][0]["digest"] = "c" * 64
+    elif fault == "replay":
+        trace["trials"][0]["replays"].pop()
+    elif fault == "control":
+        control["loads"][0]["units"] = {}
+    elif fault == "offset":
+        for rec in (trace, control):
+            rec["loads"][0]["bf16"].popitem()
+    elif fault == "capacity":
+        load["after"]["allocated"] = 1
+    elif fault == "partial":
+        for name, u in units.items():
+            if name.endswith("w13_weight"):
+                u["free"] = u["alloc"] + 2
+                break
+    else:
+        load["trace_length"] = 2_000_000
+    with pytest.raises(ValueError):
+        audit(trace, control)
+
+
+def test_glm_disposed_sparse_attention():
+    from tools.profiling.compare_glm5_load_memory import compare as audit
+
+    trace, control = load_pair()
+    for rec in (trace, control):
+        rec["loads"][0]["bf16"].update(
+            {f"language_model.model.layers.{i}.self_attn.kv_b_proj.weight": 0 for i in range(3, 45, 4)}
+        )
+    assert audit(trace, control)[0]["passed"]
+    for rec in (trace, control):
+        rec["loads"][0]["bf16"]["language_model.model.layers.2.self_attn.kv_b_proj.weight"] = 0
+    with pytest.raises(ValueError, match="retained"):
+        audit(trace, control)

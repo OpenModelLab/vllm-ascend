@@ -44,8 +44,11 @@ class SourceTrace:
         if not all(getattr(layer, key).is_meta for key in keys):
             raise RuntimeError(f"{name}: repeated or non-meta source")
         shards = []
+        experts = {}
         for param, bound in info.loaded_weights:
             args = bound.arguments
+            if "expert_id" in args:
+                experts.setdefault(param, []).append(args["expert_id"])
             w = args["loaded_weight"]
             shards.append(
                 [param, args.get("loaded_shard_id", args.get("shard_id")), str(w.device), str(w.dtype), w.numel()]
@@ -75,6 +78,8 @@ class SourceTrace:
                 shards=[s[1:] for s in shards if s[0] == key],
                 prior_read_done=prior_read_done,
             )
+            if key in experts:
+                self.units[unit]["expert_ids"] = experts[key]
 
     def observe_quantize(self, weight, scale_alg):
         return self.record_conversion(self.quantize, weight, scale_alg)
@@ -90,10 +95,10 @@ class SourceTrace:
         unit["conversion"] = torch.npu.memory_allocated()
         return result
 
-    def observe(self, stack):
+    def observe(self, stack, history_limit=500000):
         memory = torch.npu.memory
         memory._record_memory_history(
-            enabled="all", context=None, stacks="python", max_entries=500000, clear_history=True
+            enabled="all", context=None, stacks="python", max_entries=history_limit, clear_history=True
         )
         stack.callback(memory._record_memory_history, enabled=None)
         stack.enter_context(patch.object(layerwise, "materialize_layer", self.materialize_source))
@@ -121,6 +126,7 @@ class LoadPeakWorker(NPUWorker):
 
     trace_sources = False
     parallel_load = False
+    history_limit = 500000
 
     def load_model(self):
         loader = default_loader.DefaultModelLoader
@@ -134,7 +140,7 @@ class LoadPeakWorker(NPUWorker):
             observer = SourceTrace() if self.trace_sources else None
             with ExitStack() as stack:
                 if observer:
-                    observer.observe(stack)
+                    observer.observe(stack, self.history_limit)
                 torch.npu.synchronize()
                 torch.npu.reset_peak_memory_stats()
                 before = _stats()
@@ -152,7 +158,7 @@ class LoadPeakWorker(NPUWorker):
                 if self.parallel_load:
                     self.report.update(rank=self.rank, device=torch.npu.current_device(), world=world)
                 if observer:
-                    self.report.update(observer.finish())
+                    self.report.update(observer.finish(), history_limit=self.history_limit)
             self.report["bf16"] = {name: p.nbytes for name, p in model.named_parameters() if p.dtype == torch.bfloat16}
             self.report["hif8"] = [
                 name
@@ -191,3 +197,8 @@ class ParallelLoadWorker(LoadPeakWorker):
 
 class ParallelTraceWorker(ParallelLoadWorker):
     trace_sources = True
+
+
+class GlmTraceWorker(ParallelTraceWorker):
+    # Chunked HiF8 encoding generates many temporary allocations on TP4.
+    history_limit = 2_000_000

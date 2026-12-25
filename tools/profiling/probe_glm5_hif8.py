@@ -66,10 +66,33 @@ class PrecisionAudit(GlmGraphAudit):
         return json.dumps(verify_rank(self.get_model(), Path(root), self.rank))
 
 
-def run(model, source, payload, reference=False, interim=None, offline=None, digests=False, world=8, timing=False):
+def run(
+    model,
+    source,
+    payload,
+    reference=False,
+    interim=None,
+    offline=None,
+    digests=False,
+    world=8,
+    timing=False,
+    load_audit=None,
+):
     from vllm import LLM, SamplingParams
 
-    verify(**payload)
+    if load_audit is None:
+        verify(**payload)
+    elif (
+        load_audit not in ("control", "trace")
+        or payload is not None
+        or source != "online"
+        or world != 4
+        or not digests
+        or reference
+        or interim
+        or timing
+    ):
+        raise ValueError("Load audit requires online --tp 4 --digests without GPQA, timing or reconstruction")
     cards = os.environ["ASCEND_RT_VISIBLE_DEVICES"].split(",")
     if (source == "offline") != (offline is not None) or (offline is not None and not digests):
         raise ValueError("Offline mode requires --offline and --digests")
@@ -104,7 +127,16 @@ def run(model, source, payload, reference=False, interim=None, offline=None, dig
     cfg = settings(source, world)
     started_ns = time.time_ns()
     start = time.perf_counter()
-    llm = LLM(model=str(offline or model), worker_extension_cls="tools.profiling.probe_glm5_hif8.PrecisionAudit", **cfg)
+    worker = {}
+    if load_audit:
+        cls = "GlmTraceWorker" if load_audit == "trace" else "ParallelLoadWorker"
+        worker["worker_cls"] = "tools.profiling.online_quant_worker." + cls
+    llm = LLM(
+        model=str(offline or model),
+        **worker,
+        worker_extension_cls="tools.profiling.probe_glm5_hif8.PrecisionAudit",
+        **cfg,
+    )
     try:
         ready = time.perf_counter() - start
         print("READY", source, ready, flush=True)
@@ -124,6 +156,38 @@ def run(model, source, payload, reference=False, interim=None, offline=None, dig
         for b in BATCHES:
             trials.append(graph_trial(llm, params, b, 128, fixed=True))
             print("REPLAY", b, trials[-1]["replays"], flush=True)
+        if load_audit:
+            after = llm.collective_rpc("glm_addresses")
+            loads = sorted(map(json.loads, llm.collective_rpc("online_load_report")), key=lambda x: x["rank"])
+            for load in loads:
+                if load_audit == "trace":
+                    print(
+                        "HISTORY",
+                        load["rank"],
+                        load["trace_length"],
+                        load["history_limit"],
+                        sum("free" in unit for unit in load["units"].values()),
+                        flush=True,
+                    )
+                for unit in load.get("units", {}).values():
+                    unit.pop("address")
+                    unit.pop("stream", None)
+            print(
+                "PEAK", [(r["rank"], r["after"]["peak_allocated"], len(r.get("units", {}))) for r in loads], flush=True
+            )
+            return dict(
+                source=source,
+                cards=cards,
+                config=cfg,
+                hashes=hashes,
+                ready=ready,
+                ranks=ranks,
+                before=before,
+                after=after,
+                trials=trials,
+                load_audit=load_audit,
+                loads=loads,
+            )
         runs = []
         for _ in range(2):
             llm.collective_rpc("start_batch_trace")
@@ -174,7 +238,8 @@ if __name__ == "__main__":
     p.add_argument("model", type=Path)
     p.add_argument("source", choices=["bf16", "online", "offline"])
     p.add_argument("output", type=Path)
-    p.add_argument("inputs", type=Path)
+    p.add_argument("inputs", type=Path, nargs="?")
+    p.add_argument("--load-audit", choices=("control", "trace"), help="TP4 cold load and graph checks without GPQA")
     p.add_argument("--reference", action="store_true", help="Check the HiF8 projections after measurement")
     p.add_argument("--interim", type=Path, help="Private snapshot of measurements before reconstruction")
     p.add_argument("--offline", type=Path, help="Sealed temporary ModelSlim checkpoint")
@@ -182,19 +247,22 @@ if __name__ == "__main__":
     p.add_argument("--tp", type=int, choices=(4, 8), default=8)
     p.add_argument("--timing", action="store_true", help="Record queue and prefill timing plus rotated short trials")
     args = p.parse_args()
+    if bool(args.inputs) == bool(args.load_audit):
+        p.error("Provide either GPQA inputs or --load-audit")
     with args.output.open("x") as f:
         args.output.chmod(0o600)
         json.dump(
             run(
                 args.model,
                 args.source,
-                json.loads(args.inputs.read_bytes()),
+                json.loads(args.inputs.read_bytes()) if args.inputs else None,
                 args.reference,
                 args.interim,
                 args.offline,
                 args.digests,
                 args.tp,
                 args.timing,
+                args.load_audit,
             ),
             f,
             allow_nan=False,
