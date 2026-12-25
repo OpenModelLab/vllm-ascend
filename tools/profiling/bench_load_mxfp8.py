@@ -28,11 +28,11 @@ def shards(model):
     return files
 
 
-def residency(model, *, refill=False):
+def residency(model, *, refill=False, files=None):
     """Query mincore. Optionally read missing ranges after recording their state."""
     libc = ctypes.CDLL(None, use_errno=True)
     pages = resident = size = 0
-    for path in shards(model):
+    for path in shards(model) if files is None else files:
         with path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_COPY) as mapping:
             length = len(mapping)
             count = (length + mmap.PAGESIZE - 1) // mmap.PAGESIZE

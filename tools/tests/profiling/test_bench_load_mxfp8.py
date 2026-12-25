@@ -250,3 +250,131 @@ def test_idle_gate_never_starts_on_busy_card(monkeypatch, available):
         with pytest.raises(RuntimeError, match="device in use"):
             bench.guard(None, idle_timeout=40)
         assert clock[0] == 40
+
+
+def warm_trial(moe):
+    from tools.profiling.bench_load_hif8 import ORDER, config
+    from tools.profiling.compare_load_hif8 import expected_layout
+
+    meta = {}
+    for key, n in (("source", 14 if moe else 5), ("offline", 41 if moe else 5)):
+        size = 100 if key == "source" else 20
+        meta[key] = dict(
+            files={f"{i}.safetensors": [size, "a" * 64] for i in range(n)}, config="b" * 64, index="a" * 64
+        )
+    rows = []
+    for i, order in enumerate(ORDER, 1):
+        for mode in order:
+            seconds = {"online": 12, "bf16": 10, "offline": 8}[mode]
+            files = meta["offline" if mode == "offline" else "source"]["files"]
+            rows.append(
+                dict(
+                    mode=mode,
+                    moe=moe,
+                    round=i,
+                    pid=len(rows) + 1,
+                    card="1",
+                    loader="AscendOnlineLoader" if mode == "online" else "DefaultModelLoader",
+                    config=config(mode, moe),
+                    layout=expected_layout(moe, mode),
+                    tokens=[0 if mode == "bf16" else 1] * 8,
+                    identity=("a" if mode == "offline" else "b") * 64,
+                    checkpoint_bytes=sum(x[0] for x in files.values()),
+                    pages=len(files),
+                    resident=len(files),
+                    seconds=seconds,
+                    load_return_s=seconds - 1,
+                    init_s=seconds + 2,
+                    cache_check_s=0.001,
+                    before=0,
+                    allocated=29,
+                    peak=40,
+                )
+            )
+    return dict(rows=rows, meta=meta)
+
+
+@pytest.mark.parametrize("moe", [False, True])
+def test_hif8_warm_balanced_starts(moe):
+    from tools.profiling.compare_load_hif8 import compare
+
+    trial = warm_trial(moe)
+    result = compare(trial)
+    assert result["within_20pct"] and result["vs_bf16"] == pytest.approx(0.2)
+    assert result["vs_offline"] == pytest.approx(0.5)
+    assert result["paired_vs_bf16"] == pytest.approx([0.2] * 6)
+    for row in trial["rows"]:
+        if row["mode"] == "online":
+            row["seconds"] += 0.001
+    assert not compare(trial)["within_20pct"]
+
+
+@pytest.mark.parametrize(
+    "fault",
+    ["card", "order", "file", "page", "process", "method", "size", "expert", "tokens", "loader", "nan", "offset"],
+)
+def test_hif8_warm_incomplete(fault):
+    from tools.profiling.compare_load_hif8 import compare
+
+    trial = warm_trial(True)
+    rows = trial["rows"]
+    ref, online, offline = rows[:3]
+    expert = online["layout"]["language_model.model.layers.0.mlp.experts.routed_experts.w13_weight"]
+    if fault == "card":
+        online["card"] = "7"
+    elif fault == "order":
+        rows[0], rows[1] = rows[1], rows[0]
+    elif fault == "file":
+        online["identity"] = "c" * 64
+    elif fault == "page":
+        online["resident"] -= 1
+    elif fault == "process":
+        online["pid"] = offline["pid"]
+    elif fault == "method":
+        expert[0] = "AscendFusedMoEMethod"
+    elif fault == "size":
+        ref["checkpoint_bytes"] += 1
+    elif fault == "expert":
+        expert[1]["w13_weight_scale"][0][0] = 1
+    elif fault == "tokens":
+        offline["tokens"][0] += 1
+    elif fault == "loader":
+        online["loader"] = ref["loader"]
+    elif fault == "nan":
+        online["seconds"] = float("nan")
+    else:
+        del expert[1]["w13_weight_offset"]
+    with pytest.raises(ValueError):
+        compare(trial)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux sealed memory files")
+def test_hif8_stage_closed_and_immutable(tmp_path):
+    from contextlib import ExitStack
+
+    from tools.profiling.bench_load_hif8 import sealed_status, stage
+
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    (src / "config.json").write_text("{}")
+    (src / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"a": "a.safetensors"}}))
+    (src / "a.safetensors").write_bytes(b"a" * 4096)
+    with ExitStack() as stack:
+        stage(src, dst, stack)
+        assert sealed_status(dst)["checkpoint_bytes"] == 4096
+        with pytest.raises(PermissionError):
+            (dst / "a.safetensors").write_bytes(b"b")
+        with pytest.raises(ValueError):
+            sealed_status(src)
+    assert not (dst / "a.safetensors").exists()
+    assert (src / "a.safetensors").read_bytes() == b"a" * 4096
+
+
+def test_reject_inconsistent_hif8_page_totals():
+    from tools.profiling.compare_load_hif8 import compare
+
+    trial = warm_trial(False)
+    for row in trial["rows"]:
+        row["pages"] = row["resident"] = 1
+    with pytest.raises(ValueError, match="file pages"):
+        compare(trial)

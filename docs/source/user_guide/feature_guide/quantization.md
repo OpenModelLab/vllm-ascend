@@ -618,6 +618,38 @@ parameters and temporary conversion buffers also contribute to the
 loader peak. Both runs quantize online, so their elapsed times cannot
 measure startup overhead against BF16 inference.
 
+### Measure Qwen BF16 and HiF8 startup on one A5
+
+Use a local BF16 Qwen3-8B or Qwen3.5-35B-A3B checkpoint. This Linux
+benchmark needs enough host memory to stage the input and exported
+checkpoint. It checks for three times the input size plus 128 GiB of
+available RAM. Reserve 16 GiB of shared memory for temporary export
+files. Run from the vllm-ascend repository with one idle physical card.
+
+```bash
+export ASCEND_RT_VISIBLE_DEVICES=0 OMP_NUM_THREADS=4
+export VLLM_USE_V2_MODEL_RUNNER=1 VLLM_ENABLE_V1_MULTIPROCESSING=0
+export VLLM_WORKER_MULTIPROC_METHOD=spawn HCCL_OP_EXPANSION_MODE=AIV
+export PYTHONPATH="$PWD:$PYTHONPATH"
+python -B -m tools.profiling.bench_load_hif8 "$MODEL" warm.json
+python -B -m tools.profiling.compare_load_hif8 warm.json
+```
+
+For Qwen3.5-35B-A3B, pass `--moe` to the first command and select a
+fresh output name for both commands. Only the language model runs.
+The benchmark exports a temporary offline reference in a separate
+process. The BF16 baseline and ordered online loader share the same
+sealed memory files. The offline loader reads the exported HiF8 files.
+Each run requires full file-page residency immediately before timing.
+
+Each of the six possible startup orders runs once, with one fresh
+process per configuration. The interval starts at weight loading and
+ends after layout processing and device synchronization. Compare the
+median online duration with the BF16 and offline medians separately.
+Inspect the six paired differences for variability. These measurements
+cover warm file pages only. Export, staging and KV cache setup are
+outside the timed interval.
+
 ### Convert Qwen3.5 block FP8 directly to HiF8
 
 The same recipe works with the BF16 Qwen3.5-35B-A3B source. This example
