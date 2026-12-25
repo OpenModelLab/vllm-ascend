@@ -68,9 +68,8 @@ class TestInt8Experts(TestBase):
                 cfg.resolve_quant_method_cls(LinearBase, "model.shared_expert.down_proj")[-1],
                 AscendOnlineInt8LinearMethod,
             )
-        cfg = AscendOnlineQuantizationConfig(QuantizationConfigArgs(moe={"weight": "int8_per_channel_static"}))
-        with self.assertRaisesRegex(ValueError, "explicit"):
-            cfg.resolve_quant_method_cls(RoutedExperts, "model.experts")
+        with self.assertRaisesRegex(ValueError, "moe.activation.*explicit"):
+            AscendOnlineQuantizationConfig(QuantizationConfigArgs(moe={"weight": "int8_per_channel_static"}))
 
     def test_creation_rejects_unsupported_layouts(self):
         for field, value in (("has_bias", True), ("w13_num_shards", 1), ("num_logical_experts", 3)):

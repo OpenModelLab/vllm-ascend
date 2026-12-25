@@ -30,6 +30,7 @@ from vllm.model_executor.layers.quantization.online.mxfp8 import Mxfp8OnlineLine
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kInt8StaticChannelSym,
+    kMxfp8Static,
 )
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 
@@ -46,38 +47,71 @@ from vllm_ascend.quantization.methods.online.lm_head import (
 from vllm_ascend.quantization.methods.online.moe import AscendOnlineFusedMoEMethod
 
 
+def _validate_online_spec(field: str, spec: QuantSpec | str | None) -> None:
+    """Reject invalid recipes even for patterns that never match a model layer."""
+    if spec is None:
+        return
+    if isinstance(spec, str):
+        # vLLM expands top-level shorthands, but retains strings in targets
+        # until the layer kind is known. Only MXFP8 has a supported shorthand.
+        if spec != "mxfp8":
+            raise NotImplementedError(
+                f"OQ_CAPABILITY: {field}={spec!r} is unsupported. Use 'mxfp8' or an explicit "
+                "weight and activation pair for dynamic INT8 or HiF8."
+            )
+        return
+
+    # Older vLLM versions may lack these keys. Never match an omitted field to None.
+    hif8_keys = {
+        QUANT_KEY_NAMES[name]
+        for name in ("hif8_per_channel_static", "hif8_per_tensor_dynamic")
+        if name in QUANT_KEY_NAMES
+    }
+    if spec.weight in hif8_keys or spec.activation in hif8_keys:
+        if (
+            field in ("lm_head", "draft_lm_head")
+            or spec.hadamard_size is not None
+            or spec.weight is None
+            or spec.weight != QUANT_KEY_NAMES.get("hif8_per_channel_static")
+            or spec.activation is None
+            or spec.activation != AscendOnlineHiF8LinearMethod.activation_quant_key
+        ):
+            raise ValueError(
+                f"OQ_CAPABILITY: {field}: HiF8 requires static channel weights and dynamic tensor activations"
+            )
+        return
+
+    # The checkpoint backend owns activation-only overrides. The draft
+    # head is configured by speculative decoding, outside main-model dispatch.
+    if field == "draft_lm_head" or spec.weight is None:
+        return
+    if spec.hadamard_size is not None:
+        raise NotImplementedError(f"OQ_CAPABILITY: {field}.hadamard_size is unsupported on Ascend")
+    if spec.weight == kInt8StaticChannelSym:
+        method = AscendOnlineInt8MoEMethod if field == "moe" else AscendOnlineInt8LinearMethod
+    elif spec.weight == kMxfp8Static:
+        method = AscendOnlineFusedMoEMethod if field == "moe" else AscendOnlineLinearMethod
+    else:
+        raise NotImplementedError(
+            f"OQ_CAPABILITY: {field}.weight={spec.weight} is unsupported. "
+            "Linear and MoE recipes include MXFP8, dynamic INT8 and HiF8."
+        )
+    # Linear, MoE and the main head share the same activation policy.
+    try:
+        method.resolve_activation_quant_key(spec.activation, explicit="activation" in spec.fields_set)
+    except ValueError as exc:
+        raise ValueError(f"OQ_CAPABILITY: {field}.activation: {exc}") from exc
+
+
 @register_quantization_config("online")
 class AscendOnlineQuantizationConfig(OnlineQuantizationConfig):
     """Keep upstream target matching, packed-layer checks and coverage reporting."""
 
     def __init__(self, args: QuantizationConfigArgs):
-        # Older vLLM versions do not define the keys. In particular, avoid
-        # treating a missing key as an omitted activation.
-        hif8_keys = {
-            QUANT_KEY_NAMES[name]
-            for name in ("hif8_per_channel_static", "hif8_per_tensor_dynamic")
-            if name in QUANT_KEY_NAMES
-        }
-        for kind, spec in (
-            ("linear", args.linear),
-            ("moe", args.moe),
-            ("lm_head", args.lm_head),
-            ("draft_lm_head", args.draft_lm_head),
-            *(("target", t) for t in (args.targets or {}).values()),
-        ):
-            if not isinstance(spec, QuantSpec) or not (spec.weight in hif8_keys or spec.activation in hif8_keys):
-                continue
-            if (
-                kind not in ("linear", "moe", "target")
-                or spec.hadamard_size is not None
-                or spec.weight is None
-                or spec.weight != QUANT_KEY_NAMES.get("hif8_per_channel_static")
-                or spec.activation is None
-                or spec.activation != AscendOnlineHiF8LinearMethod.activation_quant_key
-            ):
-                raise ValueError(
-                    "OQ_CAPABILITY: HiF8 Linear/MoE requires static channel weights and dynamic tensor activations"
-                )
+        for field in ("linear", "moe", "lm_head", "draft_lm_head"):
+            _validate_online_spec(field, getattr(args, field))
+        for pattern, spec in (args.targets or {}).items():
+            _validate_online_spec(f"targets[{pattern}]", spec)
         super().__init__(args)
         self.ignored_prefixes: set[str] = set()
 

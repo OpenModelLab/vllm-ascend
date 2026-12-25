@@ -167,9 +167,10 @@ class TestAscendFp8Config(TestBase):
             self.assertRaisesRegex(ValueError, "conflicts with fp8_mode=native"),
         ):
             resolve_quant_method(cfg, layer, "model.proj")
-        cfg.online_quantization_config = OnlineQuantizationConfig(QuantizationConfigArgs(linear="fp8_per_tensor"))
-        with self.assertRaisesRegex(NotImplementedError, "OQ_CAPABILITY:.*MXFP8, dynamic INT8 and HiF8"):
-            resolve_quant_method(cfg, layer, "model.proj")
+        previous = cfg.online_quantization_config
+        with self.assertRaisesRegex(NotImplementedError, "OQ_CAPABILITY: linear.weight.*MXFP8, dynamic INT8 and HiF8"):
+            cfg.online_quantization_config = OnlineQuantizationConfig(QuantizationConfigArgs(linear="fp8_per_tensor"))
+        self.assertIs(cfg.online_quantization_config, previous)
 
         int8 = dict(weight="int8_per_channel_static", activation="int8_per_token_dynamic")
         cfg.online_quantization_config = OnlineQuantizationConfig(QuantizationConfigArgs(linear=int8, moe=int8))

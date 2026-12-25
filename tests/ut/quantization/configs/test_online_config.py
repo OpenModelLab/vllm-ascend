@@ -65,12 +65,46 @@ class TestOnlineLinear(TestBase):
         torch.nn.Module.__init__(layer)
         self.assertIsInstance(cfg.get_quant_method(layer, "model.skip"), AscendUnquantizedLinearMethod)
 
+    def test_reject_invalid_unmatched_targets_at_construction(self):
+        for target, error in (
+            ("int8_per_channel_weight_only", NotImplementedError),
+            ("fp8_per_channel", NotImplementedError),
+            (dict(weight="int8_per_channel_static"), ValueError),
+            (dict(weight="mxfp8", activation=None), ValueError),
+            (dict(weight="mxfp8", hadamard_size=32), NotImplementedError),
+            (dict(weight="hif8_per_channel_static", activation="mxfp8"), ValueError),
+        ):
+            with self.subTest(target=target):
+                args = QuantizationConfigArgs(targets={"*.valid": "mxfp8", "*.missing": target})
+                with self.assertRaisesRegex(error, r"targets\[\*\.missing\]"):
+                    AscendOnlineQuantizationConfig(args)
+
+    def test_validation_does_not_consume_coverage_or_activation_overrides(self):
+        args = QuantizationConfigArgs(
+            targets={"*.proj": "mxfp8", "*.override": {"activation": None}, "*.unused": {"weight": "mxfp8"}}
+        )
+        cfg = AscendOnlineQuantizationConfig(args)
+        self.assertEqual(cfg.unmatched_target_patterns, list(args.targets))
+        self.assertIsNone(cfg.resolve_quant_method_cls(LinearBase, "model.override"))
+        self.assertIn("activation", args.targets["*.override"].fields_set)
+        self.assertIsNone(args.targets["*.override"].activation)
+        self.assertIs(cfg.resolve_quant_method_cls(LinearBase, "model.proj")[-1], AscendOnlineLinearMethod)
+        self.assertEqual(cfg.unmatched_target_patterns, ["*.unused"])
+
+    def test_reject_invalid_moe_activation_before_layer_selection(self):
+        for weight in ("int8_per_channel_static", "mxfp8"):
+            with self.subTest(weight=weight):
+                args = QuantizationConfigArgs(moe={"weight": weight, "activation": None})
+                with self.assertRaisesRegex(ValueError, r"moe\.activation"):
+                    AscendOnlineQuantizationConfig(args)
+
     def test_reject_unsupported_recipes(self):
         for key in ("fp8_per_tensor", "fp8_per_block"):
-            with self.subTest(key=key):
-                cfg = AscendOnlineQuantizationConfig(QuantizationConfigArgs(linear=key))
-                with self.assertRaisesRegex(NotImplementedError, "OQ_CAPABILITY:.*MXFP8, dynamic INT8 and HiF8"):
-                    cfg.resolve_quant_method_cls(LinearBase, "model.layer")
+            with (
+                self.subTest(key=key),
+                self.assertRaisesRegex(NotImplementedError, "OQ_CAPABILITY:.*MXFP8, dynamic INT8 and HiF8"),
+            ):
+                AscendOnlineQuantizationConfig(QuantizationConfigArgs(linear=key))
         with self.assertRaisesRegex(ValueError, "dynamic MXFP8"):
             AscendOnlineLinearMethod.resolve_activation_quant_key(None, explicit=True)
 

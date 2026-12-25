@@ -38,9 +38,8 @@ class TestHead(TestBase):
     def test_auxiliary_head_and_weight_only(self):
         cfg = AscendOnlineQuantizationConfig(QuantizationConfigArgs(lm_head=INT8))
         self.assertIsNone(cfg.resolve_quant_method_cls(ParallelLMHead, "markov_w2"))
-        cfg = AscendOnlineQuantizationConfig(QuantizationConfigArgs(lm_head={"weight": INT8["weight"]}))
         with self.assertRaisesRegex(ValueError, "int8_per_token_dynamic"):
-            cfg.resolve_quant_method_cls(ParallelLMHead, "lm_head")
+            AscendOnlineQuantizationConfig(QuantizationConfigArgs(lm_head={"weight": INT8["weight"]}))
 
     @patch("vllm_ascend.ops.vocab_parallel_embedding._resolve_vocab_parallel_plan")
     @patch("vllm.model_executor.parameter.get_tensor_model_parallel_rank", new=lambda: 0)
