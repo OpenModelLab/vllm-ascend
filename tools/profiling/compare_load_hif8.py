@@ -8,7 +8,7 @@ import re
 from pathlib import Path
 from statistics import median
 
-from tools.profiling.bench_load_hif8 import METHODS, MODES, ORDER, config, read_cold_prefix, shapes
+from tools.profiling.bench_load_hif8 import METHODS, MODES, ORDER, config, launch_plan, read_cold_prefix, shapes
 
 
 def expected_layout(moe, mode):
@@ -360,6 +360,74 @@ def compare_io_policies(lazy, prefetched, log):
     )
 
 
+def compare_paired_io(trial, log):
+    """Check adjacent lazy/prefetch loads against one private cold checkpoint."""
+    if (
+        trial.get("paired_io") is not True
+        or trial.get("cache") != "cold"
+        or "prefetch" in trial
+        or len(trial.get("stages", [])) != 1
+    ):
+        raise ValueError("Expected one paired cold stage")
+    rows = trial["rows"]
+    plan = list(launch_plan(paired_io=True))
+    parts = re.split(r"(?m)^POLICY (lazy|prefetch)\s*$", log)
+    if len(rows) != len(plan) or len(parts) != 1 + 2 * len(plan):
+        raise ValueError("Incomplete paired I/O run")
+    if re.search(r"(?m)^(?:START|TRIAL|POLICY) |OQ_SUMMARY |Failed to prefetch", parts[0]):
+        raise ValueError("Unexpected log before first policy")
+    suites = {
+        name: dict(meta=trial["meta"], stages=trial["stages"], rows=[], cache="cold", prefetch=name == "prefetch")
+        for name in ("lazy", "prefetch")
+    }
+    logs = {name: [] for name in suites}
+    last = 0
+    for index, (row, (number, mode, ahead)) in enumerate(zip(rows, plan, strict=True)):
+        label, lines = parts[1 + 2 * index : 3 + 2 * index]
+        if (
+            label != ("prefetch" if ahead else "lazy")
+            or (row["round"], row["mode"]) != (number, mode)
+            or row["config"]["safetensors_load_strategy"] != label
+        ):
+            raise ValueError("Invalid paired policy or launch order")
+        start, end = row["start_ns"], row["end_ns"]
+        if (
+            type(start) is not int
+            or type(end) is not int
+            or not last < start < end
+            or end - start < row["init_s"] * 1e9
+        ):
+            raise ValueError("Overlapping or truncated paired launch")
+        last = end
+        if not ahead and ("Prefetching checkpoint files" in lines or "Failed to prefetch" in lines):
+            raise ValueError("Unexpected prefetch event in lazy run")
+        if len(re.findall(r"(?m)^START ", lines)) != 1 or len(re.findall(r"(?m)^TRIAL ", lines)) != 1:
+            raise ValueError("Expected one launch per policy section")
+        suites[label]["rows"].append(row)
+        logs[label].append(lines)
+    joined = {name: "\n".join(sections) for name, sections in logs.items()}
+    result = compare_io_policies(suites["lazy"], suites["prefetch"], joined["prefetch"])
+    for name, suite in suites.items():
+        result[name]["conversions"] = audit_conversions(suite, joined[name])
+    pairs = []
+    for first, second in zip(rows[::2], rows[1::2], strict=True):
+        policy = first["config"]["safetensors_load_strategy"]
+        lazy, prefetched = (first, second) if policy == "lazy" else (second, first)
+        pairs.append(
+            dict(
+                round=first["round"],
+                mode=first["mode"],
+                first=policy,
+                gap_s=(second["start_ns"] - first["end_ns"]) / 1e9,
+                lazy_s=lazy["seconds"],
+                prefetch_s=prefetched["seconds"],
+                prefetch_vs_lazy=prefetched["seconds"] / lazy["seconds"] - 1,
+            )
+        )
+    result["pairs"] = pairs
+    return result
+
+
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("record", type=Path)
@@ -375,7 +443,23 @@ if __name__ == "__main__":
     )
     cli.add_argument("--prior-journal", type=Path, help="Original interrupted cold journal for a single restart")
     cli.add_argument("--prior-log", type=Path, help="Original benchmark log for that journal")
+    cli.add_argument("--paired-log", type=Path, help="Combined benchmark log from one --paired-io run")
     args = cli.parse_args()
+    if args.paired_log:
+        if any(
+            (
+                args.lazy_record,
+                args.audit_log,
+                args.prefetch_log,
+                args.prior_journal,
+                args.prior_log,
+                args.incomplete_journal,
+            )
+        ):
+            cli.error("Use --paired-log alone with a complete paired record")
+        paired = compare_paired_io(json.loads(args.record.read_bytes()), args.paired_log.read_text())
+        print(json.dumps(paired, indent=2, allow_nan=False))
+        cli.exit()
     log_path = args.audit_log or args.prefetch_log
     if args.prior_journal or args.prior_log:
         if not (args.prior_journal and args.prior_log and log_path) or args.incomplete_journal:

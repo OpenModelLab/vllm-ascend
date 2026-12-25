@@ -971,3 +971,169 @@ def test_service_before_load_accounting(moe):
     data["startup_version"] = 3
     with pytest.raises(ValueError, match="version"):
         compare(data)
+
+
+@pytest.mark.parametrize("paired,prefetch", [(True, False), (False, True), (False, False)])
+def test_cold_launch_schedule(tmp_path, monkeypatch, paired, prefetch):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from tools.profiling import bench_load_hif8 as bench
+
+    model = tmp_path / "weights"
+    model.mkdir()
+    calls = []
+    evicted = []
+
+    def identity(root, path, *, evict=False):
+        if evict:
+            evicted.append(path.name)
+        return path.name
+
+    def launch(argv, *, check, timeout):
+        assert check and timeout == 3600 and "--cold-trial" in argv
+        path, output = (Path(p) for p in argv[5:7])
+        assert len(evicted) == len(calls) + 1 and evicted[-1] == path.name
+        calls.append((int(argv[argv.index("--round") + 1]), argv[argv.index("--mode") + 1], "--prefetch" in argv))
+        with output.open("x") as f:
+            json.dump({"identity": path.name, "seconds": 1, "peak": 2}, f)
+
+    monkeypatch.setattr(
+        bench, "shards", lambda _: [SimpleNamespace(stat=lambda: SimpleNamespace(st_size=15 * bench.GIB + 1))]
+    )
+    monkeypatch.setattr(bench, "check_memory", lambda *_: None)
+    monkeypatch.setattr(bench, "guard", lambda *a, **kw: None)
+    monkeypatch.setattr(bench, "stage", lambda *a, **kw: {})
+    monkeypatch.setattr(bench, "offline_copy", lambda *a, **kw: {})
+    monkeypatch.setattr(bench, "disk_identity", identity)
+    monkeypatch.setattr(bench.subprocess, "run", launch)
+    record = bench.run(
+        SimpleNamespace(
+            model=model,
+            moe=False,
+            cold_scratch=tmp_path,
+            idle_timeout=0,
+            resume=None,
+            output=tmp_path / "run.json",
+            paired_io=paired,
+            prefetch=prefetch,
+        )
+    )
+    assert len(record["rows"]) == len(calls) == (36 if paired else 18)
+    expected = [(n, m) for n, modes in enumerate(bench.ORDER, 1) for m in modes]
+    if not paired:
+        assert calls == [(n, m, prefetch) for n, m in expected]
+        assert record["prefetch"] is prefetch and "paired_io" not in record
+        return
+    assert record["paired_io"] and "prefetch" not in record
+    with pytest.raises(ValueError, match="paired I/O"):
+        bench.read_cold_prefix(tmp_path / "run.jsonl")
+    assert [(n, m) for n, m, _ in calls[::2]] == expected
+    for (_, _, first), (i, m, second), key in zip(calls[::2], calls[1::2], expected, strict=True):
+        assert (i, m) == key and first is not second
+    for position in range(3):
+        assert {(m, flag) for _, m, flag in calls[2 * position :: 6]} == {
+            (m, f) for m in bench.MODES for f in [False, True]
+        }
+
+
+@pytest.mark.parametrize("moe", [False, True])
+def test_paired_io_evidence(moe):
+    import math
+    from copy import deepcopy
+
+    from tools.profiling.bench_load_hif8 import config, launch_plan
+    from tools.profiling.compare_load_hif8 import compare_paired_io, conversion_metrics
+
+    data = warm_trial(moe)
+    event, stats = conversion_metrics(moe)
+    event["recipes"] = [json.dumps(config("online", moe)["quantization_config"]["linear"])]
+    ids = dict(offline="a" * 64, source="b" * 64)
+    data.update(paired_io=True, cache="cold", stages=[dict(start=0, identities=ids)])
+    originals = data["rows"]
+    data["rows"] = []
+    lines = []
+    for i, (number, mode, ahead) in enumerate(launch_plan(paired_io=True)):
+        r = deepcopy(originals[i // 2])
+        cfg = config(mode, moe, cold=True, prefetch=ahead)
+        r.update(
+            config=cfg,
+            pid=i + 1,
+            resident=0,
+            allocated=stats["target_bytes"],
+            peak=stats["target_bytes"] + 3,
+            start_ns=(20 * i + 1) * 10**9,
+            end_ns=(20 * i + 20) * 10**9,
+        )
+        data["rows"].append(r)
+        lines.extend([f"POLICY {cfg['safetensors_load_strategy']}", f"START {number} {mode}"])
+        if ahead:
+            n = len(data["meta"]["offline" if mode == "offline" else "source"]["files"])
+            lines.append(
+                "Prefetching checkpoint files into page cache started (num_threads=2, block_size=16777216 bytes)"
+            )
+            for j in range(1, min(n, 10) + 1):
+                lines.append(f"Prefetching checkpoint files: {10 * j}% ({max(j, math.ceil(j * n / 10))}/{n})")
+            lines.append("Prefetching checkpoint files into page cache finished in 3.0s")
+        if mode == "online":
+            lines.append(f"(MainProcess pid={i + 1}) INFO OQ_SUMMARY {json.dumps(event)}")
+        lines.append(f"TRIAL {number} {mode} {r['seconds']} {r['peak']}")
+    log = "\n".join(lines)
+    report = compare_paired_io(data, log)
+    assert len(report["pairs"]) == 18
+    assert all(p["gap_s"] == 1 and p["prefetch_vs_lazy"] == 0 for p in report["pairs"])
+    assert report["prefetch"]["prefetch_seconds"] == [3.0] * 18
+    for name in ("lazy", "prefetch"):
+        assert len(report[name]["conversions"]["records"]) == 6
+    for wrong in (
+        log.replace("POLICY lazy", "POLICY prefetch", 1),
+        log.replace("START 1 bf16", "START 1 bf16\nPrefetching checkpoint files", 1),
+        log.replace("TRIAL 1 bf16", "TRIAL 1 online", 1),
+        log.replace("OQ_SUMMARY ", "missing ", 1),
+        log.replace("POLICY lazy", "", 1),
+        log.replace("finished in", "stopped in", 1),
+    ):
+        with pytest.raises(ValueError):
+            compare_paired_io(data, wrong)
+    for changed in [
+        dict(pid=1),
+        dict(start_ns=10),
+        dict(end_ns=22 * 10**9),
+        dict(identity="d" * 64),
+        dict(tokens=[9] * 8),
+    ]:
+        bad = deepcopy(data)
+        bad["rows"][1].update(changed)
+        with pytest.raises(ValueError):
+            compare_paired_io(bad, log)
+    with pytest.raises(ValueError):
+        compare_paired_io(dict(data, rows=data["rows"][:-1]), log)
+
+
+@pytest.mark.parametrize("busy", [True, False])
+def test_export_device_checked_before_first_allocation(tmp_path, monkeypatch, busy):
+    import sys
+    from types import SimpleNamespace
+
+    from tools.profiling import bench_load_hif8 as bench
+
+    calls = []
+
+    def check(where, *, idle_timeout):
+        calls.append((where, idle_timeout))
+        if busy:
+            raise RuntimeError("device in use")
+
+    def allocation(size, *, device):
+        calls.append((size, device))
+
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(empty=allocation))
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace())
+    monkeypatch.setattr(bench, "guard", check)
+    if busy:
+        with pytest.raises(RuntimeError, match="device in use"):
+            bench.prepare_export_device(tmp_path, 33)
+        assert calls == [(tmp_path, 33)]
+    else:
+        bench.prepare_export_device(tmp_path, 33)
+        assert calls == [(tmp_path, 33), (1, "npu:0")]

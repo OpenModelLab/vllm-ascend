@@ -127,9 +127,20 @@ def sealed_status(model):
     )
 
 
-def export_child(model, moe, pipe):
+def prepare_export_device(scratch, idle_timeout):
+    # Imports and CPU preprocessing can take long enough for another job
+    # to take the card after the parent's initial check.
+    import torch
+    import torch_npu  # noqa: F401
+
+    guard(scratch, idle_timeout=idle_timeout)
+    torch.empty(1, device="npu:0")
+
+
+def export_child(model, moe, pipe, scratch, idle_timeout):
     """Release the exporter's NPU context before the first timing run."""
     with pipe, ExitStack() as stack:
+        prepare_export_device(scratch, idle_timeout)
         if moe:
             from tools.profiling.export_qwen35_hif8 import reference
 
@@ -144,17 +155,21 @@ def export_child(model, moe, pipe):
             raise RuntimeError("Reference staging failed")
 
 
-def offline_copy(model, moe, dst, stack, *, disk=False):
+def offline_copy(model, moe, dst, stack, *, disk=False, idle_timeout=600):
     ctx = multiprocessing.get_context("spawn")
     parent, child = ctx.Pipe()
-    process = ctx.Process(target=export_child, args=(model, moe, child))
+    process = ctx.Process(target=export_child, args=(model, moe, child, dst.parent, idle_timeout))
     process.start()
     child.close()
     try:
         with parent:
-            if not parent.poll(1800):
+            if not parent.poll(1800 + idle_timeout):
                 raise TimeoutError("Offline export timed out")
-            meta = stage(parent.recv(), dst, stack, disk=disk)
+            try:
+                source = parent.recv()
+            except EOFError as exc:
+                raise RuntimeError("Exporter exited before sending a checkpoint. Check the child traceback.") from exc
+            meta = stage(source, dst, stack, disk=disk)
             parent.send("copied")
     finally:
         process.join(90)
@@ -262,6 +277,8 @@ def read_cold_prefix(path):
     if len(records) < 2:
         raise ValueError("Empty checkpoint journal")
     header = json.loads(records[0])
+    if "paired_io" in header:
+        raise ValueError("Do not resume paired I/O journals as single-policy runs")
     rows = [json.loads(r) for r in records[1:]]
     # Early cold journals carried only the manifest in their header.
     return dict(
@@ -294,6 +311,17 @@ def resume_cold(path, meta, moe, card, *, prefetch=False):
     return rows, stages
 
 
+def launch_plan(*, paired_io=False, prefetch=False):
+    """Reverse each adjacent I/O pair on the opposite permutation of the other two modes."""
+    for number, modes in enumerate(ORDER, 1):
+        # In each set of three cyclic permutations, every mode occupies
+        # each position once. Counterbalance which policy reads first.
+        policies = (False, True) if number in (1, 4, 5) else (True, False)
+        for mode in modes:
+            for read_ahead in policies if paired_io else (prefetch,):
+                yield number, mode, read_ahead
+
+
 def run(args):
     size = sum(f.stat().st_size for f in shards(args.model))
     if not ((66 if args.moe else 15) * GIB < size < (68 if args.moe else 16) * GIB):
@@ -313,7 +341,12 @@ def run(args):
         print("STAGED", size, flush=True)
         guard(root, idle_timeout=args.idle_timeout)
         meta["offline"] = offline_copy(
-            root / "source" if cold else args.model, args.moe, root / "offline", stack, disk=cold
+            root / "source" if cold else args.model,
+            args.moe,
+            root / "offline",
+            stack,
+            disk=cold,
+            idle_timeout=args.idle_timeout,
         )
         print("PREPARED", args.moe, flush=True)
         private = {name: disk_identity(root, root / name) for name in meta} if cold else {}
@@ -325,52 +358,62 @@ def run(args):
         resumed = len(rows)
         if cold:
             stages.append(dict(start=resumed, identities=private))
+        header = dict(meta=meta, stages=stages, prefetch=args.prefetch) if cold else meta
+        if args.paired_io:
+            header = dict(meta=meta, stages=stages, paired_io=True)
         with args.output.with_suffix(".jsonl").open("x") as journal:
             print(
-                json.dumps(dict(meta=meta, stages=stages, prefetch=args.prefetch) if cold else meta),
+                json.dumps(header),
                 file=journal,
                 flush=True,
             )
             for row in rows:
                 print(json.dumps(row, allow_nan=False), file=journal, flush=True)
-            for i, modes in enumerate(ORDER, 1):
-                for pos, mode in enumerate(modes):
-                    if (i - 1) * len(modes) + pos < resumed:
-                        continue
-                    guard(root, idle_timeout=args.idle_timeout)
-                    path = root / ("offline" if mode == "offline" else "source")
-                    if cold and disk_identity(root, path, evict=True) != private[path.name]:
-                        raise ValueError("Staged checkpoint changed before launch")
-                    output = root / f"{i}-{mode}.json"
-                    print("START", i, mode, flush=True)
-                    subprocess.run(
-                        [
-                            sys.executable,
-                            "-B",
-                            "-u",
-                            "-m",
-                            "tools.profiling.bench_load_hif8",
-                            str(path),
-                            str(output),
-                            "--mode",
-                            mode,
-                            "--round",
-                            str(i),
-                            *(["--moe"] if args.moe else []),
-                            *(["--cold-trial"] if cold else []),
-                            *(["--prefetch"] if args.prefetch else []),
-                        ],
-                        check=True,
-                        timeout=3600 if cold else 900,
-                    )
-                    row = json.loads(output.read_bytes())
-                    if cold and row["identity"] != private[path.name]:
-                        raise ValueError("Staged checkpoint changed during launch")
-                    print("TRIAL", i, mode, row["seconds"], row["peak"], flush=True)
-                    print(json.dumps(row, allow_nan=False), file=journal, flush=True)
-                    rows.append(row)
+            plan = launch_plan(paired_io=args.paired_io, prefetch=args.prefetch)
+            for i, mode, prefetch in itertools.islice(plan, resumed, None):
+                guard(root, idle_timeout=args.idle_timeout)
+                path = root / ("offline" if mode == "offline" else "source")
+                if cold and disk_identity(root, path, evict=True) != private[path.name]:
+                    raise ValueError("Staged checkpoint changed before launch")
+                output = root / f"{i}-{mode}.json"
+                if args.paired_io:
+                    policy = "prefetch" if prefetch else "lazy"
+                    output = root / f"{i}-{mode}-{policy}.json"
+                    print("POLICY", policy, flush=True)
+                    start_ns = time.monotonic_ns()
+                print("START", i, mode, flush=True)
+                subprocess.run(
+                    [
+                        sys.executable,
+                        "-B",
+                        "-u",
+                        "-m",
+                        "tools.profiling.bench_load_hif8",
+                        str(path),
+                        str(output),
+                        "--mode",
+                        mode,
+                        "--round",
+                        str(i),
+                        *(["--moe"] if args.moe else []),
+                        *(["--cold-trial"] if cold else []),
+                        *(["--prefetch"] if prefetch else []),
+                    ],
+                    check=True,
+                    timeout=3600 if cold else 900,
+                )
+                row = json.loads(output.read_bytes())
+                if args.paired_io:
+                    row.update(start_ns=start_ns, end_ns=time.monotonic_ns())
+                if cold and row["identity"] != private[path.name]:
+                    raise ValueError("Staged checkpoint changed during launch")
+                print("TRIAL", i, mode, row["seconds"], row["peak"], flush=True)
+                print(json.dumps(row, allow_nan=False), file=journal, flush=True)
+                rows.append(row)
         if cold and any(private[k] != disk_identity(root, root / k) for k in private):
             raise ValueError("Staged checkpoint changed during loading")
+        if args.paired_io:
+            return dict(**header, rows=rows, cache="cold")
         return dict(meta=meta, rows=rows, cache="cold" if cold else "warm", stages=stages, prefetch=args.prefetch)
 
 
@@ -386,11 +429,14 @@ if __name__ == "__main__":
     parser.add_argument(
         "--resume", type=Path, help="Cold run JSONL prefix from the same device and identical checkpoint"
     )
+    parser.add_argument("--paired-io", action="store_true", help="Alternate adjacent cold lazy and prefetch launches")
     parser.add_argument("--prefetch", action="store_true", help="Use two host prefetch threads for every cold trial")
     parser.add_argument("--cold-trial", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--mode", choices=MODES, help=argparse.SUPPRESS)
     parser.add_argument("--round", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.paired_io and (not args.cold_scratch or args.mode or args.prefetch or args.resume):
+        parser.error("Use --paired-io on a fresh --cold-scratch run without --prefetch")
     if args.prefetch and not (args.cold_scratch or args.cold_trial):
         parser.error("Use --cold-scratch for prefetch trials")
     if args.idle_timeout < 0 or (args.resume and (not args.cold_scratch or args.mode)):

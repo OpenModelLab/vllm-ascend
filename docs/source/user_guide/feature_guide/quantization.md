@@ -744,6 +744,32 @@ Report cold and warm medians separately, with the backing storage and
 the six paired differences. Comparing disk and memory-file trials
 also changes the storage medium.
 
+### Compare adjacent cold loads with and without host prefetch
+
+Use one private copy of each checkpoint for an entire single-card run.
+Capture both output streams and keep the record and log together.
+For Qwen3-8B omit `--moe`.
+
+```bash
+python -B -u -m tools.profiling.bench_load_hif8 "$MODEL" paired.json \
+    --moe --cold-scratch "$SCRATCH" --paired-io >paired.log 2>&1
+python -B -m tools.profiling.compare_load_hif8 paired.json --paired-log paired.log
+```
+
+This runs 36 fresh processes. Each of the six orders of BF16, online
+HiF8 and offline HiF8 has two adjacent launches per mode. Each launch
+evicts its own weight files. Each mode runs first with prefetch in
+three rounds and first with lazy loading in three rounds, balanced
+across positions. The comparison checks the process intervals,
+checkpoint identities, per-launch prefetch events, conversion summaries
+and token IDs. It reports the online loading increment over BF16 within
+each policy and the change from lazy to prefetch within each pair.
+
+Use a fresh output name for every paired run. The paired schedule
+requires one uninterrupted set of private files and cannot resume from
+a single-policy journal. Page residency covers the client only.
+Shared storage load and server-side caching can change between launches.
+
 ### Measure Qwen HiF8 HTTP startup and the first streamed token
 
 Use the same single-device setup and writable scratch directory as the
