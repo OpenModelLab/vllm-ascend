@@ -42,15 +42,15 @@ def fixture(tp=1, ep=1):
     return layer, method
 
 
-def load(layer, method):
+def load(layer, method, dtype=torch.bfloat16):
     loader = MagicMock()
     with patch("vllm.model_executor.layers.quantization.online.moe_base.initialize_online_processing") as init:
-        method.create_weights(layer, layer.moe_config.num_local_experts, 8, 4, torch.bfloat16, weight_loader=loader)
+        method.create_weights(layer, layer.moe_config.num_local_experts, 8, 4, dtype, weight_loader=loader)
         init.assert_called_once_with(layer)
     for key in ("w13_weight", "w2_weight"):
         param = getattr(layer, key)
         assert param.is_meta and param.weight_loader is loader
-        value = torch.arange(param.numel()).reshape(param.shape).bfloat16()
+        value = torch.arange(param.numel()).reshape(param.shape).to(dtype)
         setattr(layer, key, torch.nn.Parameter(value, requires_grad=False))
 
 
@@ -83,14 +83,19 @@ class TestInt8Experts(TestBase):
             load(layer, method)
         layer, method = fixture()
         with self.assertRaisesRegex(ValueError, "BF16"):
-            method.create_weights(layer, 4, 8, 4, torch.float16)
+            method.create_weights(layer, 4, 8, 4, torch.float32)
         method.quant_method.use_expert_weight_list = True
         with self.assertRaisesRegex(ValueError, "EPLB"):
             load(layer, method)
 
     def test_real_offline_postprocess_and_padding(self):
+        for dtype in (torch.bfloat16, torch.float16):
+            with self.subTest(dtype=dtype):
+                self._check_postprocess(dtype)
+
+    def _check_postprocess(self, dtype):
         layer, method = fixture()
-        load(layer, method)
+        load(layer, method, dtype)
         expected = {}
         for key in ("w13_weight", "w2_weight"):
             w = getattr(layer, key).detach().clone()

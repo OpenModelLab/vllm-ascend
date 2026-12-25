@@ -537,6 +537,14 @@ class AscendW8A8DynamicFusedMoEMethod(AscendMoEScheme):
         dispose_tensor(mlp_compute_input.hidden_states)
         return hidden_states, swiglu_out_scale
 
+    @staticmethod
+    def _gmm_output_dtype(layer: torch.nn.Module, scale_dtype: torch.dtype) -> torch.dtype:
+        # With per-token INT8 and FP16 activations, GMM consumes FP32 scales
+        # but returns FP16. The scale type alone cannot describe the output.
+        if scale_dtype == torch.float32 and layer.moe_config.in_dtype == torch.float16:
+            return torch.float16
+        return scale_dtype
+
     def apply_gmm1(self, mlp_compute_input: MoEMlpComputeInput):
         hidden_states = mlp_compute_input.hidden_states
         hidden_states, pertoken_scale = self._quant_hidden_states(hidden_states, mlp_compute_input.dynamic_scale)
@@ -557,7 +565,7 @@ class AscendW8A8DynamicFusedMoEMethod(AscendMoEScheme):
             group_type=0,
             group_list=mlp_compute_input.group_list,
             group_list_type=mlp_compute_input.group_list_type,
-            output_dtype=w2_scale_dtype,
+            output_dtype=self._gmm_output_dtype(layer, w2_scale_dtype),
         )[0]
         dispose_tensor(mlp_compute_input.hidden_states)
         return hidden_states
@@ -577,5 +585,5 @@ class AscendW8A8DynamicFusedMoEMethod(AscendMoEScheme):
             group_list_type=mlp_compute_input.group_list_type,
             group_type=0,
             group_list=mlp_compute_input.group_list,
-            output_dtype=w2_scale[0].dtype,
+            output_dtype=self._gmm_output_dtype(mlp_compute_input.layer, w2_scale[0].dtype),
         )[0]

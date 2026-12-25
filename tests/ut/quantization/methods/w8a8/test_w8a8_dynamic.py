@@ -166,6 +166,29 @@ class TestAscendW8A8FusedMoEMethod(TestBase):
             self.assertEqual(param_dict["w13_weight"].shape[0], num_experts)
             self.assertEqual(param_dict["w2_weight"].shape[0], num_experts)
 
+    def test_fp16_grouped_matmuls_use_fp32_scales_and_fp16_output(self):
+        layer = SimpleNamespace(moe_config=SimpleNamespace(in_dtype=torch.float16))
+        inputs = SimpleNamespace(
+            layer=layer,
+            hidden_states=torch.ones(2, 8, dtype=torch.int8),
+            dynamic_scale=torch.ones(2),
+            group_list=torch.tensor([2]),
+            group_list_type=0,
+        )
+        w = [torch.ones(1, 8, 8, dtype=torch.int8)]
+        scales = [torch.ones(1, 8, dtype=torch.float32)]
+        with (
+            patch.object(self.quant_method, "_get_mlp_weights", return_value=(w, scales, w, scales)),
+            patch("vllm_ascend.quantization.methods.w8a8.w8a8_dynamic.dispose_tensor"),
+            patch("torch_npu.npu_grouped_matmul", return_value=[torch.empty(2, 8)]) as matmul,
+        ):
+            self.quant_method.apply_gmm1(inputs)
+            self.quant_method.apply_gmm2(inputs, inputs.hidden_states, inputs.dynamic_scale)
+        self.assertEqual(matmul.call_count, 2)
+        for call in matmul.call_args_list:
+            self.assertIs(call.kwargs["scale"][0], scales[0])
+            self.assertEqual(call.kwargs["output_dtype"], torch.float16)
+
     def test_get_dynamic_quant_param_various_sizes(self):
         param_dict = self.quant_method.get_dynamic_quant_param(
             self.num_experts, self.intermediate_size, self.hidden_size, torch.bfloat16

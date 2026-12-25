@@ -61,6 +61,19 @@ class TestOnlineInt8(TestBase):
         full = (w[3:].float() * 127 / w[3:].float().abs().amax(-1, keepdim=True)).round().to(torch.int8)
         self.assertFalse(torch.equal(full, q[3:]))
 
+    def test_fp16_preserves_small_rows_with_fp32_scale(self):
+        w = torch.tensor([[2**-24, -(2**-24), 0], [0, 0, 0], [65504, -65504, 1]], dtype=torch.float16)
+        q, scale, zero, tiny = int8.quantize_rows(w, "proj")
+        self.assertEqual((zero, tiny), (1, 0))
+        self.assertEqual(scale.dtype, torch.float32)
+        self.assertGreater(scale[0].item(), 0)
+        self.assertEqual(q.tolist(), [[127, -127, 0], [0, 0, 0], [127, -127, 0]])
+        torch.testing.assert_close((q.float() * scale)[:, :2].half(), w[:, :2], atol=0, rtol=0)
+
+        rows = torch.arange(1, 257, dtype=torch.float16).view(-1, 1)
+        _, scale, _, _ = int8.quantize_rows(rows, "proj")
+        torch.testing.assert_close(scale, rows.float() * (1.0 / 127.0), atol=0, rtol=0)
+
     def test_subnormal_scale_preserves_finite_quotient(self):
         # Real Qwen3.5 expert rows can have a scale whose FP32 reciprocal is inf.
         w = torch.tensor([[7.8244e-38, -7.8244e-38, 0], [127, -127, 0]], dtype=torch.bfloat16)

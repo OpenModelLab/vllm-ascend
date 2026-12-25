@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Online W8A8 for gated BF16 routed experts."""
+"""Online W8A8 for gated BF16/FP16 routed experts."""
 
 import torch
 import torch.distributed as dist
@@ -99,9 +99,9 @@ def _prepare(layer, group, zero_padding, *, target="INT8", source_dtype=torch.bf
     return maxima
 
 
-def quantize_experts(layer, group, zero_padding):
+def quantize_experts(layer, group, zero_padding, source_dtype=torch.bfloat16):
     """Rebind each expert parameter after both projections pass preflight."""
-    maxima = _prepare(layer, group, zero_padding)
+    maxima = _prepare(layer, group, zero_padding, source_dtype=source_dtype)
     counts = {}
     for name, amax in maxima.items():
         w = getattr(layer, name)
@@ -142,9 +142,10 @@ class AscendOnlineInt8MoEMethod(AscendFusedMoEMethod, OnlineMoEMethodBase):
     def create_weights(
         self, layer, num_experts, hidden_size, intermediate_size_per_partition, params_dtype, **extra_weight_attrs
     ):
-        if params_dtype != torch.bfloat16 or self.requantization_source is not None:
-            raise ValueError("Ascend online INT8 MoE requires a BF16 checkpoint")
+        if params_dtype not in (torch.bfloat16, torch.float16) or self.requantization_source is not None:
+            raise ValueError("Ascend online INT8 MoE requires a BF16 or FP16 checkpoint")
         validate_expert_layout(self, layer, num_experts, hidden_size, intermediate_size_per_partition)
+        self.source_dtype = params_dtype
         OnlineMoEMethodBase.create_weights(
             self, layer, num_experts, hidden_size, intermediate_size_per_partition, params_dtype, **extra_weight_attrs
         )
@@ -158,6 +159,6 @@ class AscendOnlineInt8MoEMethod(AscendFusedMoEMethod, OnlineMoEMethodBase):
         # Upstream's EP coordinator spans DP x PCP x TP, the same flattened
         # group used for expert TP when expert parallelism is disabled.
         group = get_ep_group() if max(self.moe.tp_size, self.moe.ep_size) > 1 else None
-        self.row_counts = quantize_experts(layer, group, self._zero_padding)
+        self.row_counts = quantize_experts(layer, group, self._zero_padding, self.source_dtype)
         super().process_weights_after_loading(layer)
         layer._already_called_process_weights_after_loading = True

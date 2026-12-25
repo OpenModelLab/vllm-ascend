@@ -1,4 +1,4 @@
-"""BF16 to dynamic W8A8 Linear. The checkpoint has no quantization parameters."""
+"""BF16/FP16 to dynamic W8A8 Linear. The checkpoint has no quantization parameters."""
 
 import torch
 import torch.distributed as dist
@@ -34,7 +34,7 @@ def _k_group(layer, local_k, global_k):
 def row_maxima(weight: torch.Tensor, prefix: str, *, allow_fp16: bool = False) -> torch.Tensor:
     valid_dtype = weight.dtype == torch.bfloat16 or (allow_fp16 and weight.dtype == torch.float16)
     if weight.ndim != 2 or min(weight.shape) == 0 or not valid_dtype or weight.is_meta:
-        raise ValueError(f"{prefix}: expected a nonempty materialized BF16 matrix")
+        raise ValueError(f"{prefix}: expected a nonempty materialized BF16 matrix or an allowed FP16 input")
     # Reduce in the source dtype without expanding the weight to FP32.
     # Only the per-row extrema need promotion for collectives and scaling.
     return weight_amax(weight, dim=-1, keepdim=True).float()
@@ -42,7 +42,10 @@ def row_maxima(weight: torch.Tensor, prefix: str, *, allow_fp16: bool = False) -
 
 def quantize_rows(weight: torch.Tensor, prefix: str, group=None):
     """Compute symmetric scales from the entire K axis and quantize using stored scales."""
-    return quantize_with_maxima(weight, reduced_row_maxima(weight, prefix, group))
+    # Ranks sharing K must agree on the source dtype and scale format.
+    if weight.dtype == torch.float16:
+        prefix = f"INT8/FP16/{prefix}"
+    return quantize_with_maxima(weight, reduced_row_maxima(weight, prefix, group, allow_fp16=True))
 
 
 def reduced_row_maxima(weight: torch.Tensor, prefix: str, group=None, *, allow_fp16: bool = False):
@@ -70,7 +73,12 @@ def quantize_with_maxima(weight: torch.Tensor, maxima: torch.Tensor):
     """Quantize rows once maxima have been validated and reduced over K."""
     rows, k = weight.shape
     step = max(1, _TILE_ELEMENTS // k)
-    scale = (maxima / 127.0).to(weight.dtype)
+    # Dynamic matmul on Ascend needs an FP32 scale for FP16 activations.
+    # Fix the reciprocal rounding across CPU and NPU for this storage format.
+    if weight.dtype == torch.float16:
+        scale = maxima * (1.0 / 127.0)
+    else:
+        scale = (maxima / 127.0).to(weight.dtype)
     stored = scale.float()
     valid = stored > 0
     # Qwen3.5 has nonzero subnormal BF16 scales. A device division can
@@ -114,8 +122,8 @@ class AscendOnlineInt8LinearMethod(OnlineLinearBase):
         params_dtype,
         **extra_weight_attrs,
     ):
-        if params_dtype != torch.bfloat16 or self.requantization_source is not None:
-            raise ValueError(f"{layer.prefix}: online INT8 requires a BF16 checkpoint")
+        if params_dtype not in (torch.bfloat16, torch.float16) or self.requantization_source is not None:
+            raise ValueError(f"{layer.prefix}: online INT8 requires a BF16 or FP16 checkpoint")
         self.global_k = input_size
         super().create_weights(
             layer,
