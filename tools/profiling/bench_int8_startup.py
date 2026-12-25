@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Time a fresh, single-node Qwen3.5-35B-A3B BF16 or online INT8 engine."""
+"""Time a fresh, single-node Qwen3.5-35B-A3B BF16, offline or online INT8 engine."""
 
 import argparse
 import hashlib
@@ -12,7 +12,7 @@ from tools.profiling.verify_qwen3_int8 import RECIPE, check_generation
 
 
 def config(topology, mode, *, cold=False):
-    if topology not in ("tp2", "ep2", "tp4", "ep4") or mode not in ("bf16", "int8"):
+    if topology not in ("tp2", "ep2", "tp4", "ep4") or mode not in ("bf16", "int8", "offline"):
         raise ValueError("unsupported comparison")
     opts = dict(
         tensor_parallel_size=int(topology[-1]),
@@ -37,6 +37,8 @@ def config(topology, mode, *, cold=False):
         opts.update(
             load_format="ascend_online", quantization_config=dict(RECIPE, moe=RECIPE["linear"], ignore=["visual.*"])
         )
+    elif mode == "offline":
+        opts["quantization"] = "ascend"
     return opts
 
 
@@ -47,10 +49,10 @@ def trial(root, topology, mode, pair, *, cold=False):
     opts = config(topology, mode, cold=cold)
     if len(cards) != opts["tensor_parallel_size"] or len(set(cards)) != len(cards):
         raise ValueError("wrong card map")
-    hashes = [
-        hashlib.sha256((root / name).read_bytes()).hexdigest()
-        for name in ("config.json", "model.safetensors.index.json")
-    ]
+    names = ["config.json", "model.safetensors.index.json"]
+    if mode == "offline":
+        names.append("quant_model_description.json")
+    hashes = [hashlib.sha256((root / name).read_bytes()).hexdigest() for name in names]
     start = perf_counter()
     llm = LLM(model=str(root), **opts)
     ready = perf_counter()
@@ -79,7 +81,7 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("root", type=Path)
     p.add_argument("topology")
-    p.add_argument("mode", choices=["bf16", "int8"])
+    p.add_argument("mode", choices=["bf16", "int8", "offline"])
     p.add_argument("pair", type=int)
     p.add_argument("output", type=Path)
     p.add_argument("--cold", action="store_true", help="require a private disk copy with <=1% pages resident")

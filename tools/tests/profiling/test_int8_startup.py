@@ -227,3 +227,67 @@ def test_cold_driver_only_evicts_private_files(tmp_path, monkeypatch, busy):
         assert (out / "results.csv").read_text().splitlines() == ["cache", "cold"]
     assert not list(disk.iterdir())
     assert original.read_bytes() == b"x" * 4096
+
+
+def offline_fixture(topo, cold):
+    from tools.profiling.compare_int8_startup import manifest_id
+
+    rows, meta = fixture(topo)
+    status = dict(identity="4" * 64, pages=41, resident=41, checkpoint_bytes=41 * 4096)
+    other = dict(
+        files={str(i): [4096, "5" * 64] for i in range(41)},
+        index="6" * 64,
+        config=meta["config"],
+        source=manifest_id(meta),
+        description="7" * 64,
+        status=status,
+    )
+    meta["offline"] = other
+    if cold:
+        for record in (meta, other):
+            record.update(cache="cold")
+            record["status"].update(resident=0)
+    for row in rows:
+        if row["mode"] == "bf16":
+            row.update(mode="offline", hashes=[other["config"], other["index"], other["description"]])
+        row["config"] = config(topo, row["mode"], cold=cold)
+        for rank in row["loads"]:
+            if row["mode"] == "offline":
+                rank.update(status, layout=expected_layout(topo, "offline"))
+            else:
+                rank.update(meta["status"])
+    return rows, meta
+
+
+@pytest.mark.parametrize("topo", ["tp2", "ep2", "tp4", "ep4"])
+@pytest.mark.parametrize("cold", [False, True])
+def test_offline_baseline(topo, cold):
+    rows, meta = offline_fixture(topo, cold)
+    detail, (load, engine) = summarize(rows[::-1], meta)
+    assert {t["cache"] for t in detail + [load, engine]} == {"cold" if cold else "warm"}
+    assert load["offline_s"] == 9 + int(topo[-1])
+    assert load["delta_s"] == 2 and engine["delta_s"] == 0
+    assert load["change_pct"] == pytest.approx(200 / load["offline_s"])
+    assert "pairs_over_20pct" not in load
+    assert config(topo, "offline")["quantization"] == "ascend"
+
+
+@pytest.mark.parametrize(
+    "mutation,error",
+    [
+        (lambda rows, m: m["offline"].update(source="0" * 64), "unmatched"),
+        (lambda rows, m: m["offline"]["files"].pop("1"), "invalid"),
+        (lambda rows, m: m["offline"].update(description="0" * 64), "metadata"),
+        (lambda rows, m: m["offline"]["status"].update(identity=m["status"]["identity"]), "unmatched"),
+        (lambda rows, m: rows[0]["loads"][0].update(layout=expected_layout("tp2", "int8")), "unexpected"),
+        (lambda rows, m: rows[0]["loads"][0].update(loader="AscendOnlineLoader"), "loader"),
+        (lambda rows, m: rows[0]["loads"][0].update(resident=1), "1%"),
+        (lambda rows, m: rows[0].update(hashes=rows[1]["hashes"]), "metadata"),
+        (lambda rows, m: rows[0].update(mode="bf16"), "alternating"),
+    ],
+)
+def test_reject_unmatched_offline(mutation, error):
+    rows, meta = offline_fixture("tp2", True)
+    mutation(rows, meta)
+    with pytest.raises(ValueError, match=error):
+        summarize(rows, meta)

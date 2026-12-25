@@ -3,6 +3,7 @@
 
 import argparse
 import csv
+import hashlib
 import json
 import math
 import re
@@ -30,6 +31,8 @@ def expected_layout(topology, mode):
             data = {attr: [[*extra, k, n] if extra else shape, "torch.bfloat16"]}
         else:
             method = "AscendOnlineInt8MoEMethod" if extra else "AscendOnlineInt8LinearMethod"
+            if mode == "offline":
+                method = "AscendFusedMoEMethod" if extra else "AscendLinearMethod"
             data = {
                 attr: [[*extra, k, n], "torch.int8"],
                 attr + "_scale": [[*extra, n], "torch.bfloat16"],
@@ -60,7 +63,10 @@ def interval(row, meta):
     cards = row["cards"]
     if len(cards) != size or len(set(cards)) != size or any(type(c) is not int or c < 0 for c in cards):
         raise ValueError("invalid card list")
-    if row["hashes"] != [meta["config"], meta["index"]]:
+    hashes = [meta["config"], meta["index"]]
+    if mode == "offline":
+        hashes.append(meta["description"])
+    if row["hashes"] != hashes:
         raise ValueError("different model metadata")
     if [s.strip() for s in row["answers"]] != ["Paris", "42", "北京"]:
         raise ValueError("wrong short answers")
@@ -69,7 +75,7 @@ def interval(row, meta):
         raise ValueError("missing ranks")
     expected = expected_layout(topology, mode)
     for rank, r in enumerate(loads):
-        if r["device"] != rank or r["loader"] != ("DefaultModelLoader" if mode == "bf16" else "AscendOnlineLoader"):
+        if r["device"] != rank or r["loader"] != ("AscendOnlineLoader" if mode == "int8" else "DefaultModelLoader"):
             raise ValueError("wrong loader or rank mapping")
         check_cache(r, cold)
         if any(r[k] != meta["status"][k] for k in ["identity", "pages", "checkpoint_bytes"]):
@@ -108,14 +114,19 @@ def interval(row, meta):
     )
 
 
-def summarize(trials, meta):
+def manifest_id(meta):
+    data = [meta["config"], meta["index"], meta["files"]]
+    return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+
+
+def check_manifest(meta, shards):
     cache = meta.get("cache", "warm")
     if cache not in ("cold", "warm"):
         raise ValueError("unknown cache policy")
     status = meta["status"]
     check_cache(status, cache == "cold")
     if (
-        len(meta["files"]) != 14
+        len(meta["files"]) != shards
         or any(t[0] <= 0 for t in meta["files"].values())
         or sum(t[0] for t in meta["files"].values()) != status["checkpoint_bytes"]
         or any(
@@ -124,6 +135,24 @@ def summarize(trials, meta):
         )
     ):
         raise ValueError("invalid sealed or cold source")
+
+
+def summarize(trials, meta):
+    check_manifest(meta, 14)
+    cache = meta.get("cache", "warm")
+    baseline = "bf16"
+    if "offline" in meta:
+        other = meta["offline"]
+        check_manifest(other, 41)
+        if (
+            other.get("cache", "warm") != cache
+            or other["status"]["identity"] == meta["status"]["identity"]
+            or other["source"] != manifest_id(meta)
+            or not re.fullmatch("[0-9a-f]{64}", other["description"])
+            or other["index"] == meta["index"]
+        ):
+            raise ValueError("unmatched offline reference")
+        baseline = "offline"
     if len({r["pid"] for r in trials}) != len(trials) or not trials:
         raise ValueError("expected fresh engines")
     result = []
@@ -138,32 +167,33 @@ def summarize(trials, meta):
         if [r["pair"] for r in group] != [i // 2 for i in range(len(group))]:
             raise ValueError("invalid pairing")
         for idx in range(pairs):
-            modes = ["bf16", "int8"]
+            modes = [baseline, "int8"]
             if (idx + topo.startswith("ep")) % 2:
                 modes.reverse()
             if [r["mode"] for r in group[2 * idx : 2 * idx + 2]] != modes:
                 raise ValueError("expected alternating order")
-        rows = [interval(r, meta) for r in group]
+        rows = [interval(r, meta["offline"] if r["mode"] == "offline" else meta) for r in group]
         detail.extend(rows)
         for key in ("load_s", "engine_s"):
-            a, b = ([r[key] for r in rows if r["mode"] == mode] for mode in ("bf16", "int8"))
+            a, b = ([r[key] for r in rows if r["mode"] == mode] for mode in (baseline, "int8"))
             change = median(b) / median(a) - 1
-            result.append(
-                dict(
-                    topology=topo,
-                    metric=key,
-                    pairs=pairs,
-                    bf16_s=median(a),
-                    int8_s=median(b),
-                    change_pct=100 * change,
-                    paired_change_pct=100 * median(y / x - 1 for x, y in zip(a, b, strict=True)),
-                    bf16_min=min(a),
-                    bf16_max=max(a),
-                    int8_min=min(b),
-                    int8_max=max(b),
-                    pairs_over_20pct=sum(y > 1.2 * x for x, y in zip(a, b, strict=True)),
-                )
+            row = dict(
+                topology=topo,
+                metric=key,
+                pairs=pairs,
+                **{f"{baseline}_s": median(a)},
+                int8_s=median(b),
+                change_pct=100 * change,
+                paired_change_pct=100 * median(y / x - 1 for x, y in zip(a, b, strict=True)),
+                **{f"{baseline}_min": min(a), f"{baseline}_max": max(a)},
+                int8_min=min(b),
+                int8_max=max(b),
             )
+            if baseline == "bf16":
+                row["pairs_over_20pct"] = sum(y > 1.2 * x for x, y in zip(a, b, strict=True))
+            else:
+                row["delta_s"] = median(b) - median(a)
+            result.append(row)
     for a, b in combinations(trials, 2):
         if (
             a["topology"] != b["topology"]
@@ -171,7 +201,7 @@ def summarize(trials, meta):
             and max(a["start"], b["start"]) < min(a["ready"], b["ready"])
         ):
             raise ValueError("overlapping card use")
-    if cache == "cold":
+    if cache == "cold" or baseline == "offline":
         for item in detail + result:
             item["cache"] = cache
     return detail, result
