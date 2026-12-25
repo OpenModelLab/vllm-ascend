@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""One-process timing probe for the load_weights through final layout interval."""
+"""Rank-local timing probe for the load_weights through final layout interval."""
 
 import json
 from pathlib import Path
@@ -17,13 +17,15 @@ from vllm_ascend.worker.worker import NPUWorker
 
 class LoadIntervalWorker(NPUWorker):
     warm_cache = False
+    parallel_interval = False
 
     def cache_status(self, model):
         return cache_at_load(model, self.warm_cache)
 
     def load_model(self):
-        if torch.npu.device_count() != 1:
-            raise ValueError("expose a single NPU")
+        world = self.vllm_config.parallel_config.tensor_parallel_size if self.parallel_interval else 1
+        if torch.npu.device_count() != world:
+            raise ValueError(f"expose {world} NPU(s) for the measurement")
         loader = default_loader.DefaultModelLoader
         load = loader.load_weights
         process = base_loader.process_weights_after_loading
@@ -49,7 +51,12 @@ class LoadIntervalWorker(NPUWorker):
                 raise RuntimeError("unexpected postprocessing order")
             result = process(model, *args, **kwargs)
             torch.npu.synchronize()
-            report["seconds"] = perf_counter() - started
+            end = perf_counter()
+            report["seconds"] = end - started
+            if self.parallel_interval:
+                # perf_counter shares one monotonic time base for all local
+                # processes. The slowest duration need not end last.
+                report.update(start_s=started, end_s=end, rank=self.rank, device=torch.npu.current_device())
             report["allocated"] = torch.npu.memory_allocated()
             report["peak"] = torch.npu.max_memory_allocated()
             # Inspect only after the timed device synchronization.
@@ -119,6 +126,22 @@ class WarmHiF8Worker(LoadIntervalWorker):
         from tools.profiling.bench_load_hif8 import inspect_layout
 
         report["layout"] = inspect_layout(model)
+
+
+class ParallelStartupWorker(WarmHiF8Worker):
+    """Measure local TP/EP ranks using the same immutable BF16 checkpoint."""
+
+    parallel_interval = True
+
+    def inspect_layout(self, model, report):
+        from tools.profiling.verify_qwen35_mxfp8_moe import expert_ids
+
+        super().inspect_layout(model, report)
+        report["ownership"] = {
+            name: expert_ids(layer)
+            for name, layer in model.named_modules()
+            if name.endswith(".mlp.experts.routed_experts")
+        }
 
 
 class ColdHiF8Worker(WarmHiF8Worker):
