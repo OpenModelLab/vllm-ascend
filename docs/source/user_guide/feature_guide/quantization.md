@@ -938,6 +938,42 @@ even when short answers match. The two scale evaluation orders can
 round differently. Use a separate model quality evaluation before
 changing serving behavior.
 
+#### Investigate the first changed tokens and GPQA choices
+
+Run the two GMM trials above first. Retain their `answers.json` files
+under `base/` and `split/`. Use a private working directory and an
+authorized local GPQA Diamond JSONL matching the digest in
+`eval_qwen35_hif8.py`. The evaluator checks the dataset and tokenized
+prompt digests. It does not download benchmark data.
+
+```bash
+umask 077
+for variant in base split offline bf16; do
+    python -B -m tools.profiling.eval_hif8_gmm_logits \
+        "$model" "$data" base/answers.json split/answers.json "$variant" \
+        "$variant-private.json" --scratch /dev/shm || exit 1
+done
+python -B -m tools.profiling.compare_hif8_gmm_logits \
+    base-private.json split-private.json offline-private.json bf16-private.json \
+    --model "$model" --anchors . --output aggregate.json
+```
+
+Each launch repeats the original prompts and scores the two competing
+tokens again after submitting the shared prefix as a single prefill.
+The latter changes both batch composition and execution phase.
+The comparison checks the scheduled steps of the open prompts
+separately from earlier short answers. Check whether other requests
+in the same batch already diverged at each decision.
+
+The GPQA comparison scores four candidate tokens with raw logits,
+one prompt per request. It reports top ties and counts transitions
+in both directions. The first maximum in A to D order wins a tie.
+The shared-credit score instead divides a point among tied leaders.
+A matching total alone cannot establish the same predictions.
+Keep the four private results local. Only aggregate GPQA statistics
+and digests are included in the comparison output, along with the
+generation probes and their input metadata.
+
 ### Convert Qwen3.5 block FP8 directly to HiF8
 
 The same recipe works with the BF16 Qwen3.5-35B-A3B source. This example
