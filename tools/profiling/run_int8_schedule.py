@@ -8,13 +8,14 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from tools.profiling.run_int8_startup import check_cards, source_stamp, stage_reference
 
 
-def run(model, out, topologies):
+@contextmanager
+def checkpoint_pair(model, out, topologies):
     from tools.profiling.bench_load_hif8 import check_memory, sealed_status, stage
     from tools.profiling.bench_load_mxfp8 import shards
 
@@ -42,14 +43,21 @@ def run(model, out, topologies):
             meta["status"] = sealed_status(paths[mode])
         with (out / "manifest.json").open("x") as f:
             json.dump(dict(cards=cards, topologies=topologies, online=source, offline=reference), f, allow_nan=False)
+        yield paths, cards, env
+
+
+def check_idle(cards):
+    for card in cards:
+        status = subprocess.check_output(["npu-smi", "info", "-t", "proc-mem", "-i", card], text=True, timeout=15)
+        if "No process in device" not in status:
+            raise RuntimeError(f"card {card} in use")
+
+
+def run(model, out, topologies):
+    with checkpoint_pair(model, out, topologies) as (paths, cards, env):
         for topo in topologies:
             for mode, path in paths.items():
-                for card in cards:
-                    status = subprocess.check_output(
-                        ["npu-smi", "info", "-t", "proc-mem", "-i", card], text=True, timeout=15
-                    )
-                    if "No process in device" not in status:
-                        raise RuntimeError(f"card {card} in use")
+                check_idle(cards)
                 print("START", topo, mode, flush=True)
                 subprocess.run(
                     [
