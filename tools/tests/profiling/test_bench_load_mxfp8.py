@@ -873,3 +873,65 @@ def test_stream_start_requires_usage_and_terminal_event():
     for malformed in (events[:-1], events[::2], events[1:], [b"bad"], [b'data: {"error": "failed"}']):
         with pytest.raises(ValueError):
             asyncio.run(completion(lines(malformed), time.perf_counter()))
+
+
+def test_process_start_uses_linux_boot_clock_and_final_parenthesis():
+    from tools.profiling.bench_service_hif8 import process_start
+
+    # comm can contain spaces and closing parentheses, shifting naive splits.
+    stat = "123 (engine ) child) S " + "0 " * 18 + "1250 9999 1 2"
+    assert process_start(stat, 100, 20.0, 17.0) == pytest.approx(9.5)
+    with pytest.raises(ValueError, match="creation timestamp"):
+        process_start(stat, 100, 12.0, 11.0)
+
+
+@pytest.mark.parametrize("moe", [False, True])
+def test_service_before_load_accounting(moe):
+    from tools.profiling.compare_service_hif8 import compare
+
+    data = service_trial(moe)
+    legacy = compare(data)
+    assert all("init_device_s" not in row for row in legacy["samples"])
+    for row in data["rows"]:
+        start = row["start"]
+        row["worker"]["startup"] = dict(
+            ticks_per_s=100,
+            engine_start=start + 1,
+            construct=[start + 1.5, start + 2],
+            device=[start + 2.25, start + 3.75],
+        )
+    with pytest.raises(ValueError, match="legacy"):
+        compare(data)
+    data["startup_version"] = 2
+    result = compare(data)
+    assert result["groups"] == legacy["groups"]
+    parts = (
+        "launch_to_engine_s",
+        "engine_to_worker_s",
+        "worker_construct_s",
+        "wait_for_device_s",
+        "init_device_s",
+        "device_to_load_s",
+    )
+    for entry in result["samples"]:
+        assert [entry[k] for k in parts] == pytest.approx([1, 0.5, 0.5, 0.25, 1.5, 0.25])
+        assert sum(entry[k] for k in parts) == pytest.approx(entry["before_load_s"])
+        assert entry["engine_clock_tick_s"] == 0.01
+    first = data["rows"][0]["worker"]
+    original = first.pop("startup")
+    with pytest.raises(ValueError, match="Missing pre-load"):
+        compare(data)
+    for patch in (
+        dict(ticks_per_s=0),
+        dict(engine_start=0),
+        dict(construct=[101, 103]),
+        dict(device=[101, 104]),
+        dict(device=[103, 105]),
+        dict(device=[102, float("nan")]),
+    ):
+        first["startup"] = {**original, **patch}
+        with pytest.raises(ValueError, match="sequence"):
+            compare(data)
+    data["startup_version"] = 3
+    with pytest.raises(ValueError, match="version"):
+        compare(data)

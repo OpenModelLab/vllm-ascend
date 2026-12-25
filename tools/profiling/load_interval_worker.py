@@ -131,6 +131,26 @@ class ColdHiF8Worker(WarmHiF8Worker):
 class ServiceHiF8Worker(WarmHiF8Worker):
     """Report startup phases without exposing any RPC endpoints to the client."""
 
+    def __init__(self, *args, **kwargs):
+        import os
+        import time
+
+        from tools.profiling.bench_service_hif8 import process_start
+
+        ticks = os.sysconf("SC_CLK_TCK")
+        stat = Path("/proc/self/stat").read_text()
+        boot_time = time.clock_gettime(time.CLOCK_BOOTTIME)
+        birth = process_start(stat, ticks, boot_time, perf_counter())
+        start = perf_counter()
+        super().__init__(*args, **kwargs)
+        self._startup = dict(engine_start=birth, ticks_per_s=ticks, construct=[start, perf_counter()])
+
+    def init_device(self):
+        start = perf_counter()
+        result = super().init_device()
+        self._startup["device"] = [start, perf_counter()]
+        return result
+
     def cache_status(self, model):
         from tools.profiling.bench_load_hif8 import disk_identity
         from tools.profiling.bench_load_mxfp8 import residency
@@ -182,6 +202,7 @@ class ServiceHiF8Worker(WarmHiF8Worker):
         (mode,) = [m for m in MODES if layout == expected_layout(moe, m)]
         report = dict(
             worker_pid=os.getpid(),
+            startup=self._startup,
             mode=mode,
             moe=moe,
             projections=len(layout),

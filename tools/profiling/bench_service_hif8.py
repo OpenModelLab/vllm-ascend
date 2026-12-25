@@ -20,6 +20,16 @@ PROMPT = "The capital of France is"
 SIZES = [1, 2]
 
 
+def process_start(stat, ticks, boot_time, counter):
+    """Map Linux /proc/self/stat field 22 to the service's monotonic clock."""
+    # The executable name may contain spaces or closing parentheses.
+    fields = stat.rsplit(")", 1)[1].split()
+    birth_ticks = int(fields[19])
+    if not 0 < birth_ticks <= boot_time * ticks:
+        raise ValueError("Invalid process creation timestamp")
+    return counter - (boot_time - birth_ticks / ticks)
+
+
 def command(model, socket, mode, moe):
     cfg = config(mode, moe, cold=True)
     cmd = [
@@ -210,7 +220,7 @@ def run(args):
             meta["offline"] = offline_copy(root / "source", args.moe, root / "offline", stack, disk=True)
         ids = {k: disk_identity(root, root / k) for k in meta}
         plan = [(1, "online", "cold")] if args.smoke else list(schedule())
-        result = dict(meta=meta, identities=ids, card=card, moe=args.moe, smoke=args.smoke)
+        result = dict(meta=meta, identities=ids, card=card, moe=args.moe, smoke=args.smoke, startup_version=2)
         rows = []
         with journal.open("x") as journal_out:
             print(json.dumps(result), file=journal_out, flush=True)

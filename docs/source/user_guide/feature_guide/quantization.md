@@ -761,6 +761,15 @@ starts immediately before sending the completion. The worker's reported
 compile time can overlap profiling. Capture is part of worker warmup,
 so the report also gives warmup time excluding capture.
 
+Version 2 records also split the wait before `load_model` into engine
+process creation, time to the worker constructor, worker construction,
+the gap before device setup, `init_device` and the gap before loading.
+The worker maps its Linux process start tick from `/proc/self/stat` to
+the monotonic timer using `CLOCK_BOOTTIME`. The first boundary has
+one clock tick of granularity. The API process can run concurrently
+with the engine. These intervals measure elapsed wall time.
+The comparison still reads earlier records with aggregate timing only.
+
 ### Convert Qwen3.5 block FP8 directly to HiF8
 
 The same recipe works with the BF16 Qwen3.5-35B-A3B source. This example

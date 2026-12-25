@@ -73,9 +73,37 @@ def timings(row):
     )
 
 
+def startup_timings(row):
+    """Split wall time before load_model, without attributing overlapping API work."""
+    startup = row["worker"].get("startup")
+    if not isinstance(startup, dict) or set(startup) != {"engine_start", "construct", "device", "ticks_per_s"}:
+        raise ValueError("Missing pre-load timing data")
+    start = row["start"]
+    engine = startup["engine_start"]
+    ctor, constructed = startup["construct"]
+    device, initialized = startup["device"]
+    load = row["worker"]["phases"]["load_model"][0]
+    ticks = startup["ticks_per_s"]
+    if type(ticks) is not int or ticks <= 0 or not start < engine <= ctor < constructed <= device < initialized <= load:
+        raise ValueError("Invalid pre-load timing sequence")
+    return dict(
+        launch_to_engine_s=engine - start,
+        engine_to_worker_s=ctor - engine,
+        worker_construct_s=constructed - ctor,
+        wait_for_device_s=device - constructed,
+        init_device_s=initialized - device,
+        device_to_load_s=load - initialized,
+        engine_clock_tick_s=1 / ticks,
+    )
+
+
 def measurements(data, *, prefix=False):
     rows = data["rows"]
     plan = list(schedule())
+    # The original service records have only the aggregate before_load_s.
+    version = data.get("startup_version", 1)
+    if type(version) is not int or version not in (1, 2):
+        raise ValueError("Unknown service startup timing version")
     if data["smoke"] is not False or not 0 < len(rows) <= len(plan) or (not prefix and len(rows) != len(plan)):
         raise ValueError("Expected complete HTTP schedule")
     moe = data["moe"]
@@ -146,6 +174,10 @@ def measurements(data, *, prefix=False):
         ):
             raise ValueError("Inconsistent streamed token IDs")
         times = timings(row)
+        if version == 2:
+            times.update(startup_timings(row))
+        elif "startup" in worker:
+            raise ValueError("Unexpected pre-load timing data in legacy record")
         if row["start"] <= last:
             raise ValueError("Overlapping or reordered server launches")
         last = row["start"] + times["first_completion_s"]
