@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Check matched warm-source trials and compute global multi-rank startup intervals."""
+"""Check matched warm or cold trials and compute global multi-rank startup intervals."""
 
 import argparse
 import csv
@@ -39,9 +39,21 @@ def expected_layout(topology, mode):
     return layout
 
 
+def check_cache(status, cold):
+    pages, resident = status["pages"], status["resident"]
+    if type(pages) is not int or type(resident) is not int or pages <= 0 or resident < 0:
+        raise ValueError("invalid page counts")
+    if cold:
+        if resident * 100 > pages:
+            raise ValueError("cold source has more than 1% resident pages")
+    elif resident != pages:
+        raise ValueError("sealed source pages evicted")
+
+
 def interval(row, meta):
     topology, mode = row["topology"], row["mode"]
-    if row["config"] != config(topology, mode):
+    cold = meta.get("cache", "warm") == "cold"
+    if row["config"] != config(topology, mode, cold=cold):
         raise ValueError("unmatched launch settings")
     size = int(topology[-1])
     ep = topology.startswith("ep")
@@ -59,7 +71,8 @@ def interval(row, meta):
     for rank, r in enumerate(loads):
         if r["device"] != rank or r["loader"] != ("DefaultModelLoader" if mode == "bf16" else "AscendOnlineLoader"):
             raise ValueError("wrong loader or rank mapping")
-        if any(r[k] != meta["status"][k] for k in ["identity", "pages", "resident", "checkpoint_bytes"]):
+        check_cache(r, cold)
+        if any(r[k] != meta["status"][k] for k in ["identity", "pages", "checkpoint_bytes"]):
             raise ValueError("checkpoint changed or pages evicted")
         if not (
             0 < row["start"] <= r["start_s"] < r["end_s"] <= row["ready"] < math.inf
@@ -96,19 +109,21 @@ def interval(row, meta):
 
 
 def summarize(trials, meta):
+    cache = meta.get("cache", "warm")
+    if cache not in ("cold", "warm"):
+        raise ValueError("unknown cache policy")
     status = meta["status"]
+    check_cache(status, cache == "cold")
     if (
         len(meta["files"]) != 14
         or any(t[0] <= 0 for t in meta["files"].values())
-        or status["resident"] != status["pages"]
-        or status["pages"] <= 0
         or sum(t[0] for t in meta["files"].values()) != status["checkpoint_bytes"]
         or any(
             not re.fullmatch("[0-9a-f]{64}", s)
             for s in [meta["index"], meta["config"], status["identity"], *(t[1] for t in meta["files"].values())]
         )
     ):
-        raise ValueError("invalid sealed source")
+        raise ValueError("invalid sealed or cold source")
     if len({r["pid"] for r in trials}) != len(trials) or not trials:
         raise ValueError("expected fresh engines")
     result = []
@@ -156,6 +171,9 @@ def summarize(trials, meta):
             and max(a["start"], b["start"]) < min(a["ready"], b["ready"])
         ):
             raise ValueError("overlapping card use")
+    if cache == "cold":
+        for item in detail + result:
+            item["cache"] = cache
     return detail, result
 
 

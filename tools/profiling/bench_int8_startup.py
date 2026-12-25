@@ -11,7 +11,7 @@ from time import perf_counter
 from tools.profiling.verify_qwen3_int8 import RECIPE, check_generation
 
 
-def config(topology, mode):
+def config(topology, mode, *, cold=False):
     if topology not in ("tp2", "ep2", "tp4", "ep4") or mode not in ("bf16", "int8"):
         raise ValueError("unsupported comparison")
     opts = dict(
@@ -31,6 +31,8 @@ def config(topology, mode):
         gpu_memory_utilization=0.65,
         worker_cls="tools.profiling.load_interval_worker.ParallelStartupWorker",
     )
+    if cold:
+        opts["worker_cls"] = "tools.profiling.load_interval_worker.ColdParallelStartupWorker"
     if mode == "int8":
         opts.update(
             load_format="ascend_online", quantization_config=dict(RECIPE, moe=RECIPE["linear"], ignore=["visual.*"])
@@ -38,11 +40,11 @@ def config(topology, mode):
     return opts
 
 
-def trial(root, topology, mode, pair):
+def trial(root, topology, mode, pair, *, cold=False):
     from vllm import LLM
 
     cards = list(map(int, os.environ["ASCEND_RT_VISIBLE_DEVICES"].split(",")))
-    opts = config(topology, mode)
+    opts = config(topology, mode, cold=cold)
     if len(cards) != opts["tensor_parallel_size"] or len(set(cards)) != len(cards):
         raise ValueError("wrong card map")
     hashes = [
@@ -80,9 +82,10 @@ if __name__ == "__main__":
     p.add_argument("mode", choices=["bf16", "int8"])
     p.add_argument("pair", type=int)
     p.add_argument("output", type=Path)
+    p.add_argument("--cold", action="store_true", help="require a private disk copy with <=1% pages resident")
     args = p.parse_args()
     if args.output.exists() or args.pair < 0:
         p.error("expected a fresh output and non-negative pair index")
-    data = trial(args.root, args.topology, args.mode, args.pair)
+    data = trial(args.root, args.topology, args.mode, args.pair, cold=args.cold)
     with args.output.open("x") as f:
         json.dump(data, f, allow_nan=False)

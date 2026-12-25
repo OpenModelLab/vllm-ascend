@@ -1,14 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Reproduce warm BF16 and INT8 startup pairs on one idle TP/EP group.
+"""Reproduce warm or cold BF16 and INT8 startup pairs on one idle TP/EP group.
 
 Run from the vllm-ascend root with PYTHONPATH=. and ASCEND_RT_VISIBLE_DEVICES
 set to the physical cards in local rank order. Reserve enough host RAM for
-the full BF16 source plus 128 GiB of headroom.
+the full BF16 source plus 128 GiB of headroom. For client-cold starts,
+--cold-dir must point to a filesystem with room for a private BF16 copy.
+This never evicts pages of the original checkpoint or clears system caches.
 """
 
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -31,13 +34,17 @@ def check_cards(topology, mapping):
     return cards
 
 
-def run(root, out, topology, pairs):
+def run(root, out, topology, pairs, *, cold_dir=None):
     cards = check_cards(topology, os.environ["ASCEND_RT_VISIBLE_DEVICES"])
     if pairs < 5:
         raise ValueError("need at least five pairs")
-    from tools.profiling.bench_load_hif8 import check_memory, sealed_status, stage
+    from tools.profiling.bench_load_hif8 import check_memory, cold_status, disk_identity, sealed_status, stage
 
-    check_memory(sum(p.stat().st_size for p in root.glob("*.safetensors")))
+    size = sum(p.stat().st_size for p in root.glob("*.safetensors"))
+    check_memory(size)
+    cold = cold_dir is not None
+    if cold and shutil.disk_usage(cold_dir).free < size + 1024**3:
+        raise ValueError("not enough space for a private checkpoint")
     out.mkdir(mode=0o700)
     env = dict(
         os.environ,
@@ -48,10 +55,14 @@ def run(root, out, topology, pairs):
     )
     env.pop("VLLM_RELOAD_MODE", None)
     trials = []
-    with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+    with tempfile.TemporaryDirectory(dir=cold_dir) as tmp, ExitStack() as stack:
         checkpoint = Path(tmp).resolve() / "source"
-        meta = stage(root, checkpoint, stack)
-        meta["status"] = sealed_status(checkpoint)
+        meta = stage(root, checkpoint, stack, disk=cold)
+        if cold:
+            disk_identity(checkpoint.parent, checkpoint, evict=True)
+            meta.update(cache="cold", status=cold_status(checkpoint))
+        else:
+            meta["status"] = sealed_status(checkpoint)
         (out / "source.json").write_text(json.dumps(meta, sort_keys=True))
         for pair in range(pairs):
             modes = ["bf16", "int8"]
@@ -60,6 +71,10 @@ def run(root, out, topology, pairs):
             for mode in modes:
                 if trials:
                     time.sleep(9)
+                if cold and trials:
+                    identity = disk_identity(checkpoint.parent, checkpoint, evict=True)
+                    if identity != meta["status"]["identity"]:
+                        raise ValueError("private checkpoint changed")
                 for c in cards:
                     status = subprocess.check_output(
                         ["npu-smi", "info", "-t", "proc-mem", "-i", c], text=True, timeout=15
@@ -77,6 +92,7 @@ def run(root, out, topology, pairs):
                         mode,
                         str(pair),
                         str(dest),
+                        *(["--cold"] if cold else []),
                     ],
                     env=env,
                     check=True,
@@ -95,5 +111,6 @@ if __name__ == "__main__":
     parser.add_argument("out", type=Path)
     parser.add_argument("topology", choices=("ep2", "tp2", "ep4", "tp4"))
     parser.add_argument("--pairs", type=int, default=5)
+    parser.add_argument("--cold-dir", type=Path, help="stage a private disk copy and evict its pages before each run")
     args = parser.parse_args()
-    run(args.root, args.out, args.topology, args.pairs)
+    run(args.root, args.out, args.topology, args.pairs, cold_dir=args.cold_dir)

@@ -144,6 +144,28 @@ class ParallelStartupWorker(WarmHiF8Worker):
         }
 
 
+class ColdParallelStartupWorker(ParallelStartupWorker):
+    """Check all local ranks before any rank can warm the shared checkpoint."""
+
+    def cache_status(self, model):
+        from vllm.distributed import get_tp_group
+
+        from tools.profiling.bench_load_hif8 import cold_status
+
+        try:
+            status = cold_status(model)
+            error = None
+        except Exception as exc:
+            status = {}
+            error = str(exc)
+        group = get_tp_group().cpu_group
+        errors = [None] * torch.distributed.get_world_size(group)
+        torch.distributed.all_gather_object(errors, error, group=group)
+        if any(e is not None for e in errors):
+            raise ValueError(f"Cold checkpoint verification failed: {errors}")
+        return status
+
+
 class ColdHiF8Worker(WarmHiF8Worker):
     def cache_status(self, model):
         from tools.profiling.bench_load_hif8 import cold_status

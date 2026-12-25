@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise the multi-rank startup comparison without importing the NPU runtime."""
 
+import os
+
 import pytest
 
 from tools.profiling.bench_int8_startup import config
@@ -130,3 +132,98 @@ def test_validate_before_staging(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="five pairs"):
         run(tmp_path, tmp_path / "out", "ep2", 4)
     assert not (tmp_path / "out").exists()
+
+
+def cold_fixture():
+    rows, meta = fixture("ep2")
+    meta["cache"] = "cold"
+    meta["status"].update(pages=100, resident=0, checkpoint_bytes=409600)
+    meta["files"]["0"][0] += 86 * 4096
+    for row in rows:
+        row["config"] = config("ep2", row["mode"], cold=True)
+        for rank, load in enumerate(row["loads"]):
+            load.update(meta["status"], resident=rank)
+    return rows, meta
+
+
+def test_cold_source():
+    rows, meta = cold_fixture()
+    detail, results = summarize(rows, meta)
+    assert all(r["cache"] == "cold" for r in detail + results)
+    assert all(r["config"]["worker_cls"].endswith(".ColdParallelStartupWorker") for r in rows)
+
+
+@pytest.mark.parametrize(
+    "mutation,error",
+    [
+        (lambda rows, meta: meta.update(cache="unknown"), "policy"),
+        (lambda rows, meta: meta["status"].update(resident=2), "1%"),
+        (lambda rows, meta: rows[0]["loads"][1].update(resident=2), "1%"),
+        (lambda rows, meta: rows[-1]["loads"][0].update(resident=-1), "counts"),
+        (lambda rows, meta: rows[-1]["loads"][0].update(identity="b" * 64), "checkpoint"),
+        (lambda rows, meta: rows[-1].update(config=config("ep2", rows[-1]["mode"])), "settings"),
+    ],
+)
+def test_invalid_cold_source(mutation, error):
+    rows, meta = cold_fixture()
+    mutation(rows, meta)
+    with pytest.raises(ValueError, match=error):
+        summarize(rows, meta)
+
+
+@pytest.mark.skipif(not hasattr(os, "posix_fadvise"), reason="Linux private disk staging")
+@pytest.mark.parametrize("busy", [False, True])
+def test_cold_driver_only_evicts_private_files(tmp_path, monkeypatch, busy):
+    import json
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from tools.profiling import bench_load_hif8 as staging
+    from tools.profiling import run_int8_startup as driver
+
+    src, disk, out = [tmp_path / name for name in ("weights", "scratch", "out")]
+    src.mkdir()
+    disk.mkdir()
+    name = "test.safetensors"
+    original = src / name
+    original.write_bytes(b"x" * 4096)
+    (src / "config.json").write_text("{}")
+    (src / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"x": name}}))
+    evictions = []
+    launched = []
+
+    def evict(fd, offset, size, flag):
+        info = os.fstat(fd)
+        assert (info.st_dev, info.st_ino) != (original.stat().st_dev, original.stat().st_ino)
+        assert (offset, size, flag) == (0, 0, os.POSIX_FADV_DONTNEED)
+        evictions.append(info.st_ino)
+
+    def launch(argv, **kwargs):
+        assert argv[-1] == "--cold"
+        checkpoint = Path(argv[-6])
+        assert checkpoint.is_relative_to(disk.resolve()) and checkpoint.name == "source"
+        assert evictions[-1] == (checkpoint / name).stat().st_ino
+        assert len(evictions) == len(launched) + 1
+        launched.append(argv[-4])
+        Path(argv[-2]).write_text("{}")
+
+    monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "2,3")
+    monkeypatch.setattr(os, "posix_fadvise", evict)
+    monkeypatch.setattr(staging, "check_memory", lambda _: None)
+    monkeypatch.setattr(staging, "residency", lambda _: dict(pages=1, resident=0, checkpoint_bytes=4096))
+    monkeypatch.setattr(driver.shutil, "disk_usage", lambda p: SimpleNamespace(free=2**32))
+    monkeypatch.setattr(driver.time, "sleep", lambda _: None)
+    monkeypatch.setattr(driver.subprocess, "run", launch)
+    monkeypatch.setattr(driver.subprocess, "check_output", lambda *a, **kw: "busy" if busy else "No process in device")
+    monkeypatch.setattr(driver, "interval", lambda row, meta: None)
+    monkeypatch.setattr(driver, "summarize", lambda rows, meta: ([{"count": len(rows)}], [{"cache": meta["cache"]}]))
+    if busy:
+        with pytest.raises(RuntimeError, match="not idle"):
+            driver.run(src, out, "tp2", 5, cold_dir=disk)
+        assert not launched
+    else:
+        driver.run(src, out, "tp2", 5, cold_dir=disk)
+        assert len(evictions) == len(launched) == 10 and len(set(evictions)) == 1
+        assert (out / "results.csv").read_text().splitlines() == ["cache", "cold"]
+    assert not list(disk.iterdir())
+    assert original.read_bytes() == b"x" * 4096
