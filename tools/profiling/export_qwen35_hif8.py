@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Independent, temporary ModelSlim-style HiFloat8 checkpoint for Qwen3.5 BF16 or FP8."""
+"""Independent, temporary ModelSlim-style INT8 or HiFloat8 checkpoint for Qwen3.5 BF16 or FP8."""
 
 import json
 import os
@@ -33,10 +33,23 @@ def convert(weight, scale):
     return codes, target, torch.zeros_like(target, dtype=torch.bfloat16)
 
 
-def transform_bf16(keys, read):
+def convert_int8(weight, scale):
+    """BF16-only reference using the complete K axis before parallel loading."""
+    import torch
+
+    from tools.profiling.verify_qwen35_int8_parallel import encode
+
+    if scale is not None:
+        raise ValueError("INT8 export requires BF16 sources")
+    codes, target = encode(weight)
+    return codes, target.unsqueeze(-1), torch.zeros_like(target).unsqueeze(-1)
+
+
+def transform_bf16(keys, read, *, int8=False):
     """Expand fused BF16 experts into the same serialized projection names as FP8."""
     from tools.profiling.export_qwen35_mxfp8 import target
 
+    encode = convert_int8 if int8 else convert
     outputs = {}
     for key in keys:
         kind = target(key)
@@ -44,7 +57,7 @@ def transform_bf16(keys, read):
         if kind is None:
             outputs[key] = weight
         elif kind == "linear":
-            for suffix, value in zip(("", "_scale", "_offset"), convert(weight, None), strict=True):
+            for suffix, value in zip(("", "_scale", "_offset"), encode(weight, None), strict=True):
                 outputs[key + suffix] = value
         else:
             gate_up = key.endswith(".gate_up_proj")
@@ -55,7 +68,7 @@ def transform_bf16(keys, read):
             for start in range(0, 256, 8):
                 block = weight[start : start + 8]
                 for name, part in zip(names, block.chunk(len(names), dim=1), strict=True):
-                    for suffix, values in zip(("", "_scale", "_offset"), convert(part, None), strict=True):
+                    for suffix, values in zip(("", "_scale", "_offset"), encode(part, None), strict=True):
                         for expert, value in enumerate(values, start):
                             outputs[f"{prefix}.{expert}.{name}.weight{suffix}"] = value.clone()
     return outputs
@@ -97,19 +110,23 @@ def write_manifest(path, data):
 
 
 @contextmanager
-def reference(src):
+def reference(src, *, int8=False):
     """Hold private, anonymous Linux files only for the duration of the run."""
     import torch
-    import torch_npu  # noqa: F401
     from safetensors.torch import save_file
 
-    assert torch.npu.device_count() == 1
+    if not int8:
+        import torch_npu  # noqa: F401
+
+        assert torch.npu.device_count() == 1
     cfg = json.loads((src / "config.json").read_text())
     assert cfg["model_type"] == "qwen3_5_moe" and cfg["text_config"]["num_hidden_layers"] == 40
     quantization = cfg.pop("quantization_config", None)
     if quantization is not None and quantization.get("weight_block_size") != [128, 128]:
         raise ValueError("Expected 128x128 block FP8 or BF16")
-    converter = transform if quantization is not None else transform_bf16
+    if int8 and quantization is not None:
+        raise ValueError("INT8 requires the unquantized Qwen3.5 BF16 checkpoint")
+    scheme = "W8A8_DYNAMIC" if int8 else "W8A8_HIF8"
     assert not cfg["text_config"].get("quantization_config")
     idx = "model.safetensors.index.json"
     mapping = json.loads((src / idx).read_text())["weight_map"]
@@ -121,8 +138,10 @@ def reference(src):
         groups[group].add(key)
     assert sorted(groups) == list(range(-1, 40))
     with ExitStack() as stack:
-        root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="oq-hif8-")))
-        stage = Path(stack.enter_context(tempfile.TemporaryDirectory(dir="/dev/shm", prefix="oq-hif8-")))
+        root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="oq-int8-" if int8 else "oq-hif8-")))
+        stage = Path(
+            stack.enter_context(tempfile.TemporaryDirectory(dir="/dev/shm", prefix="oq-int8-" if int8 else "oq-hif8-"))
+        )
         assert shutil.disk_usage(stage).free > 5 * 1024**3
         handles = {}
 
@@ -133,19 +152,19 @@ def reference(src):
                 handles[file] = stack.enter_context(safe_open(file, framework="pt", device="cpu"))
             return handles[file].get_tensor(name)
 
-        desc = {"hif8_act_quant_mode": "dynamic_pertensor", "hif8_dst_type_max": 16.0}
+        desc = {} if int8 else {"hif8_act_quant_mode": "dynamic_pertensor", "hif8_dst_type_max": 16.0}
         out = {}
         total = 0
         for i, keys in sorted(groups.items()):
             shard = f"model-{i + 2:05}-of-00041.safetensors"
-            tensors = converter(keys, read)
+            tensors = transform(keys, read) if quantization is not None else transform_bf16(keys, read, int8=int8)
             assert not set(tensors).intersection(out)
             out.update(dict.fromkeys(tensors, shard))
             for key, t in tensors.items():
                 target = key.endswith((".weight_offset", ".weight_scale")) or key + "_scale" in tensors
-                desc[key] = "W8A8_HIF8" if target else "FLOAT"
+                desc[key] = scheme if target else "FLOAT"
                 total += t.nbytes
-            fd = os.memfd_create("oq-hif8")
+            fd = os.memfd_create("oq-int8" if int8 else "oq-hif8")
             stack.callback(os.close, fd)
             save_file(tensors, stage / shard, metadata={"format": "pt"})
             with (stage / shard).open("rb") as src_file, os.fdopen(os.dup(fd), "wb") as dst_file:
@@ -167,6 +186,7 @@ def reference(src):
         (root / "config.json").write_text(json.dumps(cfg))
         write_manifest(root / "quant_model_description.json", desc)
         write_manifest(root / idx, dict(metadata=dict(total_size=total), weight_map=out))
-        torch.npu.empty_cache()
+        if not int8:
+            torch.npu.empty_cache()
         print("EXPORTED", count, total, flush=True)
         yield root
