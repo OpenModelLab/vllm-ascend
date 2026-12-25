@@ -863,6 +863,45 @@ comparison checks monotonic timestamps and checkpoint hashes.
 python -B -m tools.profiling.compare_stream_hif8 stream.json repeat.json > combined.json
 ```
 
+### Profile Qwen3.5 HiF8 prefill and graph decode
+
+Use the original Qwen3.5-35B-A3B BF16 directory for all three runs.
+The offline run exports its own HiF8 checkpoint in host memory.
+Reserve one idle A5, at least 128 GiB of available host RAM and 6 GiB
+of free space for temporary traces. Use the same physical card each
+time. Run from the repository root with the NPU profiler installed.
+
+```bash
+export PYTHONPATH="$PWD:${PYTHONPATH:-}"
+export ASCEND_RT_VISIBLE_DEVICES=0 VLLM_WORKER_MULTIPROC_METHOD=spawn
+export VLLM_USE_V2_MODEL_RUNNER=1 VLLM_ENABLE_V1_MULTIPROCESSING=1
+export OMP_NUM_THREADS=4 HCCL_OP_EXPANSION_MODE=AIV
+model=/mnt/share/weight/Qwen3.5-35B-A3B
+for mode in online bf16 offline; do
+    python -B -m tools.profiling.profile_qwen35_hif8 "$model" "$mode" \
+        --mode "$mode" --scratch /dev/shm || exit 1
+done
+python -B -m tools.profiling.compare_profile_hif8 \
+    --online online --bf16 bf16 --offline offline --output kernels.json
+```
+
+Use fresh output paths. Each process warms up twice per batch shape,
+times five generations of 33 tokens with tracing off, then traces a
+separate generation of nine tokens. Input shapes are 1, 8 and 32
+requests of 128 tokens and two requests of 2,048 tokens. Each batch
+fits in one prefill step. Engine prefill time starts at scheduling.
+Decode time per token averages the 32 intervals after the first token.
+The summary uses the median across requests, then across batches.
+
+The CPU comparison checks checkpoint identity, output digests, replay
+counts and ordered operator signatures. It measures work from the
+first RMS normalization through the last residual normalization on
+one stream. It reports gaps between kernels separately. Manual
+profiler stop can produce a schedule warning. Discard incomplete
+traces. The checks require nine sampling boundaries and eight graph
+replays with stable signatures. Use the HTTP benchmark above for
+serving performance. Host dispatch and tracing can change the gaps.
+
 ### Convert Qwen3.5 block FP8 directly to HiF8
 
 The same recipe works with the BF16 Qwen3.5-35B-A3B source. This example
