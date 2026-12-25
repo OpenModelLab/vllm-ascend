@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Pair GLM-5.3-Flash BF16 and online HiF8 GPQA on eight A5 devices."""
+"""Pair GLM-5.3-Flash BF16 and online HiF8 GPQA on four or eight A5 devices."""
 
 import argparse
 import hashlib
@@ -16,11 +16,13 @@ from tools.profiling.probe_mxfp8_capacity import graph_trial
 from tools.profiling.verify_glm5_online import SPEC
 
 
-def settings(source):
+def settings(source, world=8):
+    if world not in (4, 8) or (world == 4 and source == "bf16"):
+        raise ValueError("Expected TP8 for BF16 or TP4/TP8 for HiF8")
     cfg = dict(
         language_model_only=True,
         dtype="bfloat16",
-        tensor_parallel_size=8,
+        tensor_parallel_size=world,
         enable_expert_parallel=True,
         enforce_eager=False,
         seed=42,
@@ -64,15 +66,26 @@ class PrecisionAudit(GlmGraphAudit):
         return json.dumps(verify_rank(self.get_model(), Path(root), self.rank))
 
 
-def run(model, source, payload, reference=False, interim=None, offline=None, digests=False):
+def run(model, source, payload, reference=False, interim=None, offline=None, digests=False, world=8, timing=False):
     from vllm import LLM, SamplingParams
 
     verify(**payload)
     cards = os.environ["ASCEND_RT_VISIBLE_DEVICES"].split(",")
     if (source == "offline") != (offline is not None) or (offline is not None and not digests):
         raise ValueError("Offline mode requires --offline and --digests")
-    if cards != list("01234567") or (source != "online" and reference) or (source == "bf16" and digests):
-        raise ValueError("Expected TP8/EP8. Reference reconstruction requires online weights")
+    if (
+        (world == 8 and cards != list("01234567"))
+        or len(cards) != world
+        or len(set(cards)) != world
+        or not set(cards) <= set("01234567")
+    ):
+        raise ValueError("Unexpected TP device list")
+    if (
+        (reference and (source != "online" or world != 8))
+        or (world == 4 and not digests)
+        or (source == "bf16" and (digests or timing))
+    ):
+        raise ValueError("TP4 needs HiF8 digests. BF16 reconstruction requires online TP8")
     hashes = {
         f: hashlib.sha256((model / f).read_bytes()).hexdigest()
         for f in (
@@ -88,7 +101,8 @@ def run(model, source, payload, reference=False, interim=None, offline=None, dig
         from tools.profiling.export_glm5_hif8 import manifest
 
         checkpoint = manifest(model, offline)
-    cfg = settings(source)
+    cfg = settings(source, world)
+    started_ns = time.time_ns()
     start = time.perf_counter()
     llm = LLM(model=str(offline or model), worker_extension_cls="tools.profiling.probe_glm5_hif8.PrecisionAudit", **cfg)
     try:
@@ -119,7 +133,11 @@ def run(model, source, payload, reference=False, interim=None, offline=None, dig
                 steps = llm.collective_rpc("finish_batch_trace")
             runs.append(dict(steps=steps, gpqa=item))
         params = SamplingParams(temperature=0, seed=42, ignore_eos=True, max_tokens=128)
-        bench = {str(b): benchmark(llm, b, params) for b in BATCHES}
+        bench = {str(b): benchmark(llm, b, params, timing=timing) for b in BATCHES}
+        if timing:
+            from tools.profiling.probe_glm5_graph import short_trials
+
+            short = short_trials(llm)
         after = llm.collective_rpc("glm_addresses")
         result = dict(
             source=source,
@@ -134,6 +152,8 @@ def run(model, source, payload, reference=False, interim=None, offline=None, dig
             runs=runs,
             bench=bench,
         )
+        if timing:
+            result.update(short=short, started_ns=started_ns, finished_ns=time.time_ns())
         if checkpoint is not None:
             result["checkpoint"] = checkpoint
         if interim is not None:
@@ -159,6 +179,8 @@ if __name__ == "__main__":
     p.add_argument("--interim", type=Path, help="Private snapshot of measurements before reconstruction")
     p.add_argument("--offline", type=Path, help="Sealed temporary ModelSlim checkpoint")
     p.add_argument("--digests", action="store_true", help="Record HiF8 dispatch, expert ownership and logical SHA-256")
+    p.add_argument("--tp", type=int, choices=(4, 8), default=8)
+    p.add_argument("--timing", action="store_true", help="Record queue and prefill timing plus rotated short trials")
     args = p.parse_args()
     with args.output.open("x") as f:
         args.output.chmod(0o600)
@@ -171,6 +193,8 @@ if __name__ == "__main__":
                 args.interim,
                 args.offline,
                 args.digests,
+                args.tp,
+                args.timing,
             ),
             f,
             allow_nan=False,

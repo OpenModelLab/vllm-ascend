@@ -59,11 +59,12 @@ def inspect_hif8(model, rank, source):
 
     from tools.profiling.compare_glm5_arithmetic import layout
 
-    if get_tp_group().rank_in_group != rank or get_tp_group().world_size != 8 or get_ep_group().world_size != 8:
-        raise ValueError("Expected TP8 and EP8")
+    world = get_tp_group().world_size
+    if get_tp_group().rank_in_group != rank or world not in (4, 8) or get_ep_group().world_size != world:
+        raise ValueError("Expected matching TP and EP groups of four or eight")
     rows = []
     placement = {}
-    expected = layout(True)
+    expected = layout(True, world)
     for name, key in expected:
         layer = model.get_submodule(name)
         method = layer.quant_method
@@ -90,6 +91,7 @@ def inspect_hif8(model, rank, source):
         )
     return dict(
         source=source,
+        capacity_bytes=torch.npu.mem_get_info()[1],
         rank=rank,
         ep_rank=get_ep_group().rank_in_group,
         allocated=torch.npu.memory_allocated(),

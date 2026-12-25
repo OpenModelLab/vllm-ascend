@@ -25,10 +25,10 @@ def check_inventory(metadata, hashes):
         check_hash(metadata[key])
 
 
-def rank_digests(rank, source):
+def rank_digests(rank, source, world=8):
     if rank["source"] != source:
         raise ValueError("Wrong GLM source")
-    expected = layout(True)
+    expected = layout(True, world)
     digests = {}
     for row in rank["rows"]:
         name, key = row["name"], row["key"]
@@ -53,7 +53,11 @@ def rank_digests(rank, source):
     return digests
 
 
-def compare_weights(offline, online, anchor=None):
+def compare_weights(offline, online, anchor=None, world=8):
+    if world not in (4, 8) or (anchor is not None and world != 8):
+        raise ValueError("Reference reconstruction requires eight ranks")
+    if offline["cards"] != online["cards"]:
+        raise ValueError("Different card order")
     if offline["hashes"] != online["hashes"] or "checkpoint" in online:
         raise ValueError("Different source metadata or unexpected online checkpoint")
     check_inventory(offline["checkpoint"], offline["hashes"])
@@ -70,34 +74,37 @@ def compare_weights(offline, online, anchor=None):
     reconstructed = []
     count = 0
     for i, (a, b) in enumerate(zip(offline["ranks"], online["ranks"], strict=True)):
-        if i >= 8 or a["rank"] != i or b["rank"] != i:
+        if i >= world or a["rank"] != i or b["rank"] != i:
             raise ValueError("Misaligned GLM ranks")
         if a["placement"] != b["placement"] or set(a["placement"]) != set(layers):
             raise ValueError("Different GLM expert placement")
         for name, ids in a["placement"].items():
-            if len(ids) != 36 or (anchor is not None and anchor["checks"][i]["placement"][layers[name]] != ids):
+            if len(ids) != 288 // world or (
+                anchor is not None and anchor["checks"][i]["placement"][layers[name]] != ids
+            ):
                 raise ValueError("Mismatched local experts")
             owners[name].extend(ids)
-        left = rank_digests(a, "offline")
-        right = rank_digests(b, "online")
+        left = rank_digests(a, "offline", world)
+        right = rank_digests(b, "online", world)
         for name in sorted(left):
             if left[name] != right[name]:
                 mismatches.append([i, name])
             if anchor is not None and right[name] != anchor["checks"][i]["checks"][name]["reference"]:
                 reconstructed.append([i, name])
             count += 1
-    if count != 1392 or any(sorted(ids) != list(range(288)) for ids in owners.values()):
-        raise ValueError("Incomplete TP8 or EP8 coverage")
+    if count != 174 * world or any(sorted(ids) != list(range(288)) for ids in owners.values()):
+        raise ValueError("Incomplete TP or EP coverage")
     return dict(
         projections=count, different=mismatches, reference_differences=reconstructed if anchor is not None else None
     )
 
 
 def public_pair(offline, online, anchor=None):
+    world = len(offline["cards"])
     for src, run in (("offline", offline), ("online", online)):
-        check_runs(run, src)
+        check_runs(run, src, world)
     return dict(
-        weights=compare_weights(offline, online, anchor),
+        weights=compare_weights(offline, online, anchor, world),
         benchmark=benchmark_rows(offline, online, "offline"),
     )
 

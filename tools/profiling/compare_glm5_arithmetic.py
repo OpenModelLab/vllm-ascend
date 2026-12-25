@@ -12,25 +12,35 @@ from pathlib import Path
 from tools.profiling.eval_glm5_arithmetic import ARITHMETIC, problems
 
 
-def layout(online):
+def layout(online, world=8):
+    if world not in (4, 8):
+        raise ValueError("Expected TP4/EP4 or TP8/EP8")
+    experts = 288 // world
     result = {}
     for i in range(45):
         prefix = f"language_model.model.layers.{i}.mlp."
         dense = i < 3
         stem = prefix + ("" if dense else "shared_experts.")
-        width = 1536 if dense else 256
+        width = (12288 if dense else 2048) // world
         for name, shape in (("gate_up_proj", [4096, width * 2]), ("down_proj", [width, 4096])):
             result[stem + name, "weight"] = (shape if online else shape[::-1], shape[-1] if online else None)
         if not dense:
             name = prefix + "experts.routed_experts"
-            for key, shape in (("w13_weight", [36, 4096, 4096]), ("w2_weight", [36, 2048, 4096])):
-                result[name, key] = (shape, 36 * 4096 if online else None)
+            for key, shape in (("w13_weight", [experts, 4096, 4096]), ("w2_weight", [experts, 2048, 4096])):
+                result[name, key] = (shape, experts * 4096 if online else None)
     return result
 
 
-def validate_weights(data, source):
+def validate_weights(data, source, world=8):
     online = source in ("online", "offline")
-    if data["source"] != source or sorted(data["cards"]) != list("01234567") or not 0 < data["ready"] < math.inf:
+    if (
+        data["source"] != source
+        or len(set(data["cards"])) != world
+        or len(data["cards"]) != world
+        or not set(data["cards"]) <= set("01234567")
+        or (world != 8 and source == "bf16")
+        or not 0 < data["ready"] < math.inf
+    ):
         raise ValueError("Unexpected source, cards or initialization")
     hashes = data["hashes"]
     if set(hashes) != {
@@ -41,10 +51,10 @@ def validate_weights(data, source):
         "tokenizer_config.json",
     } or not all(re.fullmatch("[a-f0-9]{64}", v) for v in hashes.values()):
         raise ValueError("Missing checkpoint metadata")
-    if [(r["rank"], r["ep_rank"]) for r in data["ranks"]] != [(i, i) for i in range(8)]:
+    if [(r["rank"], r["ep_rank"]) for r in data["ranks"]] != [(i, i) for i in range(world)]:
         raise ValueError("Missing or duplicate TP/EP rank")
     for rank in data["ranks"]:
-        pending = layout(online)
+        pending = layout(online, world)
         for r in rank["rows"]:
             if pending.pop((r["name"], r["key"]), None) != (r["shape"], r.get("scales")) or r["bytes"] != math.prod(
                 r["shape"]

@@ -58,31 +58,61 @@ class GlmGraphAudit(MxAudit, GlmBlockAudit):
         return dict(rank=self.rank, count=len(self.glm_pointers), peak=torch.npu.max_memory_allocated())
 
 
-def benchmark(llm, batch, params):
+def measure(llm, prompts, params, steps, *, timing=False):
+    start = time.perf_counter()
+    results = generate(llm, prompts, params, True)
+    elapsed = time.perf_counter() - start
+    ordered = sorted(results, key=lambda r: int(r.request_id))
+    if [list(r.prompt_token_ids) for r in ordered] != [p["prompt_token_ids"] for p in prompts]:
+        raise ValueError("Unexpected GLM benchmark prompts")
+    ids = [list(r.outputs[0].token_ids) for r in ordered]
+    if any(len(row) != steps for row in ids):
+        raise ValueError("Short completion")
+    sample = dict(seconds=elapsed, ttft=[], tpot=[], digest=hashlib.sha256(json.dumps(ids).encode()).hexdigest())
+    if timing:
+        sample.update(queued=[], prefill=[])
+    for out in ordered:
+        m = out.metrics
+        if timing:
+            if m is None or m.num_preemptions or not 0 < m.queued_ts <= m.scheduled_ts <= m.first_token_ts:
+                raise ValueError("Missing or preempted GLM request")
+            sample["queued"].append((m.scheduled_ts - m.queued_ts) * 1000)
+            sample["prefill"].append((m.first_token_ts - m.scheduled_ts) * 1000)
+        if m is not None:
+            sample["ttft"].append(m.first_token_latency * 1000)
+            if steps > 1 and m.last_token_ts > m.first_token_ts:
+                sample["tpot"].append((m.last_token_ts - m.first_token_ts) * 1000 / (steps - 1))
+    return sample
+
+
+def benchmark(llm, batch, params, *, timing=False):
     prompts = workload(llm.get_tokenizer(), batch, 128)
     inputs = [p["prompt_token_ids"] for p in prompts]
-    samples = []
-    for _ in range(9):
-        start = time.perf_counter()
-        results = generate(llm, prompts, params, True)
-        elapsed = time.perf_counter() - start
-        ordered = sorted(results, key=lambda r: int(r.request_id))
-        if [list(r.prompt_token_ids) for r in ordered] != inputs:
-            raise ValueError("Unexpected GLM benchmark prompts")
-        ids = [list(r.outputs[0].token_ids) for r in ordered]
-        if any(len(row) != 128 for row in ids):
-            raise ValueError("Short completion")
-        ttft, tpot = [], []
-        for out in ordered:
-            m = out.metrics
-            if m is not None and m.last_token_ts > m.first_token_ts:
-                ttft.append(m.first_token_latency * 1000)
-                tpot.append((m.last_token_ts - m.first_token_ts) * 1000 / 127)
-        samples.append(
-            dict(seconds=elapsed, ttft=ttft, tpot=tpot, digest=hashlib.sha256(json.dumps(ids).encode()).hexdigest())
-        )
+    samples = [measure(llm, prompts, params, 128, timing=timing) for _ in range(9)]
     print("BATCH", batch, [round(r["seconds"], 4) for r in samples], flush=True)
     return dict(inputs=inputs, samples=samples)
+
+
+def short_plan():
+    """Two warmup cycles, then each (batch, length) in each position once."""
+    cases = [(b, n) for n in (1, 16) for b in BATCHES]
+    for cycle in range(10):
+        shift = (cycle - 2) % len(cases)
+        for b, n in cases[shift:] + cases[:shift]:
+            yield cycle, b, n
+
+
+def short_trials(llm):
+    from vllm import SamplingParams
+
+    prompts = {b: workload(llm.get_tokenizer(), b, 128) for b in BATCHES}
+    params = {n: SamplingParams(temperature=0, seed=42, ignore_eos=True, max_tokens=n) for n in (1, 16)}
+    samples = []
+    for cycle, b, n in short_plan():
+        sample = measure(llm, prompts[b], params[n], n, timing=True)
+        samples.append(dict(cycle=cycle, batch=b, steps=n, **sample))
+    print("ROTATED", len(samples), flush=True)
+    return dict(inputs={str(b): [p["prompt_token_ids"] for p in rows] for b, rows in prompts.items()}, samples=samples)
 
 
 def run(model, mode, eager, *, gpqa=None, offline=None):

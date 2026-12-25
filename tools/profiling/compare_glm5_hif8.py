@@ -51,15 +51,15 @@ def check_reference(records):
     return dict(changed=different, scale_changes=scale_changes)
 
 
-def check_runs(record, source):
-    validate_weights(record, source)
-    if record["cards"] != list("01234567") or record["config"] != settings(source):
+def check_runs(record, source, world=8):
+    validate_weights(record, source, world)
+    if (world == 8 and record["cards"] != list("01234567")) or record["config"] != settings(source, world):
         raise ValueError("Unexpected GLM configuration")
-    check_execution(record, True, parameters=174 if source == "bf16" else 348, world=8)
+    check_execution(record, True, parameters=174 if source == "bf16" else 348, world=world)
     if len(record["runs"]) != 2:
         raise ValueError("Missing GPQA repeat")
     for run in record["runs"]:
-        if len(run["steps"]) != 8 or any(
+        if len(run["steps"]) != world or any(
             hashlib.sha256(json.dumps(s).encode()).hexdigest() != SCHEDULE for s in run["steps"]
         ):
             raise ValueError("Unexpected GPQA prefill schedule")

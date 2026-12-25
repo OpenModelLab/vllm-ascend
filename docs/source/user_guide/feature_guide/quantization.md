@@ -553,6 +553,43 @@ ratio of 100 means equal median throughput. The in-memory checkpoint and
 the source filesystem have different I/O costs, so compare steady-state
 performance separately from initialization time.
 
+#### Repeat GLM HiF8 on four A5 devices
+
+Use the same private inputs and worker settings. Create the temporary
+checkpoint as described above and retain it through both offline starts.
+Choose a holder timeout that covers the four sequential runs. The same
+four physical devices must be free before each launch.
+
+```bash
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
+probe_glm_timing() {
+    python -m tools.profiling.probe_glm5_hif8 "$src" "$1" "$2" inputs.json \
+        --tp 4 --digests --timing "${@:3}"
+}
+probe_glm_timing offline a.json --offline "$PWD/offline-glm"
+probe_glm_timing online b.json
+probe_glm_timing online c.json
+probe_glm_timing offline d.json --offline "$PWD/offline-glm"
+touch "$PWD/offline-glm/release"
+python -m tools.profiling.compare_glm5_timing a.json b.json c.json d.json > timing.json
+```
+
+The four independent starts put the offline path first in one pair and
+last in the other. Compare `pairs[0]` (A vs B) and `pairs[1]` (D vs C).
+The remaining pairs check consistency across starts. Short trials rotate
+the four batches and two generation lengths (1 and 16). Each case occupies
+each position once after two warmup cycles. The 128-token workload retains
+the original fixed order.
+
+For each batch, take the median across requests, then the median over
+measured batches. Report frontend time to first token separately from
+engine queue time and the interval between scheduling and the first token.
+The latter includes engine execution and scheduling effects. It does not
+isolate device kernel time. The capacity bound assumes resident weights,
+the same device type and a fixed 2 GiB KV budget per device. It excludes
+CPU offload. BF16 inference and full source reconstruction still require
+the eight-device probe.
+
 ### Convert Qwen3.5 block FP8 directly to HiF8
 
 The same recipe works with the BF16 Qwen3.5-35B-A3B source. This example

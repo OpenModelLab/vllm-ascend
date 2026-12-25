@@ -452,3 +452,117 @@ def test_hif8_memfd_lifetime(tmp_path, monkeypatch, fail):
     with pytest.raises(FileExistsError):
         ex.hold(tmp_path, root, 60)
     assert root.is_dir()
+
+
+def test_tp4_hif8_shape_and_capacity():
+    from tools.profiling.compare_glm5_timing import capacity_bound
+    from tools.profiling.probe_glm5_hif8 import settings
+
+    expected = layout(True, 4)
+    assert len(expected) == 174
+    assert sum(math.prod(shape) for shape, _ in expected.values()) == 76478939136
+    assert sum(n for _, n in expected.values()) == 25018368
+    example_rank = dict(capacity_bytes=96 * 1024**3, rows=[dict(bytes=math.prod(s)) for s, _ in expected.values()])
+    record = dict(ranks=[example_rank] * 4, config=settings("online", 4))
+    bound = capacity_bound(record)
+    assert bound["deficit_without_kv"] < 0
+    example_rank["capacity_bytes"] = 98515812352
+    assert capacity_bound(record)["deficit_without_kv"] == 10368319488
+    assert bound["minimum"] == 4 and bound["deficit_three"] == 305915756544 - 3 * 94 * 1024**3
+    with pytest.raises(ValueError, match="Expected TP8"):
+        settings("bf16", 4)
+    with pytest.raises(ValueError, match="TP4"):
+        layout(True, 2)
+    record["config"]["kv_cache_memory_bytes"] = 0
+    with pytest.raises(ValueError, match="memory budget"):
+        capacity_bound(record)
+
+
+def test_tp4_glm_expert_coverage():
+    from tools.profiling.compare_glm5_arithmetic import validate_weights
+    from tools.profiling.compare_glm5_hif8_pair import compare_weights
+
+    a, b, ref = hif8_pair_fixture()
+    expected = layout(True, 4)
+    for record in (a, b):
+        record["cards"] = list("0246")
+        record["ranks"] = record["ranks"][:4]
+        for i, r in enumerate(record["ranks"]):
+            r["placement"] = {k: list(range(i * 72, (i + 1) * 72)) for k in r["placement"]}
+            for row in r["rows"]:
+                shape, n = expected[row["name"], row["key"]]
+                row.update(shape=shape, scales=n, bytes=math.prod(shape))
+        validate_weights(record, record["source"], 4)
+    assert compare_weights(a, b, world=4) == dict(projections=696, different=[], reference_differences=None)
+    with pytest.raises(ValueError, match="eight ranks"):
+        compare_weights(a, b, ref, 4)
+    b["cards"].reverse()
+    with pytest.raises(ValueError, match="card order"):
+        compare_weights(a, b, world=4)
+    b["cards"].reverse()
+    for record in (a, b):
+        next(iter(record["ranks"][1]["placement"].values()))[0] = 0
+    with pytest.raises(ValueError, match="coverage"):
+        compare_weights(a, b, world=4)
+
+
+def timing_fixture():
+    from tools.profiling.probe_glm5_graph import BATCHES, short_plan
+
+    def sample(i, b, n):
+        return dict(
+            seconds=1.0,
+            ttft=[100 if i < 2 else 8.0] * b,
+            queued=[0.0] * b,
+            prefill=[7.0] * b,
+            tpot=[3.0] * b if n > 1 else [],
+            digest="c" * 64,
+        )
+
+    bench = {str(b): dict(inputs=[[42] * 128] * b, samples=[sample(i, b, 128) for i in range(9)]) for b in BATCHES}
+    short = dict(
+        inputs={k: v["inputs"] for k, v in bench.items()},
+        samples=[dict(cycle=i, batch=b, steps=n, **sample(i, b, n)) for i, b, n in short_plan()],
+    )
+    return dict(bench=bench, short=short)
+
+
+def test_short_rotation_and_warmup():
+    from tools.profiling.compare_glm5_timing import compare_trials
+
+    a, b = timing_fixture(), timing_fixture()
+    plan = a["short"]["samples"][16:]
+    for pos in range(8):
+        assert len({(x["batch"], x["steps"]) for x in plan[pos::8]}) == 8
+    b["short"]["samples"][-1]["digest"] = "a" * 64
+    pairs = compare_trials(a, b)
+    assert len(pairs) == 12
+    assert sum(p["matches"] for p in pairs) == 115
+    assert all(p["ttft_offline"] == 8.0 and not p["ttft_delta"] for p in pairs)
+    assert all(("tpot_online" not in p) == (p["steps"] == 1) for p in pairs)
+
+
+@pytest.mark.parametrize("fault", ["tpot", "nan", "order", "prompt", "queue", "long", "start"])
+def test_reject_incomplete_timing(fault):
+    from tools.profiling.compare_glm5_timing import ORDER, public_timing, timing_rows
+
+    r = timing_fixture()
+    short = r["short"]["samples"]
+    if fault == "tpot":
+        next(s for s in short if s["steps"] == 1)["tpot"] = [1.0]
+    elif fault == "nan":
+        short[0]["prefill"][0] = float("nan")
+    elif fault == "order":
+        short.reverse()
+    elif fault == "prompt":
+        r["short"]["inputs"]["1"] = []
+    elif fault == "queue":
+        short[0]["queued"][0] = -0.01
+    elif fault == "start":
+        with pytest.raises(ValueError, match="overlapping"):
+            public_timing([dict(cards=list("0123"), source=s, started_ns=1, finished_ns=2) for s in ORDER])
+        return
+    else:
+        r["bench"]["1"]["samples"].pop()
+    with pytest.raises(ValueError):
+        list(timing_rows(r))
