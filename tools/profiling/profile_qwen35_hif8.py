@@ -97,6 +97,8 @@ def collect(llm, case, mode, trace, output):
 def run(args):
     from vllm import LLM
 
+    if args.gmm_trial and args.mode != "online":
+        raise ValueError("The GMM trial requires online HiF8")
     card = os.environ["ASCEND_RT_VISIBLE_DEVICES"]
     if not card.isdecimal() or not 66 * GIB < sum(f.stat().st_size for f in shards(args.model)) < 68 * GIB:
         raise ValueError("Expose one idle A5 and supply the Qwen3.5-35B-A3B BF16 checkpoint")
@@ -128,6 +130,8 @@ def run(args):
                 profiler="torch", torch_profiler_dir=str(trace.resolve()), torch_profiler_with_stack=False
             ),
         )
+        if args.gmm_trial == "split":
+            cfg["worker_cls"] = "tools.profiling.hif8_gmm_worker.SplitScaleWorker"
         guard_device(idle_timeout=600)
         llm = LLM(model=str(root / "source"), **cfg)
         try:
@@ -138,6 +142,11 @@ def run(args):
                 row = collect(llm, case, args.mode, trace, args.output)
                 rows.append(row)
                 print("TRACED", case, row["replays"], row["digest"], flush=True)
+            if args.gmm_trial:
+                from tools.profiling.bench_qwen3_mxfp8 import accuracy
+
+                answers = accuracy(llm)
+                (args.output / "answers.json").write_text(json.dumps(answers, allow_nan=False), encoding="utf-8")
         finally:
             llm.llm_engine.engine_core.shutdown(timeout=30)
         cfg["profiler_config"]["torch_profiler_dir"] = "TRACE"
@@ -151,4 +160,7 @@ if __name__ == "__main__":
     p.add_argument("output", type=Path)
     p.add_argument("--mode", choices=("online", "bf16", "offline"), required=True)
     p.add_argument("--scratch", type=Path, required=True)
+    p.add_argument(
+        "--gmm-trial", choices=("base", "split"), help="Compare experimental expert scales and run 60 generation probes"
+    )
     run(p.parse_args())

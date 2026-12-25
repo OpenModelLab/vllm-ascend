@@ -902,6 +902,42 @@ traces. The checks require nine sampling boundaries and eight graph
 replays with stable signatures. Use the HTTP benchmark above for
 serving performance. Host dispatch and tracing can change the gaps.
 
+#### Test split HiF8 expert scales on an isolated worker
+
+The default GMM multiplies each expert weight scale by the activation
+scale before calling the kernel. The trial keeps the weight scales and
+passes a contiguous vector of activation scales via `per_token_scale`.
+The trial worker replaces only the 40 expert methods of its own model.
+It cannot enable the experiment on an existing server.
+
+Use the same single-card environment and BF16 model as above. Run the
+following commands sequentially in fresh output paths.
+
+```bash
+for run in first second; do
+    python -B -m tools.profiling.bench_hif8_gmm_scales "$model" "$run.json" || exit 1
+done
+for variant in base split; do
+    python -B -m tools.profiling.profile_qwen35_hif8 "$model" "$variant" \
+        --mode online --scratch /dev/shm --gmm-trial "$variant" || exit 1
+done
+python -B -m tools.profiling.compare_hif8_gmm_scales base split \
+    first.json second.json --output gmm-comparison.json
+```
+
+The isolated test uses both projections of layers 0, 13, 26 and 39.
+It changes activations and expert assignments on graph replay, checks
+live rows against eager execution and compares eight rows per layer
+and input with a CPU FP32 product of decoded quantized operands.
+Timing includes scale preparation. A positive `saved_us` means the
+split path was faster. Inspect both launch orders.
+
+The full model test compares outputs for 48 short questions and 12
+open prompts in addition to the fixed batches. Check token differences
+even when short answers match. The two scale evaluation orders can
+round differently. Use a separate model quality evaluation before
+changing serving behavior.
+
 ### Convert Qwen3.5 block FP8 directly to HiF8
 
 The same recipe works with the BF16 Qwen3.5-35B-A3B source. This example
