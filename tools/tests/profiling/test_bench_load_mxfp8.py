@@ -692,3 +692,184 @@ def test_hif8_load_summary_matches_pid_shapes_and_bytes(moe):
     trial["rows"][1]["allocated"] = target - 1
     with pytest.raises(ValueError, match="allocation"):
         audit_conversions(trial, log)
+
+
+def service_trial(moe):
+    import json
+
+    from tools.profiling.bench_load_hif8 import SPEC
+    from tools.profiling.bench_service_hif8 import command, schedule
+    from tools.profiling.compare_load_hif8 import conversion_metrics
+
+    base = warm_trial(moe)
+    expected, metrics = conversion_metrics(moe)
+    rows = []
+    for i, (n, mode, cache) in enumerate(schedule()):
+        it = next(r.copy() for r in base["rows"] if r["round"] == n and r["mode"] == mode)
+        load = it["seconds"]
+        it.update(before=0, allocated=100_000_000_000, peak=110_000_000_000)
+        if cache == "cold":
+            it["resident"] = 0
+        start = 100 * (i + 1)
+        pid = 2 * i + 1
+        phases = dict(
+            load_model=[start + 4, start + 5 + load],
+            profile=[start + 6 + load, start + 9 + load],
+            kv=[start + 10 + load, start + 11 + load],
+            warmup=[start + 12 + load, start + 17 + load],
+            capture=[start + 13 + load, start + 15 + load],
+        )
+        worker = dict(
+            mode=mode,
+            moe=moe,
+            worker_pid=pid + 1,
+            interval=it,
+            phases=phases,
+            captured=[1, 2],
+            graph="FULL_DECODE_ONLY",
+            compiled_s=2,
+            projections=metrics["tensors"],
+        )
+        results = dict(
+            previous_s=19.95 + load, ready_s=20 + load, send_s=21 + load, ttft_s=0.1, request_s=0.3, tokens=it["tokens"]
+        )
+        records = [dict(expected, recipes=[json.dumps(SPEC)])] if mode == "online" else []
+        rows.append(
+            dict(
+                round=n,
+                mode=mode,
+                cache=cache,
+                argv=command("MODEL", "SOCKET", mode, moe),
+                server_pid=pid,
+                worker=worker,
+                start=start,
+                response=results,
+                replay=dict(worker_pid=pid + 1, tokens=1, at=start + 21.2 + load),
+                shutdown=0,
+                summaries=records,
+            )
+        )
+    return dict(
+        smoke=False,
+        moe=moe,
+        card="2",
+        meta=base["meta"],
+        identities={"source": "b" * 64, "offline": "a" * 64},
+        rows=rows,
+    )
+
+
+@pytest.mark.parametrize("moe", [False, True])
+def test_real_service_phases_and_bounds(moe):
+    from copy import deepcopy
+
+    from tools.profiling.compare_service_hif8 import compare, measurements
+
+    data = service_trial(moe)
+    result = compare(data)
+    assert len(result["samples"]) == 36
+    assert len(result["groups"]) == 6
+    assert result["groups"][0]["within_20pct"]
+    assert "within_20pct" not in result["groups"][1]
+    assert result["groups"][1]["median"]["online"] == 32
+    assert result["groups"][2]["median"]["online"] == pytest.approx(33.1)
+    assert result["samples"][0]["warmup_ex_capture_s"] == 3
+    assert result["samples"][0]["capture_s"] == 2
+    assert len(measurements(dict(data, rows=data["rows"][:2]), prefix=True)) == 2
+    for error in (
+        "partial",
+        "smoke",
+        "warm",
+        "cold",
+        "worker",
+        "mode",
+        "order",
+        "args",
+        "time",
+        "kv",
+        "capture",
+        "tokens",
+        "finish",
+        "summary",
+        "replay",
+        "card",
+        "overlap",
+        "pid",
+        "compile",
+        "layout",
+        "allocation",
+        "loader",
+        "identity",
+    ):
+        bad = deepcopy(data)
+        first, warm, online = bad["rows"][:3]
+        if error == "partial":
+            bad["rows"].pop()
+        elif error == "smoke":
+            bad["smoke"] = True
+        elif error == "warm":
+            warm["worker"]["interval"]["resident"] -= 1
+        elif error == "cold":
+            first["worker"]["interval"]["resident"] = 1
+        elif error == "worker":
+            first["worker"]["worker_pid"] = 2 + warm["worker"]["worker_pid"]
+        elif error == "mode":
+            first["worker"]["mode"] = "online"
+        elif error == "order":
+            first["round"] = 4
+        elif error == "args":
+            first["argv"].append("--enforce-eager")
+        elif error == "time":
+            first["response"]["ready_s"] = 1
+        elif error == "kv":
+            del first["worker"]["phases"]["kv"]
+        elif error == "capture":
+            first["worker"]["phases"]["capture"][0] = 1
+        elif error == "tokens":
+            online["response"]["tokens"] = [3] * 8
+        elif error == "finish":
+            first["response"]["request_s"] = 0.01
+        elif error == "summary":
+            online["summaries"][0]["failed"] = 1
+        elif error == "replay":
+            first["replay"]["at"] = first["start"]
+        elif error == "card":
+            bad["card"] = "0,1"
+        elif error == "overlap":
+            warm["start"] = first["start"] + 1
+        elif error == "pid":
+            warm["server_pid"] = first["server_pid"]
+        elif error == "compile":
+            first["worker"]["compiled_s"] = float("nan")
+        elif error == "layout":
+            first["worker"]["projections"] -= 1
+        elif error == "allocation":
+            online["worker"]["interval"]["allocated"] = 2
+        elif error == "loader":
+            online["worker"]["interval"]["loader"] = "DefaultModelLoader"
+        elif error == "identity":
+            first["worker"]["interval"]["identity"] = "c" * 64
+        with pytest.raises(ValueError):
+            compare(bad)
+
+
+def test_stream_start_requires_usage_and_terminal_event():
+    import asyncio
+    import json
+    import time
+
+    from tools.profiling.bench_service_hif8 import completion
+
+    async def lines(values):
+        for line in values:
+            yield line
+
+    tokens = [1, 2, 3, 4, 5, 6, 7, 8]
+    event = dict(choices=[dict(token_ids=tokens, finish_reason="length")])
+    usage = dict(choices=[], usage={"completion_tokens": 8})
+    events = [b"data: " + json.dumps(obj).encode() for obj in (event, usage)] + [b"data: [DONE]"]
+    result = asyncio.run(completion(lines(events), time.perf_counter()))
+    assert result["tokens"] == tokens and result["request_s"] >= result["ttft_s"] > 0
+    for malformed in (events[:-1], events[::2], events[1:], [b"bad"], [b'data: {"error": "failed"}']):
+        with pytest.raises(ValueError):
+            asyncio.run(completion(lines(malformed), time.perf_counter()))

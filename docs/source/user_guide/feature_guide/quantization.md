@@ -727,6 +727,40 @@ Report cold and warm medians separately, with the backing storage and
 the six paired differences. Comparing disk and memory-file trials
 also changes the storage medium.
 
+### Measure Qwen HiF8 HTTP startup and the first streamed token
+
+Use the same single-device setup and writable scratch directory as the
+cold-file test. Leave `VLLM_ENABLE_V1_MULTIPROCESSING` unset for the
+API server. Install the matching vLLM and Ascend plugin, and run from
+the vllm-ascend root with that directory on `PYTHONPATH`. The test uses
+the V2 runner, a private Unix socket per launch and no public TCP port.
+It creates temporary copies of the original and reference weights.
+Use a new output name each time.
+
+```bash
+unset VLLM_ENABLE_V1_MULTIPROCESSING
+export VLLM_USE_V2_MODEL_RUNNER=1 VLLM_WORKER_MULTIPROC_METHOD=spawn
+export PYTHONPATH="$PWD:${PYTHONPATH:-}"
+python -B -m tools.profiling.bench_service_hif8 "$MODEL" http.json --scratch "$SCRATCH"
+python -B -m tools.profiling.compare_service_hif8 http.json
+```
+
+Use Qwen3-8B by default. For Qwen3.5-35B-A3B language-only tests add
+`--moe` to the benchmark command. Use `--smoke` with a separate output
+to check one online launch. The comparison requires all 36 launches.
+It checks the six mode permutations for each file-cache condition,
+the first successful health check, the model listing, an eight-token
+streamed completion, and a decode graph replay during that request.
+Cold and warm refer to weight pages only. The test leaves the host's
+compiler cache intact.
+
+Only the synchronized weight-load interval is subject to the 20%
+criterion. API readiness starts immediately before launching the server.
+First-token time from launch includes the model listing. Request TTFT
+starts immediately before sending the completion. The worker's reported
+compile time can overlap profiling. Capture is part of worker warmup,
+so the report also gives warmup time excluding capture.
+
 ### Convert Qwen3.5 block FP8 directly to HiF8
 
 The same recipe works with the BF16 Qwen3.5-35B-A3B source. This example

@@ -174,10 +174,7 @@ def trial_logs(trial, log):
         yield row, re.split(r"(?m)^TRIAL ", lines, maxsplit=1)[0]
 
 
-def audit_conversions(trial, log):
-    """Cross-check HiF8 load events against independent projection sizes."""
-    validate(trial)
-    moe = trial["rows"][0]["moe"]
+def conversion_metrics(moe):
     # Each fused expert module owns a pair of 3-D weights. Count the
     # pair once for dispatch, but include both tensors in the byte totals.
     weights = shapes(moe)
@@ -205,6 +202,32 @@ def audit_conversions(trial, log):
         source_bytes=source,
         target_bytes=target,
     )
+    return expected, dict(
+        linear=linear,
+        expert_modules=len(experts),
+        tensors=len(weights),
+        source_bytes=source,
+        code_bytes=elements,
+        scale_bytes=4 * channels,
+        offset_bytes=2 * channels,
+        target_bytes=target,
+    )
+
+
+def check_conversion(event, expected, recipe, number):
+    for key, value in expected.items():
+        if key not in event or event[key] != value or type(event[key]) is not type(value):
+            raise ValueError(f"Unexpected {key} in round {number}")
+    if [json.loads(entry) for entry in event["recipes"]] != [recipe]:
+        raise ValueError("Unexpected conversion recipe")
+
+
+def audit_conversions(trial, log):
+    """Cross-check HiF8 load events against independent projection sizes."""
+    validate(trial)
+    moe = trial["rows"][0]["moe"]
+    expected, metrics = conversion_metrics(moe)
+    target = metrics["target_bytes"]
     if log.count("OQ_SUMMARY ") != len(ORDER):
         raise ValueError("Expected one summary per online launch")
     records = []
@@ -218,11 +241,7 @@ def audit_conversions(trial, log):
         if f"(MainProcess pid={row['pid']})" not in prefix:
             raise ValueError("Mismatched summary process")
         event = json.loads(payload)
-        for key, value in expected.items():
-            if key not in event or event[key] != value or type(event[key]) is not type(value):
-                raise ValueError(f"Unexpected {key} in round {row['round']}")
-        if [json.loads(entry) for entry in event["recipes"]] != [row["config"]["quantization_config"]["linear"]]:
-            raise ValueError("Unexpected conversion recipe")
+        check_conversion(event, expected, row["config"]["quantization_config"]["linear"], row["round"])
         if not target <= row["allocated"] <= row["peak"]:
             raise ValueError("Final allocation does not cover the target tensors")
         records.append(
@@ -234,17 +253,7 @@ def audit_conversions(trial, log):
                 peak_bytes=row["peak"],
             )
         )
-    return dict(
-        linear=linear,
-        expert_modules=len(experts),
-        tensors=len(weights),
-        source_bytes=source,
-        code_bytes=elements,
-        scale_bytes=4 * channels,
-        offset_bytes=2 * channels,
-        target_bytes=target,
-        records=records,
-    )
+    return dict(**metrics, records=records)
 
 
 def prefetch_timings(trial, log):

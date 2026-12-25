@@ -126,3 +126,83 @@ class ColdHiF8Worker(WarmHiF8Worker):
         from tools.profiling.bench_load_hif8 import cold_status
 
         return cold_status(model)
+
+
+class ServiceHiF8Worker(WarmHiF8Worker):
+    """Report startup phases without exposing any RPC endpoints to the client."""
+
+    def cache_status(self, model):
+        from tools.profiling.bench_load_hif8 import disk_identity
+        from tools.profiling.bench_load_mxfp8 import residency
+
+        start = perf_counter()
+        identity = disk_identity(model.parent, model)
+        pages = residency(model)
+        return dict(pages, identity=identity, cache_check_s=perf_counter() - start)
+
+    def load_model(self):
+        self._times = {}
+        start = perf_counter()
+        super().load_model()
+        self._times["load_model"] = [start, perf_counter()]
+
+    def _phase(self, name, fn, *args, **kwargs):
+        if name in self._times:
+            raise RuntimeError(f"Repeated startup phase {name}")
+        start = perf_counter()
+        out = fn(*args, **kwargs)
+        torch.npu.synchronize()
+        self._times[name] = [start, perf_counter()]
+        return out
+
+    def determine_available_memory(self):
+        return self._phase("profile", super().determine_available_memory)
+
+    def initialize_from_config(self, kv_cache_config):
+        return self._phase("kv", super().initialize_from_config, kv_cache_config)
+
+    def compile_or_warm_up_model(self):
+        import os
+
+        from tools.profiling.bench_load_mxfp8 import MODES
+        from tools.profiling.compare_load_hif8 import expected_layout
+
+        runner = self.model_runner
+        original = runner.capture_model
+
+        def capture(*args, **kwargs):
+            return self._phase("capture", original, *args, **kwargs)
+
+        with patch.object(runner, "capture_model", capture):
+            compilation = self._phase("warmup", super().compile_or_warm_up_model)
+        manager = runner.cudagraph_manager
+        interval = json.loads(self._interval)
+        layout = interval.pop("layout")
+        moe = "language_model" in next(iter(layout))
+        (mode,) = [m for m in MODES if layout == expected_layout(moe, m)]
+        report = dict(
+            worker_pid=os.getpid(),
+            mode=mode,
+            moe=moe,
+            projections=len(layout),
+            interval=interval,
+            phases=self._times,
+            compiled_s=compilation.language_model,
+            captured=sorted(manager.captured_token_counts()),
+            graph=str(self.vllm_config.compilation_config.cudagraph_mode),
+        )
+        print("OQ_HTTP_WORKER", json.dumps(report, allow_nan=False), flush=True)
+        replay = manager.run_fullgraph
+
+        def first_replay(desc):
+            result = replay(desc)
+            manager.run_fullgraph = replay
+            print(
+                "OQ_HTTP_REPLAY",
+                json.dumps(dict(worker_pid=os.getpid(), tokens=desc.num_tokens, at=perf_counter())),
+                flush=True,
+            )
+            return result
+
+        manager.run_fullgraph = first_replay
+        return compilation
