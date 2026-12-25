@@ -185,3 +185,98 @@ class TestInt8Experts(TestBase):
                     with self.assertRaisesRegex(ValueError, "overlapping"):
                         online._prepare(layer, group, method._zero_padding)
                 reduce.assert_not_called()
+
+    def test_stack_tp_splits_gate_up_and_down_independently(self):
+        for tp in (1, 2, 4):
+            layer, method = fixture(tp=tp)
+            layer.expert_map_manager = SimpleNamespace(expert_map=None)
+            gate = torch.arange(4 * tp * 4 * 8).reshape(4, tp * 4, 8)
+            up = gate + 10000
+            down = gate.transpose(-1, -2).contiguous() + 20000
+            for rank in range(tp):
+                with self.subTest(tp=tp, rank=rank):
+                    layer.moe_config.tp_rank = rank
+                    left = gate.chunk(tp, 1)[rank]
+                    right = up.chunk(tp, 1)[rank]
+                    for key, weight, reference in (
+                        ("w13_weight", torch.cat([gate, up], 1), torch.cat([left, right], 1)),
+                        ("w2_weight", down, down.chunk(tp, 2)[rank]),
+                    ):
+                        result = method.local_expert_stack(layer, key, weight)
+                        self.assertEqual(result.untyped_storage().data_ptr(), weight.untyped_storage().data_ptr())
+                        torch.testing.assert_close(result.reshape(reference.shape), reference)
+                        self.assertIsNone(method.local_expert_stack(layer, key, weight[:-1]))
+            layer.expert_map_manager.expert_map = torch.arange(4)
+            self.assertIsNone(method.local_expert_stack(layer, "w2_weight", down))
+
+    def test_stack_ep_follows_actual_slots_or_defers(self):
+        layer, method = fixture(ep=2)
+        x = torch.arange(4 * 8 * 4).reshape(4, 8, 4)
+        for slots in ([0, 1, -1, -1], [-1, -1, 0, 1], [0, -1, 1, -1], [1, 0, -1, -1], [-1] * 4, [0, 0, 1, -1]):
+            with self.subTest(slots=slots):
+                layer.expert_map_manager = SimpleNamespace(map_global_to_local=slots.__getitem__)
+                result = method.local_expert_stack(layer, "w2_weight", x)
+                if slots in ([0, 1, -1, -1], [-1, -1, 0, 1]):
+                    torch.testing.assert_close(result, x[[slots.index(0), slots.index(1)]])
+                else:
+                    self.assertIsNone(result)
+
+    def test_stack_registration_requires_canonical_loader_and_no_padding(self):
+        for condition in ("standard", "custom", "padded", "renamed", "fused"):
+            with self.subTest(condition=condition):
+                layer, method = fixture(tp=2)
+                cfg = layer.moe_config
+                cfg.is_act_and_mul = True
+                cfg.intermediate_size_per_partition_unpadded = 4
+                if condition != "padded":
+                    cfg.hidden_dim_unpadded = 8
+                layer.expert_map_manager = SimpleNamespace(num_fused_shared_experts=int(condition == "fused"))
+                layer.ckpt_gate_proj_name = "gate" if condition == "renamed" else "gate_proj"
+                layer.ckpt_down_proj_name = "down_proj"
+                layer.ckpt_up_proj_name = "up_proj"
+                layer._load_expert_or_stack = MagicMock()
+                layer.weight_loader = MagicMock()
+                loader = MagicMock() if condition == "custom" else layer.weight_loader
+                with patch("vllm.model_executor.layers.quantization.online.moe_base.initialize_online_processing"):
+                    method.create_weights(layer, 4, 8, 4, torch.bfloat16, weight_loader=loader)
+                expected = layer._load_expert_or_stack if condition == "standard" else loader
+                for p in (layer.w13_weight, layer.w2_weight):
+                    self.assertIs(p.weight_loader, expected)
+
+    def test_tiled_replay_has_no_counting_copy_and_keeps_gate_up_order(self):
+        from vllm_ascend.ops.fused_moe import routed_experts as routed
+
+        layer, method = fixture(tp=2)
+        layer.moe_config.tp_rank = 1
+        layer.expert_map_manager = SimpleNamespace(expert_map=None)
+        weight = torch.arange(4 * 16 * 8).reshape(4, 16, 8).bfloat16()
+        local = method.local_expert_stack(layer, "w13_weight", weight)
+        replay = routed.AscendRoutedExperts._load_expert_or_stack
+        dst = torch.empty(4, 8, 8, dtype=torch.bfloat16)
+        args = (local, "model.experts.w13_weight", "stacked_local", None, True)
+        with patch.object(routed, "_copy_expert_tiles", wraps=routed._copy_expert_tiles) as stage:
+            self.assertTrue(replay(layer, dst.to("meta"), *args))
+            stage.assert_not_called()
+            self.assertTrue(replay(layer, dst, *args))
+            stage.assert_called_once()
+        torch.testing.assert_close(dst, torch.cat([weight[:, 4:8], weight[:, 12:]], 1))
+        with self.assertRaisesRegex(ValueError, "Invalid stacked"):
+            replay(layer, dst[:2], *args)
+
+    def test_ep_staging_bound_and_partial_tile(self):
+        from vllm_ascend.ops.fused_moe import routed_experts as routed
+
+        source = torch.arange(5, dtype=torch.bfloat16).view(5, 1, 1).expand(5, 2048, 2048)
+        dst = torch.empty_like(source, memory_format=torch.contiguous_format)
+        sizes = []
+
+        def copy(out, buf):
+            self.assertTrue(buf.is_contiguous())
+            self.assertNotEqual(buf.untyped_storage().data_ptr(), source.untyped_storage().data_ptr())
+            sizes.append(buf.nbytes)
+            out.copy_(buf)
+
+        with patch.object(routed, "copy_weight_", side_effect=copy):
+            routed._copy_expert_tiles(dst, source)
+        self.assertEqual(sizes, [32 * 1024**2, 8 * 1024**2])
+        self.assertTrue(torch.equal(dst, source))

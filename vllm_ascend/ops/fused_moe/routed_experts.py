@@ -389,6 +389,17 @@ class EplbExpertTensorList(list[torch.Tensor]):
         return NotImplemented
 
 
+def _copy_expert_tiles(dst: torch.Tensor, source: torch.Tensor) -> None:
+    """Stage at most 32 MiB or one expert on CPU for each device copy."""
+    # DMA directly from mapped file pages can be slow even with a warm cache.
+    # Pack strided TP views and also stage contiguous EP views. Neither the
+    # buffered arguments nor the counting pass should hold these temporaries.
+    step = max(1, (32 * 1024**2) // (source[0].numel() * source.element_size()))
+    for start in range(0, source.shape[0], step):
+        rows = slice(start, start + step)
+        copy_weight_(dst[rows], source[rows].clone(memory_format=torch.contiguous_format))
+
+
 class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
     """Ascend-owned routed expert container.
 
@@ -427,16 +438,22 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             draft_model_config.draft_moe_quant_type = self.quant_type
 
     def _load_expert_or_stack(self, param, loaded_weight, weight_name, shard_id, expert_id, return_success=False):
-        if shard_id != "stacked":
+        if shard_id not in ("stacked", "stacked_local"):
             return self.weight_loader(param, loaded_weight, weight_name, shard_id, expert_id, return_success)
         # Called twice by layerwise loading: count on meta, then replay on device.
-        if expert_id is not None or loaded_weight.shape != param.shape or loaded_weight.dtype != param.dtype:
+        dst = param.data
+        if shard_id == "stacked_local" and loaded_weight.ndim == 4 and weight_name.endswith(".w13_weight"):
+            dst = dst.unflatten(1, (2, -1))
+        if expert_id is not None or loaded_weight.shape != dst.shape or loaded_weight.dtype != dst.dtype:
             raise ValueError(f"Invalid stacked expert tensor for {weight_name}")
-        copy_weight_(param.data, loaded_weight)
+        if shard_id == "stacked_local" and not dst.is_meta:
+            _copy_expert_tiles(dst, loaded_weight)
+        else:
+            copy_weight_(dst, loaded_weight)
         return True if return_success else None
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> Iterable[str]:
-        """Submit complete, already-local stacks through the layerwise loader."""
+        """Submit complete local stacks through the layerwise loader when possible."""
         projections = {"gate_up_proj": "w13_weight", "down_proj": "w2_weight"}
         remaining = iter(weights)
         for key, weight in remaining:
@@ -449,23 +466,28 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
                 or getattr(loader, "__wrapped__", None) != self._load_expert_or_stack
                 or getattr(self, "expert_substitution", None) is not None
                 or getattr(self, "_static_logical_to_local_slot", None) is not None
-                or self.expert_map_manager.expert_map is not None
                 or self.shared_expert_online_loader is not None
                 or self.is_fused_checkpoint_transposed
                 or getattr(param, "is_transposed", False)
                 or weight.device.type != "cpu"
                 or not weight.is_contiguous()
-                or weight.shape != param.shape
                 or weight.dtype != param.dtype
             ):
                 # Preserve the first unmatched item and build upstream's mapping only once.
                 yield from super().load_weights(chain(((key, weight),), remaining))
                 return
+            select = getattr(self.quant_method, "local_expert_stack", None)
+            local = select(self, name, weight) if select is not None else weight
+            if local is None or (
+                select is None and (self.expert_map_manager.expert_map is not None or local.shape != param.shape)
+            ):
+                yield from super().load_weights(chain(((key, weight),), remaining))
+                return
             if loader(
                 param=param,
-                loaded_weight=weight,
+                loaded_weight=local,
                 weight_name=f"{self.layer_name}.{name}",
-                shard_id="stacked",
+                shard_id="stacked_local" if select is not None else "stacked",
                 expert_id=None,
                 return_success=True,
             ):

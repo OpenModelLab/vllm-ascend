@@ -139,6 +139,35 @@ class AscendOnlineInt8MoEMethod(AscendFusedMoEMethod, OnlineMoEMethodBase):
         super().__init__(AscendW8A8DynamicFusedMoEMethod(), moe)
         self.row_counts = {}
 
+    def local_expert_stack(self, layer, name, weight):
+        """Take the rank-local slice of a canonical CPU stack before layerwise buffering."""
+        cfg = self.moe
+        e, h = cfg.num_experts, cfg.hidden_dim
+        local = cfg.intermediate_size_per_partition
+        width = local * cfg.tp_size
+        shape = (e, 2 * width, h) if name == "w13_weight" else (e, h, width)
+        if weight.shape != shape:
+            return None
+        if layer.use_ep:
+            # Follow the manager used by weight_loader, including an uneven last rank.
+            # Interleaved or permuted placements still use upstream's per-expert path.
+            slots = [layer.expert_map_manager.map_global_to_local(i) for i in range(e)]
+            if 0 not in slots:
+                return None
+            start = slots.index(0)
+            count = cfg.num_local_experts
+            if slots != [-1] * start + list(range(count)) + [-1] * (e - start - count):
+                return None
+            return weight.narrow(0, start, count)
+        if layer.expert_map_manager.expert_map is not None:
+            return None
+        # TP splits both halves of W13 independently and splits W2 along K.
+        # Keep views until replay, including the distinct gate/up dimension.
+        start = cfg.tp_rank * local
+        if name == "w13_weight":
+            return weight.view(e, 2, width, h).narrow(2, start, local)
+        return weight.narrow(2, start, local)
+
     def create_weights(
         self, layer, num_experts, hidden_size, intermediate_size_per_partition, params_dtype, **extra_weight_attrs
     ):
@@ -146,6 +175,17 @@ class AscendOnlineInt8MoEMethod(AscendFusedMoEMethod, OnlineMoEMethodBase):
             raise ValueError("Ascend online INT8 MoE requires a BF16 or FP16 checkpoint")
         validate_expert_layout(self, layer, num_experts, hidden_size, intermediate_size_per_partition)
         self.source_dtype = params_dtype
+        if (
+            hasattr(layer, "_load_expert_or_stack")
+            and extra_weight_attrs.get("weight_loader") == layer.weight_loader
+            and self.moe.is_act_and_mul
+            and not layer.expert_map_manager.num_fused_shared_experts
+            and (layer.ckpt_gate_proj_name, layer.ckpt_up_proj_name, layer.ckpt_down_proj_name)
+            == ("gate_proj", "up_proj", "down_proj")
+            and hidden_size == self.moe.hidden_dim_unpadded
+            and intermediate_size_per_partition == self.moe.intermediate_size_per_partition_unpadded
+        ):
+            extra_weight_attrs["weight_loader"] = layer._load_expert_or_stack
         OnlineMoEMethodBase.create_weights(
             self, layer, num_experts, hidden_size, intermediate_size_per_partition, params_dtype, **extra_weight_attrs
         )

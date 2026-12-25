@@ -341,3 +341,26 @@ def test_resident_scales_must_match_each_projection():
     second["derived"] += 4
     with pytest.raises(ValueError, match="resident storage"):
         compare_storage(data, log)
+
+
+@pytest.mark.parametrize("world,ep", [(2, False), (2, True), (4, False), (4, True)])
+def test_rank_local_stack_requires_local_shape_and_no_expert_index(world, ep):
+    shapes = expected_shapes("moe", world, ep)
+    layer = "language_model.model.layers.0.mlp.experts"
+    for suffix in ("w13_weight", "w2_weight"):
+        key = layer + "." + suffix
+        shape = shapes[key]
+        record = unit(layer, shape, 0, 1)
+        record["shards"][0][0] = "stacked_local"
+        record["expert_ids"] = [None]
+        load = dict(world=world, units={key: record}, trace_length=3, after={"peak_allocated": 2**31})
+        experts = {layer + ".routed_experts": list(range(shape[0]))}
+        assert check_lifetimes(load, {key: shape}, experts)["passed"]
+        for bad in ([0], [], [None, None]):
+            record["expert_ids"] = bad
+            with pytest.raises(ValueError, match="rank-local"):
+                check_lifetimes(load, {key: shape}, experts)
+        record["expert_ids"] = [None]
+        record["shards"][0][3] *= world
+        with pytest.raises(ValueError, match="rank-local"):
+            check_lifetimes(load, {key: shape}, experts)

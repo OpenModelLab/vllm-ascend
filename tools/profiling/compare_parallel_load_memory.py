@@ -49,6 +49,14 @@ def expected_shapes(kind, world, ep):
 def check_qwen_fragments(key, shape, layer, unit, experts, world):
     shards = unit["shards"]
     if len(shape) == 3:
+        if len(shards) == 1 and shards[0][0] == "stacked_local":
+            if (
+                unit.get("expert_ids") != [None]
+                or shards[0][3] != math.prod(shape)
+                or len(experts[layer + ".routed_experts"]) != shape[0]
+            ):
+                raise ValueError(f"Invalid rank-local expert stack at {key}")
+            return
         # The stacked Gate/Up checkpoint comes before Down. Materialization
         # starts as soon as the last locally owned Down expert arrives.
         ids = experts[layer + ".routed_experts"]
