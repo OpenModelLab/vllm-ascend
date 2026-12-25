@@ -16,6 +16,7 @@
 #
 from collections.abc import Iterable
 from functools import lru_cache
+from itertools import chain
 from typing import cast
 
 import torch
@@ -27,7 +28,7 @@ from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe import FusedMoERouter, RoutedExperts
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
 from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import UnquantizedFusedMoEMethod
-from vllm.model_executor.utils import replace_parameter
+from vllm.model_executor.utils import copy_weight_, replace_parameter
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import (
@@ -424,6 +425,51 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         elif runner_type == "draft" and get_mrv2_draft_routing_config() is None:
             draft_model_config = vllm_config.speculative_config.draft_model_config
             draft_model_config.draft_moe_quant_type = self.quant_type
+
+    def _load_expert_or_stack(self, param, loaded_weight, weight_name, shard_id, expert_id, return_success=False):
+        if shard_id != "stacked":
+            return self.weight_loader(param, loaded_weight, weight_name, shard_id, expert_id, return_success)
+        # Called twice by layerwise loading: count on meta, then replay on device.
+        if expert_id is not None or loaded_weight.shape != param.shape or loaded_weight.dtype != param.dtype:
+            raise ValueError(f"Invalid stacked expert tensor for {weight_name}")
+        copy_weight_(param.data, loaded_weight)
+        return True if return_success else None
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> Iterable[str]:
+        """Submit complete, already-local stacks through the layerwise loader."""
+        projections = {"gate_up_proj": "w13_weight", "down_proj": "w2_weight"}
+        remaining = iter(weights)
+        for key, weight in remaining:
+            name = projections.get(key)
+            param = getattr(self, name, None) if name else None
+            loader = getattr(param, "weight_loader", None)
+            if (
+                param is None
+                or not param.is_meta
+                or getattr(loader, "__wrapped__", None) != self._load_expert_or_stack
+                or getattr(self, "expert_substitution", None) is not None
+                or getattr(self, "_static_logical_to_local_slot", None) is not None
+                or self.expert_map_manager.expert_map is not None
+                or self.shared_expert_online_loader is not None
+                or self.is_fused_checkpoint_transposed
+                or getattr(param, "is_transposed", False)
+                or weight.device.type != "cpu"
+                or not weight.is_contiguous()
+                or weight.shape != param.shape
+                or weight.dtype != param.dtype
+            ):
+                # Preserve the first unmatched item and build upstream's mapping only once.
+                yield from super().load_weights(chain(((key, weight),), remaining))
+                return
+            if loader(
+                param=param,
+                loaded_weight=weight,
+                weight_name=f"{self.layer_name}.{name}",
+                shard_id="stacked",
+                expert_id=None,
+                return_success=True,
+            ):
+                yield name
 
     def get_expert_weights(self) -> Iterable[torch.Tensor | EplbExpertTensorList]:
         try:

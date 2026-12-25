@@ -5,9 +5,11 @@ from unittest.mock import patch
 import torch
 from vllm.config.quantization import QuantizationConfigArgs
 from vllm.model_executor.layers.fused_moe import RoutedExperts
+from vllm.model_executor.model_loader.reload import layerwise
 
 from tests.ut.base import TestBase
 from tests.ut.quantization.configs.test_online_int8_moe import DYNAMIC, fixture, load
+from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
 from vllm_ascend.quantization.configs.online_config import AscendOnlineQuantizationConfig
 from vllm_ascend.quantization.methods.online import hif8_linear, hif8_moe
 from vllm_ascend.quantization.methods.registry import get_scheme_class
@@ -31,6 +33,86 @@ def make_method(layer, fused=0, combine=0):
     ):
         config.return_value.model_config.dtype = torch.bfloat16
         return hif8_moe.AscendOnlineHiF8MoEMethod(moe=layer.moe_config)
+
+
+def stacked_layer(tp=1, ep=1):
+    source, _ = fixture(tp=tp, ep=ep)
+    layer = AscendRoutedExperts.__new__(AscendRoutedExperts)
+    torch.nn.Module.__init__(layer)
+    layer.layer_name = source.layer_name
+    layer.moe_config = cfg = source.moe_config
+    cfg.moe_parallel_config = SimpleNamespace(use_ep=ep > 1, tp_size=tp)
+    cfg.tp_shard_with_padding = False
+    cfg.is_act_and_mul = True
+    cfg.hidden_dim_unpadded = 8
+    cfg.intermediate_size_per_partition_unpadded = 4
+    layer.expert_map_manager = SimpleNamespace(
+        expert_map=source.expert_map, num_fused_shared_experts=0, map_global_to_local=lambda idx: idx
+    )
+    layer.is_fused_checkpoint_transposed = False
+    layer.shared_expert_online_loader = None
+    layer.ckpt_gate_proj_name = "gate_proj"
+    layer.ckpt_up_proj_name = "up_proj"
+    layer.ckpt_down_proj_name = "down_proj"
+    layer.quant_config = None
+    layer.quant_method = make_method(layer)
+    layer.quant_method.create_weights(
+        layer, cfg.num_local_experts, 8, 4, torch.bfloat16, weight_loader=layer.weight_loader
+    )
+    return layer
+
+
+class TestStackedHiF8Loading(TestBase):
+    def test_layerwise_replay_matches_individual_experts(self):
+        gate = torch.arange(256, dtype=torch.bfloat16).view(4, 8, 8)
+        down = -torch.arange(128, dtype=torch.bfloat16).view(4, 8, 4)
+        for reverse in (False, True):
+            with self.subTest(reverse=reverse):
+                layer = stacked_layer()
+                items = [("gate_up_proj", gate), ("down_proj", down)]
+                if reverse:
+                    items.reverse()
+                with patch.object(layerwise, "_process_loaded_layer") as finish:
+                    loaded = iter(layer.load_weights(iter(items)))
+                    names = [next(loaded)]
+                    self.assertTrue(layer.w13_weight.is_meta and layer.w2_weight.is_meta)
+                    self.assertEqual(layerwise.get_layerwise_info(layer).load_numel, items[0][1].numel())
+                    names.extend(loaded)
+                    self.assertEqual(sorted(names), ["w13_weight", "w2_weight"])
+                    self.assertEqual(finish.call_count, 1)
+                reference = stacked_layer()
+                with patch.object(layerwise, "_process_loaded_layer"):
+                    legacy = list(RoutedExperts.load_weights(reference, items))
+                self.assertEqual(len(legacy), 12)
+                for name, expected in (("w13_weight", gate), ("w2_weight", down)):
+                    self.assertTrue(torch.equal(getattr(reference, name), expected))
+                    self.assertTrue(torch.equal(getattr(layer, name), expected))
+
+    def test_unsupported_stack_preserves_upstream_stream(self):
+        gate = torch.zeros(4, 8, 8, dtype=torch.bfloat16)
+        for tag, key, value in [
+            ("tp", "gate_up_proj", gate),
+            ("ep", "gate_up_proj", gate),
+            ("transpose", "gate_up_proj", gate),
+            ("substitution", "gate_up_proj", gate),
+            ("placement", "gate_up_proj", gate),
+            ("strided", "gate_up_proj", gate.transpose(1, 2)),
+            ("dtype", "gate_up_proj", gate.half()),
+            ("shape", "gate_up_proj", gate[:2]),
+            ("named", "0.gate_proj.weight", gate[0, :4]),
+        ]:
+            with self.subTest(tag=tag):
+                layer = stacked_layer(tp=2 if tag == "tp" else 1, ep=2 if tag == "ep" else 1)
+                if tag == "transpose":
+                    layer.is_fused_checkpoint_transposed = True
+                if tag == "substitution":
+                    layer.expert_substitution = object()
+                if tag == "placement":
+                    layer._static_logical_to_local_slot = {0: 1, 1: 0}
+                items = [(key, value), ("down_proj", gate[:, :, :4])]
+                with patch.object(RoutedExperts, "load_weights", side_effect=lambda weights: list(weights)):
+                    self.assertEqual(list(layer.load_weights(iter(items))), items)
+                self.assertEqual(layerwise.get_layerwise_info(layer).load_numel, 0)
 
 
 class TestHiF8Experts(TestBase):

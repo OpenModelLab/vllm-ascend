@@ -9,6 +9,7 @@ import torch
 from safetensors.torch import save_file
 
 from tests.ut.base import TestBase
+from vllm_ascend.model_loader.online_loader import AscendOnlineLoader
 from vllm_ascend.model_loader.online_source import ordered_weights, qwen3_shapes
 
 
@@ -167,8 +168,6 @@ class TestOnlineLoader(TestBase):
     def test_registered_loader_and_modes(self):
         from vllm.config.load import LoadConfig
         from vllm.model_executor.model_loader import get_model_loader
-
-        from vllm_ascend.model_loader.online_loader import AscendOnlineLoader
 
         loader = get_model_loader(LoadConfig(load_format="ascend_online"))
         self.assertIsInstance(loader, AscendOnlineLoader)

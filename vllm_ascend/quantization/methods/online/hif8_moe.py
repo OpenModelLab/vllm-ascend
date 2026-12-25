@@ -56,6 +56,21 @@ class AscendOnlineHiF8MoEMethod(AscendFusedMoEMethod, OnlineMoEMethodBase):
             raise ValueError("OQ_CAPABILITY: block FP8 experts require unpadded dimensions and separate shared experts")
         validate_expert_layout(self, layer, num_experts, hidden_size, intermediate_size_per_partition)
         self.source_dtype = params_dtype
+        # Only the standard gated layout has checkpoint order identical to
+        # the local w13/w2 parameters. Leave custom loaders and FP8 sources alone.
+        if (
+            self.requantization_source is None
+            and self.moe.tp_size == self.moe.ep_size == 1
+            and hasattr(layer, "_load_expert_or_stack")
+            and extra_weight_attrs.get("weight_loader") == layer.weight_loader
+            and self.moe.is_act_and_mul
+            and not layer.expert_map_manager.num_fused_shared_experts
+            and (layer.ckpt_gate_proj_name, layer.ckpt_up_proj_name, layer.ckpt_down_proj_name)
+            == ("gate_proj", "up_proj", "down_proj")
+            and hidden_size == self.moe.hidden_dim_unpadded
+            and intermediate_size_per_partition == self.moe.intermediate_size_per_partition_unpadded
+        ):
+            extra_weight_attrs["weight_loader"] = layer._load_expert_or_stack
         OnlineMoEMethodBase.create_weights(
             self, layer, num_experts, hidden_size, intermediate_size_per_partition, params_dtype, **extra_weight_attrs
         )
