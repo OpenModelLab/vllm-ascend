@@ -49,9 +49,20 @@ def check_meta(meta, moe):
     return totals
 
 
-def compare(trial):
+def validate(trial, *, prefix=False):
+    # The original sealed-file records predate the explicit cache field.
+    cache = trial.get("cache", "warm")
+    if cache not in ("warm", "cold"):
+        raise ValueError("Unknown cache condition")
+    cold = cache == "cold"
+    prefetch = trial.get("prefetch", False)
+    if type(prefetch) is not bool or (prefetch and not cold):
+        raise ValueError("Invalid prefetch condition")
     rows = trial["rows"]
-    if [(r["round"], r["mode"]) for r in rows] != [(i, m) for i, order in enumerate(ORDER, 1) for m in order]:
+    schedule = [(i, m) for i, order in enumerate(ORDER, 1) for m in order]
+    if prefix and not 0 < len(rows) < len(schedule):
+        raise ValueError("Expected an incomplete nonempty journal")
+    if [(r["round"], r["mode"]) for r in rows] != (schedule[: len(rows)] if prefix else schedule):
         raise ValueError("Unexpected startup order")
     moe = rows[0]["moe"]
     if type(moe) is not bool or len({r["card"] for r in rows}) != 1 or len({r["pid"] for r in rows}) != len(rows):
@@ -61,12 +72,27 @@ def compare(trial):
     # a different page size from the A5 server.
     page_sizes = {4096, 16384, 65536}
     identities = {}
-    for row in rows:
+    segments = trial.get("stages", [])
+    starts = [seg["start"] for seg in segments]
+    if segments and (not cold or starts != sorted(set(starts)) or starts[0] != 0 or starts[-1] >= len(rows)):
+        raise ValueError("Invalid cold stage boundaries")
+    for seg in segments:
+        if (
+            set(seg["identities"]) != {"offline", "source"}
+            or seg["identities"]["source"] == seg["identities"]["offline"]
+        ):
+            raise ValueError("Invalid staged file identities")
+    for index, row in enumerate(rows):
         mode = row["mode"]
         key = "offline" if mode == "offline" else "source"
+        if index in starts:
+            identities = {}
+            recorded = segments[starts.index(index)]["identities"]
+        if segments and recorded[key] != row["identity"]:
+            raise ValueError("Unexpected checkpoint for this stage")
         files = trial["meta"][key]["files"]
         page_sizes = {p for p in page_sizes if sum((size + p - 1) // p for size, _ in files.values()) == row["pages"]}
-        if row["moe"] != moe or row["config"] != config(mode, moe):
+        if row["moe"] != moe or row["config"] != config(mode, moe, cold=cold, prefetch=prefetch):
             raise ValueError("Inconsistent launch settings")
         if row["loader"] != ("AscendOnlineLoader" if mode == "online" else "DefaultModelLoader"):
             raise ValueError("Unexpected loader")
@@ -75,7 +101,8 @@ def compare(trial):
         if (
             not page_sizes
             or row["checkpoint_bytes"] != totals[key]
-            or not row["resident"] == row["pages"] > 0
+            or not 0 <= row["resident"] <= row["pages"]
+            or (row["resident"] * 100 > row["pages"] if cold else row["resident"] != row["pages"])
             or not re.fullmatch("[0-9a-f]{64}", row["identity"])
             or identities.setdefault(key, (row["identity"], row["pages"])) != (row["identity"], row["pages"])
         ):
@@ -89,10 +116,15 @@ def compare(trial):
             and all(type(t) is int and t >= 0 for t in row["tokens"])
         ):
             raise ValueError("Missing or invalid measurement")
-    if identities["offline"][0] == identities["source"][0]:
+    if len(identities) == 2 and identities["offline"][0] == identities["source"][0]:
         raise ValueError("Unexpected file alias")
-    if len({tuple(r["tokens"]) for r in rows if r["mode"] != "bf16"}) != 1:
+    if len({tuple(r["tokens"]) for r in rows if r["mode"] != "bf16"}) > 1:
         raise ValueError("HiF8 generation mismatch")
+
+
+def compare(trial):
+    validate(trial)
+    rows = trial["rows"]
     times = {m: [r["seconds"] for r in rows if r["mode"] == m] for m in MODES}
     mid = {k: median(v) for k, v in times.items()}
     pairs = [t / b - 1 for t, b in zip(times["online"], times["bf16"], strict=True)]
@@ -105,8 +137,50 @@ def compare(trial):
     )
 
 
+def prefetch_timings(trial, log):
+    """Check the actual background reads for each launch, including short shard lists."""
+    if not trial.get("prefetch") or "Failed to prefetch" in log:
+        raise ValueError("Expected a successful prefetch suite")
+    # The runner prints START before launching each child, and TRIAL only
+    # after the child exits. That includes work finishing after load_weights.
+    groups = re.split(r"(?m)^START (\d+) (bf16|online|offline)\s*$", log)[1:]
+    if len(groups) != 3 * len(trial["rows"]):
+        raise ValueError("Missing prefetch trial log")
+    elapsed = []
+    for i, row in enumerate(trial["rows"]):
+        number, mode, lines = groups[3 * i : 3 * i + 3]
+        end = re.findall(r"(?m)^TRIAL (\d+) (\w+) ([\d.]+) (\d+)\s*$", lines)
+        if (int(number), mode) != (row["round"], row["mode"]) or end != [
+            (number, mode, str(row["seconds"]), str(row["peak"]))
+        ]:
+            raise ValueError("Mismatched prefetch trial log")
+        starts = re.findall(r"into page cache started .*num_threads=(\d+), block_size=(\d+) bytes", lines)
+        finishes = re.findall(r"into page cache finished in ([\d.]+)s", lines)
+        files = trial["meta"]["offline" if mode == "offline" else "source"]["files"]
+        completed = re.findall(r"Prefetching checkpoint files: \d+% \((\d+)/(\d+)\)", lines)
+        # vLLM logs at most one milestone per shard, even for fewer than ten files.
+        n = len(files)
+        expected = [(str(max(i, math.ceil(i * n / 10))), str(n)) for i in range(1, min(10, n) + 1)]
+        if (
+            starts != [("2", "16777216")]
+            or len(finishes) != 1
+            or not 0 < float(finishes[0]) < math.inf
+            or completed != expected
+        ):
+            raise ValueError("Incomplete or incorrect background prefetch")
+        elapsed.append(float(finishes[0]))
+    return elapsed
+
+
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("record", type=Path)
+    cli.add_argument("--prefetch-log", type=Path, help="Complete benchmark stdout and stderr for prefetch runs")
     args = cli.parse_args()
-    print(json.dumps(compare(json.loads(args.record.read_bytes())), indent=2, allow_nan=False))
+    trial = json.loads(args.record.read_bytes())
+    result = compare(trial)
+    if bool(args.prefetch_log) != bool(trial.get("prefetch")):
+        cli.error("Supply --prefetch-log only and always for prefetch suites")
+    if args.prefetch_log:
+        result["prefetch_seconds"] = prefetch_timings(trial, args.prefetch_log.read_text())
+    print(json.dumps(result, indent=2, allow_nan=False))

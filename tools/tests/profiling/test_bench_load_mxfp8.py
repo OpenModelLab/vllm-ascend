@@ -378,3 +378,164 @@ def test_reject_inconsistent_hif8_page_totals():
         row["pages"] = row["resident"] = 1
     with pytest.raises(ValueError, match="file pages"):
         compare(trial)
+
+
+@pytest.mark.parametrize("moe", [False, True])
+def test_cold_hif8_reject_mixed_cache(moe):
+    from tools.profiling.bench_load_hif8 import config
+    from tools.profiling.compare_load_hif8 import compare
+
+    data = warm_trial(moe)
+    data["cache"] = "cold"
+    with pytest.raises(ValueError, match="launch settings"):
+        compare(data)
+    for r in data["rows"]:
+        r["config"] = config(r["mode"], moe, cold=True)
+        r["resident"] = 0
+    assert compare(data)["within_20pct"]
+    for value in (-1, 1):
+        data["rows"][0]["resident"] = value
+        with pytest.raises(ValueError, match="file pages"):
+            compare(data)
+    data["cache"] = "unknown"
+    with pytest.raises(ValueError, match="Unknown cache"):
+        compare(data)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux file-page advice")
+def test_hif8_cold_stage_only_evict_private_files(tmp_path, monkeypatch):
+    import os
+    from contextlib import ExitStack
+
+    from tools.profiling import bench_load_hif8 as bench
+
+    src = tmp_path / "shared"
+    src.mkdir()
+    (src / "config.json").write_text("{}")
+    (src / bench.INDEX).write_text(json.dumps({"weight_map": {"w": "w.safetensors"}}))
+    original = src / "w.safetensors"
+    original.write_bytes(b"a" * 4096)
+    root = tmp_path / "private"
+    root.mkdir()
+    dst = root / "source"
+    calls = []
+
+    def record(fd, start, size, advice):
+        calls.append((os.fstat(fd).st_ino, start, size, advice))
+
+    monkeypatch.setattr(os, "posix_fadvise", record)
+    with ExitStack() as stack:
+        bench.stage(src, dst, stack, disk=True)
+        copy = dst / original.name
+        assert copy.read_bytes() == original.read_bytes() and not copy.samefile(original)
+        fingerprint = bench.disk_identity(root, dst, evict=True)
+        assert calls == [(copy.stat().st_ino, 0, 0, os.POSIX_FADV_DONTNEED)]
+        monkeypatch.setattr(bench, "residency", lambda path: dict(pages=100, resident=1))
+        assert bench.cold_status(dst)["identity"] == fingerprint
+        monkeypatch.setattr(bench, "residency", lambda path: dict(pages=100, resident=2))
+        with pytest.raises(ValueError, match="at most 1%"):
+            bench.cold_status(dst)
+        for other in (src, tmp_path):
+            with pytest.raises(ValueError, match="private checkpoint"):
+                bench.disk_identity(root, other, evict=True)
+        copy.chmod(0o600)
+        with pytest.raises(ValueError, match="read-only"):
+            bench.disk_identity(root, dst, evict=True)
+        copy.unlink()
+        copy.hardlink_to(original)
+        original.chmod(0o400)
+        with pytest.raises(ValueError, match="read-only"):
+            bench.disk_identity(root, dst, evict=True)
+        copy.unlink()
+        copy.symlink_to(original)
+        with pytest.raises(ValueError, match="regular checkpoint"):
+            bench.disk_identity(root, dst, evict=True)
+        assert len(calls) == 1
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_cold_resume_checks_manifest_prefix_and_device(tmp_path, legacy):
+    from tools.profiling.bench_load_hif8 import config, resume_cold
+    from tools.profiling.compare_load_hif8 import compare
+
+    data = warm_trial(False)
+    data["cache"] = "cold"
+    for row in data["rows"]:
+        row["config"] = config(row["mode"], False, cold=True)
+        row["resident"] = 0
+    boundary = 5
+    identities = {"source": "b" * 64, "offline": "a" * 64}
+    stages = [dict(start=0, identities=identities)]
+    path = tmp_path / "interrupted.jsonl"
+
+    def write(rows):
+        header = data["meta"] if legacy else dict(meta=data["meta"], stages=stages)
+        path.write_text("\n".join(map(json.dumps, [header, *rows])) + "\n")
+
+    prefix = data["rows"][:boundary]
+    write(prefix)
+    for card, moe in (("2", False), ("1", True)):
+        with pytest.raises(ValueError, match="device"):
+            resume_cold(path, data["meta"], moe, card)
+    with pytest.raises(ValueError, match="files changed"):
+        resume_cold(path, {}, False, "1")
+    rows, restored = resume_cold(path, data["meta"], False, "1")
+    assert restored == stages and rows == prefix
+    write(prefix[1:])
+    with pytest.raises(ValueError, match="order"):
+        resume_cold(path, data["meta"], False, "1")
+    write(data["rows"])
+    with pytest.raises(ValueError, match="incomplete"):
+        resume_cold(path, data["meta"], False, "1")
+    new = {"source": "c" * 64, "offline": "d" * 64}
+    for row in data["rows"][boundary:]:
+        row["identity"] = new["offline" if row["mode"] == "offline" else "source"]
+    with pytest.raises(ValueError, match="file pages"):
+        compare(data)
+    data["stages"] = [*restored, dict(start=boundary, identities=new)]
+    assert compare(data)["within_20pct"]
+    data["stages"][-1]["start"] = boundary + 1
+    with pytest.raises(ValueError, match="checkpoint for this stage"):
+        compare(data)
+
+
+@pytest.mark.parametrize("moe", [False, True])
+def test_verify_cold_prefetch_logs(moe):
+    import math
+
+    from tools.profiling.bench_load_hif8 import config
+    from tools.profiling.compare_load_hif8 import compare, prefetch_timings
+
+    trial = warm_trial(moe)
+    trial.update(cache="cold", prefetch=True)
+    lines = []
+    for r in trial["rows"]:
+        mode = r["mode"]
+        r.update(config=config(mode, moe, cold=True, prefetch=True), resident=0)
+        n = len(trial["meta"]["offline" if mode == "offline" else "source"]["files"])
+        lines.append(f"START {r['round']} {mode}")
+        lines.append("Prefetching checkpoint files into page cache started (num_threads=2, block_size=16777216 bytes)")
+        threshold = 10
+        for i in range(1, n + 1):
+            if math.floor(i * 100 / n) >= threshold:
+                lines.append(f"Prefetching checkpoint files: {threshold}% ({i}/{n})")
+                threshold += 10
+        lines.append("Prefetching checkpoint files into page cache finished in 4.50s")
+        lines.append(f"TRIAL {r['round']} {mode} {r['seconds']} {r['peak']}")
+    log = "\n".join(lines)
+    assert compare(trial)["within_20pct"]
+    assert prefetch_timings(trial, log) == [4.5] * 18
+    for error in (
+        "START 1 bf16",
+        "num_threads=2",
+        "finished in",
+        "Prefetching checkpoint files: 10%",
+        "TRIAL 1 online",
+    ):
+        with pytest.raises(ValueError):
+            prefetch_timings(trial, log.replace(error, "oops", 1))
+    with pytest.raises(ValueError):
+        prefetch_timings(trial, log + "\nFailed to prefetch")
+    trial["rows"][2]["config"]["safetensors_load_strategy"] = "lazy"
+    with pytest.raises(ValueError, match="launch settings"):
+        compare(trial)

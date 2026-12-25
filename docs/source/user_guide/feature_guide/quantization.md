@@ -650,6 +650,56 @@ Inspect the six paired differences for variability. These measurements
 cover warm file pages only. Export, staging and KV cache setup are
 outside the timed interval.
 
+#### Check Qwen cold file-page startup on private disk copies
+
+For cold trials, set `SCRATCH` to a writable directory outside the
+checkpoint. Allow twice the original weight size plus 18 GiB of free
+space on that filesystem. Keep the same single-device settings as
+above. For Qwen3.5-35B-A3B, add `--moe` to the benchmark command.
+
+```bash
+python -B -m tools.profiling.bench_load_hif8 "$MODEL" cold.json --cold-scratch "$SCRATCH"
+python -B -m tools.profiling.compare_load_hif8 cold.json
+```
+
+This mode prepares private BF16 and offline HiF8 files in one temporary
+directory. It flushes the copies and makes them read-only. Before each
+launch it requests eviction of the selected copies with
+`POSIX_FADV_DONTNEED`. The worker checks file identity and measures
+residency immediately before timing. A trial with over 1% of checkpoint
+pages resident fails. The tool never requests eviction on the original
+weights or drops system-wide caches.
+
+The suite waits up to 600 seconds for the chosen device before each
+launch. Set `--idle-timeout` to adjust that interval. After an
+interruption use a new output name and add `--resume cold.jsonl`.
+Use the same device and checkpoint. Resume requires an incomplete,
+ordered journal and matching hashes for the restored files and
+metadata. The result records where the new private copies begin.
+
+To test host prefetch, repeat the entire cold suite with a new output
+name. Capture the log for verification. The two background threads read
+16 MiB blocks for all three modes. The time spent prefetching overlaps
+loading and must not be added to the synchronized load duration.
+
+```bash
+python -B -m tools.profiling.bench_load_hif8 "$MODEL" prefetched.json \
+    --cold-scratch "$SCRATCH" --prefetch > prefetched.log 2>&1
+python -B -m tools.profiling.compare_load_hif8 prefetched.json \
+    --prefetch-log prefetched.log
+```
+
+For a resumed run, concatenate the complete `START` through `TRIAL`
+sections for successful launches in the original schedule order.
+The verifier checks the thread and block settings, progress counts,
+completion and the correspondence between the log and recorded trials.
+
+On network storage the check covers the Linux client file-page cache.
+Server caches, read-ahead and competing I/O can affect the result.
+Report cold and warm medians separately, with the backing storage and
+the six paired differences. Comparing disk and memory-file trials
+also changes the storage medium.
+
 ### Convert Qwen3.5 block FP8 directly to HiF8
 
 The same recipe works with the BF16 Qwen3.5-35B-A3B source. This example

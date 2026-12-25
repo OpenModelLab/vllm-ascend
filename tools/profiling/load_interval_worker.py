@@ -119,3 +119,10 @@ class WarmHiF8Worker(LoadIntervalWorker):
         from tools.profiling.bench_load_hif8 import inspect_layout
 
         report["layout"] = inspect_layout(model)
+
+
+class ColdHiF8Worker(WarmHiF8Worker):
+    def cache_status(self, model):
+        from tools.profiling.bench_load_hif8 import cold_status
+
+        return cold_status(model)
