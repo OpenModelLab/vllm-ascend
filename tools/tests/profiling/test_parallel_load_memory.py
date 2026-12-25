@@ -9,9 +9,11 @@ import pytest
 
 from tools.profiling.compare_parallel_load_memory import (
     check_lifetimes,
+    check_scale_summary,
     compare,
     cross_check,
     expected_shapes,
+    int8_derived_scales,
     int8_storage,
     mxfp8_storage,
 )
@@ -232,6 +234,15 @@ def test_independent_summary_cross_check():
     text = log(1) + "\n" + log(0)
     cross_check(rows, text, text)
     assert rows[1]["target_bytes"] == 3581411328
+    assert "derived_scale_bytes" not in rows[1]
+    updated = text.replace(
+        '"target_bytes":', '"derived_scale_bytes": 0, "total_target_bytes": 3581411328, "target_bytes":'
+    )
+    with pytest.raises(ValueError, match="Mixed"):
+        cross_check(rows, text, updated)
+    cross_check(rows, updated, updated)
+    assert rows[1]["total_target_bytes"] == 3581411328
+    assert rows[1]["derived_scale_bytes"] == 0
     with pytest.raises(ValueError):
         cross_check(rows, text, log(0))
     with pytest.raises(ValueError, match="storage"):
@@ -270,3 +281,63 @@ def test_int8_layout_storage(world, ep, total):
     logical, padding = int8_storage(expected_shapes("moe", world, ep))
     assert padding == (30 * 2048 * 16 if world == 4 else 0)
     assert logical + padding == total
+
+
+@pytest.mark.parametrize("world,expected", [(2, 22634240), (4, 11655040)])
+@pytest.mark.parametrize("ep", [False, True])
+def test_default_int8_derived_scales(world, ep, expected):
+    shapes = expected_shapes("moe", world, ep)
+    assert int8_derived_scales(shapes) == expected
+    base = sum(int8_storage(shapes))
+    record = dict(target_bytes=base, derived_scale_bytes=expected, total_target_bytes=base + expected)
+    check_scale_summary(record, expected)
+    for field in ("derived_scale_bytes", "total_target_bytes"):
+        bad = record.copy()
+        bad[field] += 1
+        with pytest.raises(ValueError, match="derived"):
+            check_scale_summary(bad, expected)
+        del bad[field]
+        with pytest.raises(ValueError, match="derived"):
+            check_scale_summary(bad, expected)
+
+
+def test_resident_scales_must_match_each_projection():
+    from tools.profiling.compare_int8_startup import expected_layout
+    from tools.profiling.verify_int8_scale_storage import compare_storage
+
+    layout = expected_layout("tp2", "int8")
+    sizes = {"torch.int8": 1, "torch.bfloat16": 2}
+    measured = {}
+    for name, (_, tensors) in layout.items():
+        base = {key: math.prod(shape) * sizes[dtype] for key, (shape, dtype) in tensors.items()}
+        extra = 0 if name.endswith(".w2_weight") else 2 * base[name.rsplit(".", 1)[1] + "_scale"]
+        measured[name] = dict(base=base, derived=extra)
+    audits = [dict(rank=r, device=r, layout=layout, measured=copy.deepcopy(measured)) for r in (0, 1)]
+    data = dict(topology="tp2", cards="3,2", answers=["Paris", "42", "北京"], audits=audits)
+    log = "\n".join(
+        "OQ_SUMMARY "
+        + json.dumps(
+            dict(
+                rank=r,
+                status="ok",
+                stats_errors=0,
+                failed=0,
+                phase="load",
+                targets=230,
+                converted=230,
+                source_bytes=33621278720,
+                target_bytes=16917159680,
+                derived_scale_bytes=22634240,
+                total_target_bytes=16939793920,
+            )
+        )
+        for r in (1, 0)
+    )
+    rows = compare_storage(data, log)
+    assert [(r["card"], r["w13_fp32_bytes"]) for r in rows] == [(3, 20971520), (2, 20971520)]
+    # A matching grand total must not mask two incorrectly attributed scales.
+    first, second, *_ = audits[0]["measured"].values()
+    first["derived"] -= 4
+    second["derived"] += 4
+    with pytest.raises(ValueError, match="resident storage"):
+        compare_storage(data, log)

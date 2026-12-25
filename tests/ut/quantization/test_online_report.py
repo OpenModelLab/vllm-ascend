@@ -93,6 +93,7 @@ def test_load_composed_config_counts_once(events):
     (row,) = events
     assert (row["targets"], row["existing_repack"], row["converted"], row["ignored"]) == (2, 1, 1, 1)
     assert (row["source_bytes"], row["target_bytes"]) == (128, 76)
+    assert (row["derived_scale_bytes"], row["total_target_bytes"]) == (0, 76)
     assert row["rank"] == 3 and row["phase"] == "load" and row["stats_errors"] == 0
     assert reports._ACTIVE.get() is None
 
@@ -167,3 +168,45 @@ def test_no_online_config_or_broken_counters(events, monkeypatch):
     monkeypatch.setattr(reports.OnlineReport, "emit", unavailable)
     with pytest.raises(ValueError, match="sensitive data"):
         Worker().load(layer("bad"))
+
+
+def test_derived_scale_storage_is_local_to_a_conversion(events):
+    worker = Worker()
+    x = layer()
+    x.weight_scale_fp32 = torch.ones(2, dtype=torch.float32)
+    # This attribute can already exist on an incoming reload.
+    assert reports._weights(x, True)[3] == 0
+    worker.start()
+    worker.update(x)
+    worker.update(x)
+    worker.finish()
+    worker.start()
+    worker.update(layer())
+    worker.finish()
+    assert [
+        (r["source_bytes"], r["target_bytes"], r["derived_scale_bytes"], r["total_target_bytes"]) for r in events
+    ] == [
+        (128, 76, 8, 84),
+        (128, 76, 0, 76),
+    ]
+
+
+def test_fused_and_fp32_scales_count_storages_once():
+    w = torch.ones(4, 8, dtype=torch.int8)
+    scales = torch.ones(4, dtype=torch.float32)
+    packed = torch.ones(8, dtype=torch.int64)
+    moe = SimpleNamespace(
+        w13_weight=w,
+        w2_weight=w.clone(),
+        w13_weight_scale=scales,
+        w13_weight_scale_fp32=scales.view(2, 2),
+        fused_w1_scale=packed[:4],
+        fused_w2_scale=packed[4:],
+        bias=scales.clone(),
+    )
+    # The packed scale views start at different offsets in one allocation.
+    base, _, _, extra = reports._weights(moe, False)
+    assert (base, extra) == (80, 64)
+    moe.w13_weight_scale_fp32 = scales.clone()
+    assert reports._weights(moe, False)[3] == 80
+    assert reports._weights(moe, True)[3] == 0

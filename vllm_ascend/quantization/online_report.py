@@ -61,7 +61,14 @@ def _weights(layer, source):
             add(key, getattr(layer, key, None))
         for key, pair in getattr(layer, "_mxfp8_moe_buffers", {}).items():
             add(key, pair)
-    return size, sorted(dtypes), shapes
+    # Preserve target_bytes for existing layout comparisons. W8A8 can
+    # additionally keep FP32 and MC2 scales, some of which are views.
+    # Share the storage set so aliases of the base scale add no bytes.
+    base = size
+    if not source:
+        for key in ("weight_scale_fp32", "w13_weight_scale_fp32", "fused_w1_scale", "fused_w2_scale"):
+            add(key, getattr(layer, key, None))
+    return base, sorted(dtypes), shapes, size - base
 
 
 class OnlineReport:
@@ -76,6 +83,7 @@ class OnlineReport:
         self.schemes = Counter()
         self.source_bytes = 0
         self.target_bytes = 0
+        self.derived_scale_bytes = 0
         self.sampled_peak = 0
         self.stats_errors = 0
         self.sample()
@@ -107,6 +115,8 @@ class OnlineReport:
             failed=len(self.failed),
             source_bytes=self.source_bytes,
             target_bytes=self.target_bytes,
+            derived_scale_bytes=self.derived_scale_bytes,
+            total_target_bytes=self.target_bytes + self.derived_scale_bytes,
             sampled_peak_allocated_bytes=self.sampled_peak,
             elapsed_ms=round((time.perf_counter() - self.start) * 1000, 3),
             status="error" if error is not None else "ok",
@@ -125,7 +135,7 @@ def report_conversion(process):
             return process(method, layer)
         key = id(layer)
         try:
-            source_bytes, source, _ = _weights(layer, True)
+            source_bytes, source, _, _ = _weights(layer, True)
             report.sample()
         except Exception:
             report.stats_errors += 1
@@ -138,13 +148,14 @@ def report_conversion(process):
         if key not in report.completed:
             report.completed.add(key)
             try:
-                target_bytes, target, scales = _weights(layer, False)
+                target_bytes, target, scales, derived = _weights(layer, False)
                 report.sample()
                 scheme = method.quant_method
                 name = type(scheme).__name__
                 report.schemes[name] += 1
                 report.source_bytes += source_bytes
                 report.target_bytes += target_bytes
+                report.derived_scale_bytes += derived
                 logger.debug(
                     "OQ_LAYER name=%s source=%s target=%s group_size=%s scales=%s scheme=%s",
                     getattr(layer, "prefix", None) or getattr(layer, "layer_name", None),

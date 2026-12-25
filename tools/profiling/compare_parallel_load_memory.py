@@ -248,14 +248,30 @@ def int8_storage(shapes):
     return logical, padding
 
 
+def int8_derived_scales(shapes):
+    """Default W8A8_DYNAMIC keeps FP32 scales for Linear and W13, not W2."""
+    return sum(4 * math.prod(shape[:-1]) for name, shape in shapes.items() if not name.endswith(".w2_weight"))
+
+
+def check_scale_summary(record, expected):
+    """Require both new fields and verify against independent shape arithmetic."""
+    if (
+        record.get("derived_scale_bytes") != expected
+        or record.get("total_target_bytes") != record["target_bytes"] + expected
+    ):
+        raise ValueError("Inconsistent derived scale storage")
+
+
 def cross_check(rows, trace_log, control_log):
     """Reconcile production summaries with the independent allocator and shape records."""
+    extended = None
     for mode, log in (("trace", trace_log), ("control", control_log)):
         reports = [json.loads(x.split("OQ_SUMMARY ", 1)[1]) for x in log.splitlines() if "OQ_SUMMARY " in x]
         reports.sort(key=lambda r: r["rank"])
         for row, record in zip(rows, reports, strict=True):
             storage = int8_storage if row.get("scheme") == "int8" else mxfp8_storage
-            logical, padding = storage(expected_shapes(row["model"], row["world"], row["ep"]))
+            shapes = expected_shapes(row["model"], row["world"], row["ep"])
+            logical, padding = storage(shapes)
             if (
                 record["rank"] != row["rank"]
                 or record["phase"] != "load"
@@ -268,6 +284,15 @@ def cross_check(rows, trace_log, control_log):
                 or record["target_bytes"] != logical + padding
             ):
                 raise ValueError("Summary disagrees with source or target storage")
+            # Archived reports predate the split. Do not backfill unmeasured bytes.
+            present = "derived_scale_bytes" in record or "total_target_bytes" in record
+            if extended is not None and extended != present:
+                raise ValueError("Mixed summary versions")
+            extended = present
+            if extended:
+                check_scale_summary(record, int8_derived_scales(shapes) if row.get("scheme") == "int8" else 0)
+                row["derived_scale_bytes"] = record["derived_scale_bytes"]
+                row["total_target_bytes"] = record["total_target_bytes"]
             row["logical_target_bytes"] = logical
             row["nz_padding_bytes"] = padding
             row["target_bytes"] = record["target_bytes"]
