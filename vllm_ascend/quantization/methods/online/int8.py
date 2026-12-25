@@ -5,15 +5,14 @@ import torch.distributed as dist
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.model_executor.layers.linear import register_weight_loader_v2_supported_method
 from vllm.model_executor.layers.quantization.online.fp8 import OnlineLinearBase
-from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey, kInt8DynamicTokenSym
+from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey, kInt8DynamicTokenSym, weight_amax
 from vllm.model_executor.utils import is_weights_pre_processed, replace_parameter
 
 from vllm_ascend.quantization.method_adapters import AscendLinearMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLinearMethod
 from vllm_ascend.quantization.online_report import report_conversion
 
-# Bound a float32 tile to 16 MiB. The collective operates on the full
-# vector of per-row maxima, so its shape is independent of the tile size.
+# Bound each float32 tile in the INT8 encoding pass to 16 MiB.
 _TILE_ELEMENTS = 4 * 1024 * 1024
 
 
@@ -36,12 +35,9 @@ def row_maxima(weight: torch.Tensor, prefix: str, *, allow_fp16: bool = False) -
     valid_dtype = weight.dtype == torch.bfloat16 or (allow_fp16 and weight.dtype == torch.float16)
     if weight.ndim != 2 or min(weight.shape) == 0 or not valid_dtype or weight.is_meta:
         raise ValueError(f"{prefix}: expected a nonempty materialized BF16 matrix")
-    rows, k = weight.shape
-    step = max(1, _TILE_ELEMENTS // k)
-    maxima = torch.empty((rows, 1), device=weight.device, dtype=torch.float32)
-    for start in range(0, rows, step):
-        maxima[start : start + step] = weight[start : start + step].float().abs().amax(dim=1, keepdim=True)
-    return maxima
+    # Reduce in the source dtype without expanding the weight to FP32.
+    # Only the per-row extrema need promotion for collectives and scaling.
+    return weight_amax(weight, dim=-1, keepdim=True).float()
 
 
 def quantize_rows(weight: torch.Tensor, prefix: str, group=None):

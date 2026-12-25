@@ -33,6 +33,16 @@ class TestOnlineInt8(TestBase):
                 cfg = AscendOnlineQuantizationConfig(QuantizationConfigArgs(linear=spec))
                 cfg.resolve_quant_method_cls(LinearBase, "proj")
 
+    def test_row_maxima_strided_input_and_nonfinite_rows(self):
+        for dtype in (torch.bfloat16, torch.float16):
+            with self.subTest(dtype=dtype):
+                weight = torch.tensor([[-7, 1, 0, float("nan"), -float("inf")], [3, 8, 0, 1, 1]], dtype=dtype).t()
+                actual = int8.row_maxima(weight, "proj", allow_fp16=True)
+                expected = weight.float().abs().amax(dim=1, keepdim=True)
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
+                with self.assertRaisesRegex(ValueError, "non-finite"):
+                    int8.reduced_row_maxima(weight, "proj", allow_fp16=True)
+
     def test_quantization_uses_rounded_scale_across_row_tiles(self):
         w = torch.randn(33, 257, generator=torch.Generator().manual_seed(23), dtype=torch.bfloat16)
         w[0].zero_()
