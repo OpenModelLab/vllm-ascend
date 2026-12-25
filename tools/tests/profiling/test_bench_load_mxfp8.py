@@ -499,6 +499,42 @@ def test_cold_resume_checks_manifest_prefix_and_device(tmp_path, legacy):
         compare(data)
 
 
+@pytest.mark.parametrize("boundary", [1, 16, 17])
+def test_hif8_restart_log_requires_matching_prefix_and_next_attempt(tmp_path, boundary):
+    from tools.profiling.bench_load_hif8 import config
+    from tools.profiling.compare_load_hif8 import resumed_log
+
+    data = warm_trial(False)
+    ids = {"source": "b" * 64, "offline": "a" * 64}
+    new = {"source": "c" * 64, "offline": "d" * 64}
+    stages = [dict(start=0, identities=ids), dict(start=boundary, identities=new)]
+    data.update(cache="cold", stages=stages, prefetch=True)
+    rows, groups = data["rows"], []
+    for i, r in enumerate(rows):
+        mode = r["mode"]
+        identity = (ids if i < boundary else new)["offline" if mode == "offline" else "source"]
+        r.update(config=config(mode, False, cold=True, prefetch=True), resident=0, identity=identity)
+        groups.append(f"START {r['round']} {mode}\nTRIAL {r['round']} {mode} {r['seconds']} {r['peak']}\n")
+    header = dict(meta=data["meta"], stages=stages[:1], prefetch=True)
+    journal = tmp_path / "before.jsonl"
+    journal.write_text("\n".join(map(json.dumps, [header, *rows[:boundary]])))
+    previous, current = "".join(groups[:boundary]), "".join(groups[boundary:])
+    partial = current.splitlines()[0] + "\nFailed to prefetch\n"
+    for suffix in ("", partial):
+        assert resumed_log(data, journal, previous + suffix, current) == previous + current
+    for extra in ("START 1 bf16\n", groups[boundary], partial * 2):
+        with pytest.raises(ValueError):
+            resumed_log(data, journal, previous + extra, current)
+    with pytest.raises(ValueError):
+        resumed_log(data, journal, previous, previous + current)
+    with pytest.raises(ValueError, match="differs from journal"):
+        resumed_log(dict(data, rows=[dict(rows[0], pid=123456789), *rows[1:]]), journal, previous, current)
+    header["prefetch"] = False
+    journal.write_text("\n".join(map(json.dumps, [header, *rows[:boundary]])))
+    with pytest.raises(ValueError, match="Changed prefetch"):
+        resumed_log(data, journal, previous, current)
+
+
 @pytest.mark.parametrize("moe", [False, True])
 def test_verify_cold_prefetch_logs(moe):
     import math

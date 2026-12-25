@@ -174,6 +174,38 @@ def trial_logs(trial, log):
         yield row, re.split(r"(?m)^TRIAL ", lines, maxsplit=1)[0]
 
 
+def resumed_log(trial, journal, previous, current):
+    """Join one cold restart at the verified journal boundary."""
+    from tools.profiling.bench_load_hif8 import resume_cold
+
+    validate(trial)
+    rows, stages = trial["rows"], trial.get("stages", [])
+    if len(stages) != 2:
+        raise ValueError("Expected a single cold restart")
+    first = rows[0]
+    prefix, old = resume_cold(
+        journal, trial["meta"], first["moe"], first["card"], prefetch=trial.get("prefetch", False)
+    )
+    n = len(prefix)
+    if n != stages[1]["start"] or old != stages[:1] or prefix != rows[:n]:
+        raise ValueError("Resumed record differs from journal")
+    # A killed child can leave an extra START without a successful TRIAL.
+    # Only discard that specific next attempt. Keep all completed launches.
+    starts = list(re.finditer(r"(?m)^START (\d+) (bf16|online|offline)\s*$", previous))
+    if len(starts) == n + 1:
+        tail = starts[-1]
+        if tail.groups() != (str(rows[n]["round"]), rows[n]["mode"]) or re.search(
+            r"(?m)^TRIAL ", previous[tail.end() :]
+        ):
+            raise ValueError("Unexpected interrupted attempt")
+        previous = previous[: tail.start()]
+    for part, text in ((prefix, previous), (rows[n:], current)):
+        if len(re.findall(r"(?m)^TRIAL ", text)) != len(part):
+            raise ValueError("Wrong number of completed launches in stage")
+        list(trial_logs({"rows": part}, text))
+    return previous.rstrip() + "\n" + current
+
+
 def conversion_metrics(moe):
     # Each fused expert module owns a pair of 3-D weights. Count the
     # pair once for dispatch, but include both tensors in the byte totals.
@@ -341,31 +373,32 @@ if __name__ == "__main__":
     cli.add_argument(
         "--audit-log", type=Path, help="Audit conversion totals for one complete run using its benchmark log"
     )
+    cli.add_argument("--prior-journal", type=Path, help="Original interrupted cold journal for a single restart")
+    cli.add_argument("--prior-log", type=Path, help="Original benchmark log for that journal")
     args = cli.parse_args()
+    log_path = args.audit_log or args.prefetch_log
+    if args.prior_journal or args.prior_log:
+        if not (args.prior_journal and args.prior_log and log_path) or args.incomplete_journal:
+            cli.error("Supply --prior-journal and --prior-log with a completed run and --audit-log or --prefetch-log")
     if args.audit_log and (args.lazy_record or args.incomplete_journal or args.prefetch_log):
         cli.error("Use --audit-log alone with one complete record")
-    if args.lazy_record:
-        if args.incomplete_journal or not args.prefetch_log:
-            cli.error("--lazy-record requires a complete run and --prefetch-log")
-        result = compare_io_policies(
-            json.loads(args.lazy_record.read_bytes()),
-            json.loads(args.record.read_bytes()),
-            args.prefetch_log.read_text(),
-        )
+    if args.lazy_record and (args.incomplete_journal or not args.prefetch_log):
+        cli.error("--lazy-record requires a complete run and --prefetch-log")
+    if args.incomplete_journal:
+        trial = read_cold_prefix(args.record)
     else:
-        if args.incomplete_journal:
-            trial = read_cold_prefix(args.record)
-            result = partial_progress(trial)
-        else:
-            trial = json.loads(args.record.read_bytes())
-            result = compare(trial)
+        trial = json.loads(args.record.read_bytes())
+    log = log_path.read_text() if log_path else ""
+    if args.prior_journal:
+        log = resumed_log(trial, args.prior_journal, args.prior_log.read_text(), log)
+    if args.lazy_record:
+        result = compare_io_policies(json.loads(args.lazy_record.read_bytes()), trial, log)
+    else:
+        result = partial_progress(trial) if args.incomplete_journal else compare(trial)
         if args.audit_log:
-            log = args.audit_log.read_text()
             result["conversions"] = audit_conversions(trial, log)
-            if trial.get("prefetch"):
-                result["prefetch_seconds"] = prefetch_timings(trial, log)
         elif bool(args.prefetch_log) != bool(trial.get("prefetch")):
             cli.error("Supply --prefetch-log only and always for prefetch suites")
-        if args.prefetch_log:
-            result["prefetch_seconds"] = prefetch_timings(trial, args.prefetch_log.read_text())
+        if trial.get("prefetch"):
+            result["prefetch_seconds"] = prefetch_timings(trial, log)
     print(json.dumps(result, indent=2, allow_nan=False))

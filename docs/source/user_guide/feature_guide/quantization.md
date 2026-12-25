@@ -685,6 +685,23 @@ still require all 18 starts. The Qwen3.5 reference exporter now sorts
 JSON keys to keep the index stable across processes. If a journal from
 an earlier exporter has a different index digest, start a fresh suite.
 
+After a single restart, keep both logs. To check all 18 trials, pass the
+original journal and log alongside the new log. For example, after
+resuming a prefetch run from `prefetch.jsonl` into `continued.json`:
+
+```bash
+python -B -m tools.profiling.compare_load_hif8 continued.json \
+    --prior-journal prefetch.jsonl --prior-log prefetch.log \
+    --prefetch-log continued.log --lazy-record cold.json
+```
+
+Use `--audit-log continued.log` instead of the last line to verify the
+conversion summaries. The tool checks the original records, file identities,
+restart boundary and both sets of timings. One unfinished attempt at the
+next scheduled launch can remain at the end of the first log. Its time is
+excluded. Report the restart and any change in storage load when comparing
+the two suites.
+
 To test host prefetch, repeat the entire cold suite with a new output
 name. Capture the log for verification. The two background threads read
 16 MiB blocks for all three modes. The time spent prefetching overlaps
