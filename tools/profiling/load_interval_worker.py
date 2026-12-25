@@ -278,3 +278,39 @@ class StreamHiF8Worker(ServiceHiF8Worker):
     """Serve sealed checkpoints with the same layout and replay checks."""
 
     cache_status = WarmHiF8Worker.cache_status
+
+
+class StreamInt8Worker(ParallelStartupWorker):
+    """Record per-rank startup and the first real decode, then remove the hook."""
+
+    def compile_or_warm_up_model(self):
+        import os
+
+        compilation = super().compile_or_warm_up_model()
+        manager = self.model_runner.cudagraph_manager
+        folder = Path(os.environ["OQ_STREAM_EVIDENCE"])
+        pid = os.getpid()
+        report = dict(
+            pid=pid,
+            rank=self.rank,
+            interval=json.loads(self._interval),
+            captured=sorted(manager.captured_token_counts()),
+            graph=str(self.vllm_config.compilation_config.cudagraph_mode),
+            tp=self.vllm_config.parallel_config.tensor_parallel_size,
+            ep=self.vllm_config.parallel_config.enable_expert_parallel,
+            cards=os.environ["ASCEND_RT_VISIBLE_DEVICES"],
+            at=perf_counter(),
+        )
+        with (folder / f"rank-{self.rank}.json").open("x") as f:
+            json.dump(report, f, allow_nan=False)
+        replay = manager.run_fullgraph
+
+        def first(desc):
+            result = replay(desc)
+            manager.run_fullgraph = replay
+            with (folder / f"decode-{self.rank}.json").open("x") as f:
+                json.dump(dict(pid=pid, rank=self.rank, tokens=desc.num_tokens, at=perf_counter()), f, allow_nan=False)
+            return result
+
+        manager.run_fullgraph = first
+        return compilation
