@@ -813,6 +813,56 @@ one clock tick of granularity. The API process can run concurrently
 with the engine. These intervals measure elapsed wall time.
 The comparison still reads earlier records with aggregate timing only.
 
+### Compare streamed HiF8 throughput on Qwen3.5-35B-A3B
+
+Use a local BF16 checkpoint on Linux with one idle A5 visible. Run
+from the repository root with the same V2 runner and spawn settings
+as the HTTP startup test. The benchmark holds sealed, anonymous
+copies of the source and the independent offline export. It checks for
+three times the source size plus 128 GiB of available host memory.
+The exporter also needs more than 5 GiB free in `/dev/shm`.
+
+```bash
+export PYTHONPATH="$PWD:${PYTHONPATH:-}"
+export VLLM_USE_V2_MODEL_RUNNER=1 VLLM_WORKER_MULTIPROC_METHOD=spawn
+export VLLM_ENABLE_V1_MULTIPROCESSING=1
+python -B -m tools.profiling.bench_stream_hif8 "$MODEL" stream.json
+python -B -m tools.profiling.compare_stream_hif8 stream.json > stream-comparison.json
+```
+
+Use a new output name. Each private Unix socket serves one model.
+The launch order is online, offline, offline, online, then BF16.
+Each process warms up all four cases, then repeats the matrix three
+times with identical seeded input IDs across processes. All clients
+send the next request when a slot opens. Each request uses a fresh
+connection and streams a fixed number of output tokens.
+
+| Case | Input tokens | Output tokens | Clients | Requests per window |
+| --- | ---: | ---: | ---: | ---: |
+| Low concurrency | 128 | 64 | 1 | 12 |
+| High concurrency | 128 | 64 | 32 | 192 |
+| Long input | 2,048 | 64 | 8 | 48 |
+| Long output | 128 | 512 | 8 | 16 |
+
+Throughput counts output tokens over the whole client window, including
+prefill and the final responses. Compare the six matched online/offline
+ratios for each case. Also inspect the two launch orders, the range of
+offline throughput and the latency percentiles before setting a threshold.
+The BF16 process contributes only three windows per case. The worker
+records the first decode graph replay and the captured sizes. Output
+digests check exact token agreement on synthetic prompts. Use a separate
+task dataset to measure model quality.
+
+If the spread of the offline measurements approaches the target
+tolerance, repeat the full five-launch suite with a new output path.
+Supply both JSON files in chronological order to combine all pairs.
+Run the suites on the same host and card without rebooting. The
+comparison checks monotonic timestamps and checkpoint hashes.
+
+```bash
+python -B -m tools.profiling.compare_stream_hif8 stream.json repeat.json > combined.json
+```
+
 ### Convert Qwen3.5 block FP8 directly to HiF8
 
 The same recipe works with the BF16 Qwen3.5-35B-A3B source. This example

@@ -236,6 +236,11 @@ def summarize(rows, repeats):
 def guard(root, required=0, *, idle_timeout=20):
     if shutil.disk_usage(root).free < 18 * GIB + required:
         raise RuntimeError("insufficient private scratch space")
+    guard_device(idle_timeout=idle_timeout)
+
+
+def guard_device(*, idle_timeout):
+    """Wait for one visible, idle NPU even when no disk checkpoint is staged."""
     card = os.environ["ASCEND_RT_VISIBLE_DEVICES"]
     if not card.isdecimal():
         raise ValueError("expected one visible card")

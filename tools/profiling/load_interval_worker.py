@@ -227,3 +227,9 @@ class ServiceHiF8Worker(WarmHiF8Worker):
 
         manager.run_fullgraph = first_replay
         return compilation
+
+
+class StreamHiF8Worker(ServiceHiF8Worker):
+    """Serve sealed checkpoints with the same layout and replay checks."""
+
+    cache_status = WarmHiF8Worker.cache_status

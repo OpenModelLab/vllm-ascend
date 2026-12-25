@@ -30,8 +30,9 @@ def process_start(stat, ticks, boot_time, counter):
     return counter - (boot_time - birth_ticks / ticks)
 
 
-def command(model, socket, mode, moe):
+def command(model, socket, mode, moe, *, sizes=SIZES, worker="ServiceHiF8Worker", **overrides):
     cfg = config(mode, moe, cold=True)
+    cfg.update(overrides)
     cmd = [
         "vllm",
         "serve",
@@ -41,9 +42,9 @@ def command(model, socket, mode, moe):
         "--served-model-name",
         NAME,
         "--worker-cls",
-        "tools.profiling.load_interval_worker.ServiceHiF8Worker",
+        "tools.profiling.load_interval_worker." + worker,
         "--compilation-config",
-        json.dumps(dict(cudagraph_mode="FULL_DECODE_ONLY", cudagraph_capture_sizes=SIZES)),
+        json.dumps(dict(cudagraph_mode="FULL_DECODE_ONLY", cudagraph_capture_sizes=sizes)),
         "--no-enable-prefix-caching",
         "--shutdown-timeout",
         "30",
@@ -147,17 +148,21 @@ async def completion(lines, send):
 
 
 def launch(model, mode, moe):
+    return launch_service(model, mode, moe, command, client)
+
+
+def launch_service(model, mode, moe, build_command, workload):
     with tempfile.TemporaryDirectory() as d:
         path = Path(d)
         socket = path / "server.sock"
-        cmd = command(model, socket, mode, moe)
+        cmd = build_command(model, socket, mode, moe)
         log = path / "server.log"
         try:
             with log.open("xb") as output:
                 start = perf_counter()
                 with subprocess.Popen(cmd, stdout=output, stderr=subprocess.STDOUT) as proc:
                     try:
-                        response = asyncio.run(client(proc, socket, start))
+                        response = asyncio.run(workload(proc, socket, start))
                     finally:
                         if proc.poll() is None:
                             proc.terminate()

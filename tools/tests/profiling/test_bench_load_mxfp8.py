@@ -1137,3 +1137,115 @@ def test_export_device_checked_before_first_allocation(tmp_path, monkeypatch, bu
     else:
         bench.prepare_export_device(tmp_path, 33)
         assert calls == [(tmp_path, 33), (1, "npu:0")]
+
+
+def test_combine_stream_suites():
+    from tools.profiling.compare_stream_hif8 import compare_suites
+
+    with pytest.raises(ValueError, match="at least one"):
+        compare_suites([])
+
+
+def test_stream_service_pairing():
+    from copy import deepcopy
+
+    from tools.profiling.bench_stream_hif8 import CASES, ORDER, SIZES, command
+    from tools.profiling.bench_stream_mxfp8 import digest, make_body
+    from tools.profiling.compare_stream_hif8 import compare_suites, paired_windows, summary
+
+    trials = []
+    for repeat in (1, 2, 3):
+        for case, (p, o, width, _, n) in CASES.items():
+            bodies = [make_body(repeat * 1000 + i, p, o) for i in range(n)]
+            requests = [
+                dict(
+                    start=(i // width) * 0.1, ttft=0.01, tpot=0.0001, latency=0.09, output=o, prompt=p, tokens="a" * 64
+                )
+                for i in range(n)
+            ]
+            trials.append(
+                dict(
+                    case=case,
+                    repeat=repeat,
+                    duration=n / width * 0.1,
+                    requests=requests,
+                    inputs=digest([b["prompt"] for b in bodies]),
+                )
+            )
+    data = service_trial(True)
+    source = iter(data["rows"])
+    rows = []
+    for mode in ORDER:
+        r = next(r for r in source if r["cache"] == "warm" and r["mode"] == mode)
+        r.update(
+            argv=command("MODEL", "SOCKET", mode, True),
+            stop=r["start"] + 95,
+            response=dict(trials=deepcopy(trials), end=r["start"] + 90),
+        )
+        r["worker"]["captured"] = SIZES.copy()
+        rows.append(r)
+    data["rows"] = rows
+    # A slower first offline service must affect only forward comparisons.
+    for trial in rows[1]["response"]["trials"]:
+        trial["duration"] *= 2
+    rows[3]["response"]["trials"][0]["requests"][0]["tokens"] = "b" * 64
+    result = summary(paired_windows(data))
+    assert len(result) == 4
+    assert result[0]["same"] == 6 * CASES["low1"][-1] - 1
+    assert result[0]["forward_ratio"] == 2
+    assert result[0]["reverse_ratio"] == 1
+    assert result[0]["median_ratio"] == 1.5
+    assert result[0]["offline_range"] == pytest.approx(2 / 3)
+    with pytest.raises(ValueError, match="Overlapping"):
+        compare_suites([data, data])
+    with pytest.raises(ValueError, match="device or checkpoint"):
+        compare_suites([data, dict(data, card="4")])
+    later = deepcopy(data)
+    shift = rows[-1]["stop"]
+    for r in later["rows"]:
+        r["start"] += shift
+        r["stop"] += shift
+        for phase in r["worker"]["phases"].values():
+            phase[0] += shift
+            phase[1] += shift
+        r["response"]["end"] += shift
+        r["replay"]["at"] += shift
+    merged = compare_suites([data, later])
+    assert len(merged["windows"]) == 48 and merged["summary"][0]["pairs"] == 12
+    assert merged["summary"][0]["requests"] == 12 * CASES["low1"][-1]
+    assert merged["summary"][0]["median_ratio"] == 1.5
+    for obj, k, bad in (
+        (rows[1], "start", rows[0]["stop"]),
+        (rows[2]["worker"], "captured", [1]),
+        (rows[2]["worker"]["interval"], "resident", 0),
+        (rows[3]["replay"], "worker_pid", rows[2]["worker"]["worker_pid"]),
+        (rows[4]["response"]["trials"][0]["requests"][0], "tokens", ""),
+        (rows[0], "summaries", []),
+    ):
+        saved = obj[k]
+        obj[k] = bad
+        with pytest.raises(ValueError):
+            paired_windows(data)
+        obj[k] = saved
+    data["rows"].pop()
+    with pytest.raises(ValueError, match="launches"):
+        paired_windows(data)
+
+
+def test_sealed_moe_export_waits_for_device(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    from tools.profiling import bench_load_hif8 as bench
+
+    def check(*, idle_timeout):
+        assert idle_timeout == 9
+        raise RuntimeError("device in use")
+
+    monkeypatch.setitem(
+        sys.modules, "torch", SimpleNamespace(empty=lambda *a, **kw: pytest.fail("unexpected allocation"))
+    )
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace())
+    monkeypatch.setattr(bench, "guard_device", check)
+    with pytest.raises(RuntimeError, match="device in use"):
+        bench.prepare_export_device(None, 9)

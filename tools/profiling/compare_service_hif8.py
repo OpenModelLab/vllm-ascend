@@ -97,16 +97,11 @@ def startup_timings(row):
     )
 
 
-def measurements(data, *, prefix=False):
+def validate_workers(data, moe, plan, build_command, capture_sizes):
+    """Audit the model, weights, processes and graph for each independent service."""
     rows = data["rows"]
-    plan = list(schedule())
-    # The original service records have only the aggregate before_load_s.
-    version = data.get("startup_version", 1)
-    if type(version) is not int or version not in (1, 2):
-        raise ValueError("Unknown service startup timing version")
-    if data["smoke"] is not False or not 0 < len(rows) <= len(plan) or (not prefix and len(rows) != len(plan)):
-        raise ValueError("Expected complete HTTP schedule")
-    moe = data["moe"]
+    if len(rows) != len(plan):
+        raise ValueError("Missing or extra service launches")
     if type(moe) is not bool or not data["card"].isdecimal():
         raise ValueError("Unexpected model or card")
     totals = check_meta(data["meta"], moe)
@@ -118,14 +113,11 @@ def measurements(data, *, prefix=False):
     ):
         raise ValueError("Invalid checkpoint identities")
     expected, metrics = conversion_metrics(moe)
-    results = []
     pids = set()
-    outputs = {}
     page_sizes = {4096, 16384, 65536}
-    last = 0
-    for row, trial in zip(rows, plan[: len(rows)], strict=True):
+    for row, trial in zip(rows, plan, strict=True):
         number, mode, cache = trial
-        if (row["round"], row["mode"], row["cache"]) != trial or row["argv"] != command("MODEL", "SOCKET", mode, moe):
+        if row["mode"] != mode or row["argv"] != build_command("MODEL", "SOCKET", mode, moe):
             raise ValueError("Unexpected order or server arguments")
         worker = row["worker"]
         for pid in (row["server_pid"], worker["worker_pid"]):
@@ -137,7 +129,7 @@ def measurements(data, *, prefix=False):
             or worker["mode"] != mode
             or worker["moe"] is not moe
             or worker["projections"] != metrics["tensors"]
-            or worker["captured"] != SIZES
+            or worker["captured"] != capture_sizes
             or worker["graph"] != "FULL_DECODE_ONLY"
         ):
             raise ValueError("Unexpected worker mode, graph, layout or shutdown")
@@ -165,6 +157,30 @@ def measurements(data, *, prefix=False):
             raise ValueError("Unexpected number of online conversion summaries")
         if mode == "online":
             check_conversion(row["summaries"][0], expected, SPEC, number)
+
+
+def measurements(data, *, prefix=False):
+    rows = data["rows"]
+    plan = list(schedule())
+    # The original service records have only the aggregate before_load_s.
+    version = data.get("startup_version", 1)
+    if type(version) is not int or version not in (1, 2):
+        raise ValueError("Unknown service startup timing version")
+    if data["smoke"] is not False or not 0 < len(rows) <= len(plan) or (not prefix and len(rows) != len(plan)):
+        raise ValueError("Expected complete HTTP schedule")
+    moe = data["moe"]
+    plan = plan[: len(rows)]
+    validate_workers(data, moe, plan, command, SIZES)
+    outputs = {}
+    results = []
+    last = 0
+    for row, trial in zip(rows, plan, strict=True):
+        number, mode, cache = trial
+        if (row["round"], row["mode"], row["cache"]) != trial:
+            raise ValueError("Unexpected order or server arguments")
+        worker = row["worker"]
+        it = worker["interval"]
+        pages = it["pages"]
         tokens = row["response"]["tokens"]
         policy = "bf16" if mode == "bf16" else "hif8"
         if (

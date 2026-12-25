@@ -15,7 +15,7 @@ import time
 from contextlib import ExitStack
 from pathlib import Path
 
-from tools.profiling.bench_load_mxfp8 import GIB, MODES, guard, residency, shards
+from tools.profiling.bench_load_mxfp8 import GIB, MODES, guard, guard_device, residency, shards
 from tools.profiling.eval_qwen35_mxfp8 import expected_shapes
 from tools.profiling.export_glm5_hif8 import INDEX, check_memory
 from tools.profiling.online_quant_memory import PROJECTIONS
@@ -133,7 +133,10 @@ def prepare_export_device(scratch, idle_timeout):
     import torch
     import torch_npu  # noqa: F401
 
-    guard(scratch, idle_timeout=idle_timeout)
+    if scratch is None:
+        guard_device(idle_timeout=idle_timeout)
+    else:
+        guard(scratch, idle_timeout=idle_timeout)
     torch.empty(1, device="npu:0")
 
 
@@ -158,7 +161,10 @@ def export_child(model, moe, pipe, scratch, idle_timeout):
 def offline_copy(model, moe, dst, stack, *, disk=False, idle_timeout=600):
     ctx = multiprocessing.get_context("spawn")
     parent, child = ctx.Pipe()
-    process = ctx.Process(target=export_child, args=(model, moe, child, dst.parent, idle_timeout))
+    # MoE reference() checks /dev/shm for a single shard and keeps the
+    # exported checkpoint in anonymous files. No disk copy in sealed mode.
+    scratch = None if moe and not disk else dst.parent
+    process = ctx.Process(target=export_child, args=(model, moe, child, scratch, idle_timeout))
     process.start()
     child.close()
     try:

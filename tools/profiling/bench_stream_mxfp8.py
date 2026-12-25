@@ -94,11 +94,13 @@ async def stream(lines, body, start):
     )
 
 
-async def measure(session, case, repeat, *, warm=False):
-    prompt, output, width, rate, n = CASES[case]
+async def measure(session, case, repeat, *, warm=False, cases=CASES, model="qwen3"):
+    prompt, output, width, rate, n = cases[case]
     if warm:
         rate, n = 0, width
     bodies = [make_body(i + repeat * 1000, prompt, output) for i in range(n)]
+    for body in bodies:
+        body["model"] = model
     gate = asyncio.Semaphore(width)
 
     async def one(i):
@@ -119,8 +121,8 @@ async def measure(session, case, repeat, *, warm=False):
     return dict(case=case, repeat=repeat, duration=elapsed, requests=rows, inputs=digest([b["prompt"] for b in bodies]))
 
 
-def summarize(trial):
-    prompt, output, width, rate, n = CASES[trial["case"]]
+def summarize(trial, *, cases=CASES):
+    prompt, output, width, rate, n = cases[trial["case"]]
     rows = trial["requests"]
     duration = trial["duration"]
     if len(rows) != n or not 0 < duration < math.inf:
@@ -165,12 +167,12 @@ def summarize(trial):
     return stats
 
 
-def compare(reports):
+def compare(reports, *, cases=CASES):
     """Pair two online/offline runs in reverse order and retain a floating-point baseline."""
     sequence = ["online", "offline", "offline", "online", "bf16"]
     if len(reports) != len(sequence) or len({r["card"] for r in reports}) != 1:
         raise ValueError("expected five runs on the same card")
-    expected = [(case, i) for i in range(1, 4) for case in CASES]
+    expected = [(case, i) for i in range(1, 4) for case in cases]
     for source, r in zip(sequence, reports, strict=True):
         if r["source"] != source or r["shutdown"] not in (0, -15):
             raise ValueError("wrong recipe or shutdown")
@@ -180,11 +182,11 @@ def compare(reports):
     for group in zip(*(r["trials"] for r in reports), strict=True):
         case = group[0]["case"]
         repeat = group[0]["repeat"]
-        prompt, out, _, _, n = CASES[case]
+        prompt, out, _, _, n = cases[case]
         inputs = digest([make_body(i + repeat * 1000, prompt, out)["prompt"] for i in range(n)])
         if any(t["inputs"] != inputs for t in group):
             raise ValueError("different input sequence")
-        stats = [summarize(t) for t in group]
+        stats = [summarize(t, cases=cases) for t in group]
         for i, (online, offline) in enumerate([(0, 1), (3, 2)], 1):
             pairs = zip(group[online]["requests"], group[offline]["requests"], strict=True)
             same = sum(left["tokens"] == right["tokens"] for left, right in pairs)
@@ -203,7 +205,7 @@ def compare(reports):
     return windows
 
 
-async def run(shell, path, repeats, *, arrivals=False):
+async def run(shell, path, repeats, *, arrivals=False, cases=CASES, model="qwen3", fresh_connections=False):
     import aiohttp
 
     timeout = aiohttp.ClientTimeout(total=120)
@@ -216,7 +218,9 @@ async def run(shell, path, repeats, *, arrivals=False):
         options["trace_configs"] = [trace]
     # A pressure window can leave many idle UDS connections past server keepalive.
     # Use a fresh connection per request; never retry a POST on a stale socket.
-    connector = aiohttp.UnixConnector(path=str(path), limit=0 if arrivals else 100, force_close=arrivals)
+    connector = aiohttp.UnixConnector(
+        path=str(path), limit=0 if arrivals else 100, force_close=arrivals or fresh_connections
+    )
     async with aiohttp.ClientSession(connector=connector, timeout=timeout, **options) as session:
         async with asyncio.timeout(450):
             while True:
@@ -240,14 +244,14 @@ async def run(shell, path, repeats, *, arrivals=False):
                     print("WINDOW", case, i, replay.summarize(trial), flush=True)
                     trials.append(trial)
             return trials
-        for case in CASES:
-            await measure(session, case, 0, warm=True)
+        for case in cases:
+            await measure(session, case, 0, warm=True, cases=cases, model=model)
             print("WARM", case, flush=True)
         trials = []
         for i in range(1, repeats + 1):
-            for case in CASES:
-                trial = await measure(session, case, i)
-                print("WINDOW", case, i, summarize(trial), flush=True)
+            for case in cases:
+                trial = await measure(session, case, i, cases=cases, model=model)
+                print("WINDOW", case, i, summarize(trial, cases=cases), flush=True)
                 trials.append(trial)
         return trials
 
