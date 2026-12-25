@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Record an ordered BF16 to MXFP8 load on each local TP or EP rank."""
+"""Record an ordered BF16 to MXFP8 or INT8 load on each local TP or EP rank."""
 
 import argparse
 import hashlib
@@ -12,20 +12,28 @@ from tools.profiling.verify_qwen35_mxfp8_moe import expert_ids
 
 
 class ParallelAudit:
-    def inspect_loaded_weights(self):
+    def inspect_loaded_weights(self, scheme="mxfp8"):
         """Hash final storage after closing the load-only memory measurement."""
         import torch
 
+        from vllm_ascend.quantization.methods.online.int8 import AscendOnlineInt8LinearMethod
+        from vllm_ascend.quantization.methods.online.int8_moe import AscendOnlineInt8MoEMethod
         from vllm_ascend.quantization.methods.online.linear import AscendOnlineLinearMethod
         from vllm_ascend.quantization.methods.online.moe import AscendOnlineFusedMoEMethod
 
+        if scheme == "int8":
+            linear, moe = AscendOnlineInt8LinearMethod, AscendOnlineInt8MoEMethod
+            types = (torch.int8, torch.bfloat16)
+        else:
+            linear, moe = AscendOnlineLinearMethod, AscendOnlineFusedMoEMethod
+            types = (torch.float8_e4m3fn, torch.uint8)
         projections = {}
         experts = {}
         for name, module in self.model_runner.model.named_modules():
             method = getattr(module, "quant_method", None)
-            if isinstance(method, AscendOnlineLinearMethod):
+            if isinstance(method, linear):
                 keys = ("weight",)
-            elif isinstance(method, AscendOnlineFusedMoEMethod):
+            elif isinstance(method, moe):
                 keys = ("w13_weight", "w2_weight")
                 experts[name] = expert_ids(module)
             else:
@@ -33,12 +41,7 @@ class ParallelAudit:
             for key in keys:
                 weight = getattr(module, key)
                 scale = getattr(module, key + "_scale")
-                if (
-                    weight.dtype != torch.float8_e4m3fn
-                    or scale.dtype != torch.uint8
-                    or weight.device.type != "npu"
-                    or weight.device != scale.device
-                ):
+                if (weight.dtype, scale.dtype) != types or weight.device.type != "npu" or weight.device != scale.device:
                     raise ValueError(f"Unpacked target {name}.{key}")
                 unit = name if key == "weight" else f"{name}.{key}"
                 projections[unit] = dict(
@@ -63,9 +66,11 @@ def run(args):
         name: hashlib.sha256((args.model / name).read_bytes()).hexdigest()
         for name in ("config.json", "model.safetensors.index.json", "tokenizer.json")
     }
-    recipe = {"linear": "mxfp8"}
+    from tools.profiling.verify_qwen3_int8 import RECIPE
+
+    recipe = dict(RECIPE) if args.scheme == "int8" else {"linear": "mxfp8"}
     if moe:
-        recipe.update(moe="mxfp8", ignore=["visual.*"])
+        recipe.update(moe=recipe["linear"], ignore=["visual.*"])
     worker = "ParallelLoadWorker" if args.control else "ParallelTraceWorker"
     llm = LLM(
         model=str(args.model),
@@ -97,7 +102,7 @@ def run(args):
             [(x["rank"], x["device"], x["after"]["peak_allocated"], len(x.get("units", {}))) for x in loads],
             flush=True,
         )
-        audits = [json.loads(x) for x in llm.collective_rpc("inspect_loaded_weights")]
+        audits = [json.loads(x) for x in llm.collective_rpc("inspect_loaded_weights", args=(args.scheme,))]
         prompts = [
             llm.get_tokenizer().apply_chat_template(
                 [{"role": "user", "content": q}], tokenize=False, add_generation_prompt=True, enable_thinking=False
@@ -117,6 +122,7 @@ def run(args):
         return dict(
             cards=cards,
             model=args.model_kind,
+            scheme=args.scheme,
             ep=args.ep,
             control=args.control,
             hashes=hashes,
@@ -133,6 +139,7 @@ if __name__ == "__main__":
     p.add_argument("model", type=Path)
     p.add_argument("model_kind", choices=("dense", "moe"), help="Qwen3-8B or Qwen3.5-35B-A3B")
     p.add_argument("output", type=Path)
+    p.add_argument("--scheme", choices=("mxfp8", "int8"), default="mxfp8")
     p.add_argument("--ep", action="store_true")
     p.add_argument("--control", action="store_true", help="Only measure allocator highs, without conversion probes")
     args = p.parse_args()

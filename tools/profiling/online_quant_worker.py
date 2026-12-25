@@ -10,7 +10,7 @@ from vllm.model_executor.model_loader import default_loader
 from vllm.model_executor.model_loader.reload import layerwise
 
 from tools.profiling.online_quant_memory import match_allocations
-from vllm_ascend.quantization.methods.online import hif8_linear, hif8_moe, linear, moe
+from vllm_ascend.quantization.methods.online import hif8_linear, hif8_moe, int8, int8_moe, linear, moe
 from vllm_ascend.worker.worker import NPUWorker
 
 
@@ -35,9 +35,19 @@ class SourceTrace:
 
     def materialize_source(self, layer, info):
         method = getattr(layer, "quant_method", None)
-        if isinstance(method, (linear.AscendOnlineLinearMethod, hif8_linear.AscendOnlineHiF8LinearMethod)):
+        if isinstance(
+            method,
+            (
+                linear.AscendOnlineLinearMethod,
+                hif8_linear.AscendOnlineHiF8LinearMethod,
+                int8.AscendOnlineInt8LinearMethod,
+            ),
+        ):
             name, keys = layer.prefix, ("weight",)
-        elif isinstance(method, (moe.AscendOnlineFusedMoEMethod, hif8_moe.AscendOnlineHiF8MoEMethod)):
+        elif isinstance(
+            method,
+            (moe.AscendOnlineFusedMoEMethod, hif8_moe.AscendOnlineHiF8MoEMethod, int8_moe.AscendOnlineInt8MoEMethod),
+        ):
             name, keys = layer.layer_name, ("w13_weight", "w2_weight")
         else:
             return self.materialize(layer, info)
@@ -84,12 +94,12 @@ class SourceTrace:
     def observe_quantize(self, weight, scale_alg):
         return self.record_conversion(self.quantize, weight, scale_alg)
 
-    def record_conversion(self, fn, weight, *args):
+    def record_conversion(self, fn, weight, *args, **kwargs):
         key = self.current.get(weight.data_ptr())
         if key is None or "conversion" in self.units[key]:
             raise RuntimeError(f"{self.current}: extra BF16 copy or repeated conversion")
         unit = self.units[key]
-        result = fn(weight, *args)
+        result = fn(weight, *args, **kwargs)
         self.last_read = torch.npu.Event()
         self.last_read.record()
         unit["conversion"] = torch.npu.memory_allocated()
@@ -104,9 +114,20 @@ class SourceTrace:
         stack.enter_context(patch.object(layerwise, "materialize_layer", self.materialize_source))
         stack.enter_context(patch.object(linear, "_mx_quantize", self.observe_quantize))
         stack.enter_context(patch.object(moe, "_mx_quantize", self.observe_quantize))
+        # Both INT8 users import the same encoder, but the expert path
+        # has a separate module binding and takes a flattened view.
+        quantize = int8.quantize_with_maxima
+
+        def track_int8(*args, **kwargs):
+            return self.record_conversion(quantize, *args, **kwargs)
+
+        stack.enter_context(patch.object(int8, "quantize_with_maxima", track_int8))
+        stack.enter_context(patch.object(int8_moe, "quantize_with_maxima", track_int8))
         encode = hif8_linear.encode_linear
         stack.enter_context(
-            patch.object(hif8_linear, "encode_linear", lambda *args: self.record_conversion(encode, *args))
+            patch.object(
+                hif8_linear, "encode_linear", lambda *args, **kwargs: self.record_conversion(encode, *args, **kwargs)
+            )
         )
         # Expert preparation flattens [E,N,K] to [E*N,K]. A copy would
         # change the data pointer and fail the source-identity check.
@@ -176,6 +197,14 @@ class LoadPeakWorker(NPUWorker):
                 and module.weight_scale.dtype == torch.uint8
                 and module.weight.device.type == module.weight_scale.device.type == "npu"
             ]
+            self.report["converted"].extend(
+                name
+                for name, module in model.named_modules()
+                if isinstance(getattr(module, "quant_method", None), int8.AscendOnlineInt8LinearMethod)
+                and module.weight.dtype == torch.int8
+                and module.weight_scale.dtype == torch.bfloat16
+                and module.weight.device.type == module.weight_scale.device.type == "npu"
+            )
             return model
 
         with patch.object(loader, "load_model", measure):

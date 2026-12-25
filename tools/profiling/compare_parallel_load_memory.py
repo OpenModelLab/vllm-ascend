@@ -111,20 +111,24 @@ def check_lifetimes(load, shapes, experts, *, check_fragments=check_qwen_fragmen
     )
 
 
-def check_projections(audit, shapes):
+def check_projections(audit, shapes, scheme="mxfp8"):
     rows = {name.replace(".experts.routed_experts.", ".experts."): v for name, v in audit["projections"].items()}
     if len(rows) != len(audit["projections"]) or rows.keys() != shapes.keys():
         raise ValueError("Missing or extra online targets")
     for key, shape in shapes.items():
         *group, n, k = shape
         row = rows[key]
-        if row["weight_shape"] != [*group, k, n] or row["scale_shape"] != [*group, k // 64, n, 2]:
+        scale_shape = [*group, n] if scheme == "int8" else [*group, k // 64, n, 2]
+        if row["weight_shape"] != [*group, k, n] or row["scale_shape"] != scale_shape:
             raise ValueError(f"Bad kernel layout at {key}")
         if any(len(row[t]) != 64 or set(row[t]) - set("0123456789abcdef") for t in ("weight", "scale")):
             raise ValueError("Invalid digest")
 
 
 def compare(trace, control):
+    scheme = trace.get("scheme", "mxfp8")
+    if scheme not in ("mxfp8", "int8") or scheme != control.get("scheme", "mxfp8"):
+        raise ValueError("Unknown or inconsistent quantization scheme")
     for key in ("model", "cards", "ep", "hashes", "audits", "outputs"):
         if trace[key] != control[key]:
             raise ValueError(f"Trace/control mismatch in {key}")
@@ -161,7 +165,7 @@ def compare(trace, control):
     for rank, (load, baseline, audit) in enumerate(zip(trace["loads"], control["loads"], trace["audits"], strict=True)):
         if audit["rank"] != rank or audit["experts"].keys() != expert_names:
             raise ValueError("Missing rank or expert layer")
-        check_projections(audit, shapes)
+        check_projections(audit, shapes, scheme)
         for item in (load, baseline):
             if (item["rank"], item["world"], item["device"], item["loader"]) != (
                 rank,
@@ -171,7 +175,7 @@ def compare(trace, control):
             ):
                 raise ValueError("Unexpected worker, device or loader")
             if set(item["converted"]) != linear or len(item["converted"]) != len(linear) or item["hif8"]:
-                raise ValueError("Incomplete MXFP8 linear conversion")
+                raise ValueError(f"Incomplete {scheme} linear conversion")
             if not 0 < item["load_seconds"] < math.inf:
                 raise ValueError("Invalid elapsed time")
             before, after = item["before"], item["after"]
@@ -192,6 +196,7 @@ def compare(trace, control):
         output.append(
             dict(
                 model=model,
+                scheme=scheme,
                 world=world,
                 ep=ep,
                 card=cards[rank],
@@ -233,13 +238,24 @@ def mxfp8_storage(shapes):
     return logical, padding
 
 
+def int8_storage(shapes):
+    """Match OQ_SUMMARY: INT8 codes and per-row BF16 scale and offset."""
+    logical = padding = 0
+    for shape in shapes.values():
+        *group, n, k = shape
+        logical += math.prod(group) * n * (k + 4)
+        padding += math.prod(group) * k * (-n % 32)
+    return logical, padding
+
+
 def cross_check(rows, trace_log, control_log):
     """Reconcile production summaries with the independent allocator and shape records."""
     for mode, log in (("trace", trace_log), ("control", control_log)):
         reports = [json.loads(x.split("OQ_SUMMARY ", 1)[1]) for x in log.splitlines() if "OQ_SUMMARY " in x]
         reports.sort(key=lambda r: r["rank"])
         for row, record in zip(rows, reports, strict=True):
-            logical, padding = mxfp8_storage(expected_shapes(row["model"], row["world"], row["ep"]))
+            storage = int8_storage if row.get("scheme") == "int8" else mxfp8_storage
+            logical, padding = storage(expected_shapes(row["model"], row["world"], row["ep"]))
             if (
                 record["rank"] != row["rank"]
                 or record["phase"] != "load"
@@ -251,7 +267,7 @@ def cross_check(rows, trace_log, control_log):
                 or record["source_bytes"] != row["source_bytes"]
                 or record["target_bytes"] != logical + padding
             ):
-                raise ValueError("Summary disagrees with source or MXFP8 storage")
+                raise ValueError("Summary disagrees with source or target storage")
             row["logical_target_bytes"] = logical
             row["nz_padding_bytes"] = padding
             row["target_bytes"] = record["target_bytes"]

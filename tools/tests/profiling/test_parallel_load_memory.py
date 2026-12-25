@@ -12,6 +12,7 @@ from tools.profiling.compare_parallel_load_memory import (
     compare,
     cross_check,
     expected_shapes,
+    int8_storage,
     mxfp8_storage,
 )
 
@@ -245,3 +246,27 @@ def test_nz_padding_is_only_on_tp4_in_proj_ba(ep):
     assert mxfp8_storage({k: v for k, v in shapes.items() if not k.endswith("in_proj_ba")})[1] == 0
     with pytest.raises(ValueError, match="paired"):
         mxfp8_storage({"unsupported": [16, 96]})
+
+
+def test_int8_layout_and_scheme_consistency():
+    trace, control = pair()
+    trace["scheme"] = "int8"
+    with pytest.raises(ValueError, match="scheme"):
+        compare(trace, control)
+    control["scheme"] = "int8"
+    with pytest.raises(ValueError, match="layout"):
+        compare(trace, control)
+    for report in (trace, control):
+        for audit in report["audits"]:
+            for item in audit["projections"].values():
+                item["scale_shape"] = [item["weight_shape"][-1]]
+    assert all(r["scheme"] == "int8" and r["passed"] for r in compare(trace, control))
+
+
+@pytest.mark.parametrize(
+    "world,ep,total", [(2, True, 16875216640), (2, False, 16917159680), (4, True, 8444172160), (4, False, 8507086720)]
+)
+def test_int8_layout_storage(world, ep, total):
+    logical, padding = int8_storage(expected_shapes("moe", world, ep))
+    assert padding == (30 * 2048 * 16 if world == 4 else 0)
+    assert logical + padding == total
