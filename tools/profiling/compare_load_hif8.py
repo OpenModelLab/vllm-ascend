@@ -191,6 +191,53 @@ def prefetch_timings(trial, log):
     return elapsed
 
 
+def policy_summary(trial):
+    result = compare(trial)
+    rows = trial["rows"]
+    result["ranges"] = {}
+    for mode in MODES:
+        times = [row["seconds"] for row in rows if row["mode"] == mode]
+        result["ranges"][mode] = [min(times), max(times)]
+    # Drop the same complete round from each arm. This is a sensitivity
+    # diagnostic only. The verdict above always includes all six rounds.
+    omitted = []
+    for skip in range(1, len(ORDER) + 1):
+        mid = {
+            m: median(r["seconds"] for r in rows if r["mode"] == m and r["round"] != skip) for m in ("bf16", "online")
+        }
+        omitted.append(mid["online"] / mid["bf16"] - 1)
+    result["omit_round_vs_bf16"] = omitted
+    return result
+
+
+def compare_io_policies(lazy, prefetched, log):
+    """Compare two complete, independent cold suites measured on one device."""
+    if (
+        lazy.get("cache") != "cold"
+        or prefetched.get("cache") != "cold"
+        or lazy.get("prefetch", False)
+        or not prefetched.get("prefetch")
+    ):
+        raise ValueError("Expected cold lazy and prefetch suites, in that order")
+    baseline = policy_summary(lazy)
+    other = policy_summary(prefetched)
+    if lazy["meta"] != prefetched["meta"]:
+        raise ValueError("Checkpoint manifests differ between policies")
+    rows = lazy["rows"] + prefetched["rows"]
+    if len({r["card"] for r in rows}) != 1 or len({r["pid"] for r in rows}) != len(rows):
+        raise ValueError("Both policies require independent processes on the same card")
+    for mode in MODES:
+        samples = [r for r in rows if r["mode"] == mode]
+        if len({(r["pages"], tuple(r["tokens"])) for r in samples}) != 1:
+            raise ValueError(f"Changed page count or generated tokens for {mode}")
+    other["prefetch_seconds"] = prefetch_timings(prefetched, log)
+    return dict(
+        lazy=baseline,
+        prefetch=other,
+        prefetch_vs_lazy={m: other["medians"][m] / baseline["medians"][m] - 1 for m in MODES},
+    )
+
+
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("record", type=Path)
@@ -200,15 +247,25 @@ if __name__ == "__main__":
         action="store_true",
         help="Check an interrupted cold JSONL prefix without a timing verdict",
     )
+    cli.add_argument("--lazy-record", type=Path, help="Compare a complete prefetched run with a cold lazy run")
     args = cli.parse_args()
-    if args.incomplete_journal:
-        trial = read_cold_prefix(args.record)
-        result = partial_progress(trial)
+    if args.lazy_record:
+        if args.incomplete_journal or not args.prefetch_log:
+            cli.error("--lazy-record requires a complete run and --prefetch-log")
+        result = compare_io_policies(
+            json.loads(args.lazy_record.read_bytes()),
+            json.loads(args.record.read_bytes()),
+            args.prefetch_log.read_text(),
+        )
     else:
-        trial = json.loads(args.record.read_bytes())
-        result = compare(trial)
-    if bool(args.prefetch_log) != bool(trial.get("prefetch")):
-        cli.error("Supply --prefetch-log only and always for prefetch suites")
-    if args.prefetch_log:
-        result["prefetch_seconds"] = prefetch_timings(trial, args.prefetch_log.read_text())
+        if args.incomplete_journal:
+            trial = read_cold_prefix(args.record)
+            result = partial_progress(trial)
+        else:
+            trial = json.loads(args.record.read_bytes())
+            result = compare(trial)
+        if bool(args.prefetch_log) != bool(trial.get("prefetch")):
+            cli.error("Supply --prefetch-log only and always for prefetch suites")
+        if args.prefetch_log:
+            result["prefetch_seconds"] = prefetch_timings(trial, args.prefetch_log.read_text())
     print(json.dumps(result, indent=2, allow_nan=False))

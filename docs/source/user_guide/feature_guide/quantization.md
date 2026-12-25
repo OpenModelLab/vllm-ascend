@@ -702,6 +702,16 @@ sections for successful launches in the original schedule order.
 The verifier checks the thread and block settings, progress counts,
 completion and the correspondence between the log and recorded trials.
 
+To compare the two policies, run both full suites on the same host,
+device and filesystem with identical software and checkpoints. Pass
+`--lazy-record cold.json` to the prefetch comparison command above.
+The tool checks checkpoint hashes, card number, process IDs, page
+counts, outputs and the prefetch log. Verify host and filesystem
+placement separately. The result includes per-mode ranges and median
+changes, plus six estimates that each omit one complete round. Only
+the full six-round medians determine the 20% verdict for each policy.
+Changes between runs can also reflect competing disk or CPU activity.
+
 On network storage the check covers the Linux client file-page cache.
 Server caches, read-ahead and competing I/O can affect the result.
 Report cold and warm medians separately, with the backing storage and

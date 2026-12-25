@@ -525,6 +525,7 @@ def test_verify_cold_prefetch_logs(moe):
     log = "\n".join(lines)
     assert compare(trial)["within_20pct"]
     assert prefetch_timings(trial, log) == [4.5] * 18
+    check_policy_comparison(trial, log)
     for error in (
         "START 1 bf16",
         "num_threads=2",
@@ -585,3 +586,42 @@ def test_incomplete_journal_never_returns_verdict(tmp_path, boundary):
     trial["rows"] = data["rows"]
     with pytest.raises(ValueError, match="incomplete"):
         partial_progress(trial)
+
+
+def check_policy_comparison(trial, log):
+    from copy import deepcopy
+
+    from tools.profiling.bench_load_hif8 import config
+    from tools.profiling.compare_load_hif8 import compare_io_policies
+
+    lazy = deepcopy(trial)
+    lazy["prefetch"] = False
+    for row in lazy["rows"]:
+        row.update(pid=row["pid"] + 100, config=config(row["mode"], row["moe"], cold=True))
+        if row["mode"] == "online":
+            row.update(seconds=15 if row["round"] < 4 else 13, init_s=19)
+    result = compare_io_policies(lazy, trial, log)
+    assert result["prefetch"]["within_20pct"] and not result["lazy"]["within_20pct"]
+    assert result["lazy"]["ranges"]["online"] == [13, 15]
+    assert result["lazy"]["omit_round_vs_bf16"] == pytest.approx([0.3] * 3 + [0.5] * 3)
+    assert result["prefetch_vs_lazy"] == pytest.approx(dict(bf16=0, offline=0, online=12 / 14 - 1))
+    assert result["prefetch"]["prefetch_seconds"] == [4.5] * 18
+    with pytest.raises(ValueError, match="order"):
+        compare_io_policies(trial, lazy, log)
+    with pytest.raises(ValueError, match="prefetch"):
+        compare_io_policies(lazy, trial, log.replace("finished in", "incomplete", 1))
+    for reason in ["manifest", "card", "pid", "tokens", "order"]:
+        bad = deepcopy(lazy)
+        if reason == "manifest":
+            bad["meta"]["offline"]["index"] = "f" * 64
+        elif reason == "card":
+            for r in bad["rows"]:
+                r["card"] = "0"
+        elif reason == "pid":
+            bad["rows"][0]["pid"] = trial["rows"][0]["pid"]
+        elif reason == "tokens":
+            bad["rows"][0]["tokens"][0] = 77
+        else:
+            bad["rows"].pop()
+        with pytest.raises(ValueError, match="processes" if reason == "pid" else reason):
+            compare_io_policies(bad, trial, log)
