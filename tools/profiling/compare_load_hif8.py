@@ -156,23 +156,104 @@ def compare(trial):
     )
 
 
-def prefetch_timings(trial, log):
-    """Check the actual background reads for each launch, including short shard lists."""
-    if not trial.get("prefetch") or "Failed to prefetch" in log:
-        raise ValueError("Expected a successful prefetch suite")
+def trial_logs(trial, log):
     # The runner prints START before launching each child, and TRIAL only
     # after the child exits. That includes work finishing after load_weights.
     groups = re.split(r"(?m)^START (\d+) (bf16|online|offline)\s*$", log)[1:]
     if len(groups) != 3 * len(trial["rows"]):
-        raise ValueError("Missing prefetch trial log")
-    elapsed = []
+        raise ValueError("Missing trial log")
     for i, row in enumerate(trial["rows"]):
         number, mode, lines = groups[3 * i : 3 * i + 3]
         end = re.findall(r"(?m)^TRIAL (\d+) (\w+) ([\d.]+) (\d+)\s*$", lines)
         if (int(number), mode) != (row["round"], row["mode"]) or end != [
             (number, mode, str(row["seconds"]), str(row["peak"]))
         ]:
-            raise ValueError("Mismatched prefetch trial log")
+            raise ValueError("Mismatched trial log")
+        # The child is already gone at TRIAL. Trailing messages cannot
+        # prove model conversion or a completed background read.
+        yield row, re.split(r"(?m)^TRIAL ", lines, maxsplit=1)[0]
+
+
+def audit_conversions(trial, log):
+    """Cross-check HiF8 load events against independent projection sizes."""
+    validate(trial)
+    moe = trial["rows"][0]["moe"]
+    # Each fused expert module owns a pair of 3-D weights. Count the
+    # pair once for dispatch, but include both tensors in the byte totals.
+    weights = shapes(moe)
+    experts = {k.rsplit(".", 1)[0] for k, v in weights.items() if len(v) == 3}
+    linear = sum(len(v) == 2 for v in weights.values())
+    schemes = {"AscendW8A8HIF8LinearMethod": linear}
+    if experts:
+        schemes["AscendW8A8HIF8FusedMoEMethod"] = len(experts)
+    elements = sum(math.prod(v) for v in weights.values())
+    channels = sum(math.prod(v[:-2]) * v[-1] for v in weights.values())
+    source = 2 * elements
+    target = elements + 6 * channels
+    expected = dict(
+        status="ok",
+        phase="load",
+        rank=0,
+        device="npu:0",
+        error_type=None,
+        converted=sum(schemes.values()),
+        targets=sum(schemes.values()),
+        schemes=schemes,
+        existing_repack=0,
+        failed=0,
+        stats_errors=0,
+        source_bytes=source,
+        target_bytes=target,
+    )
+    if log.count("OQ_SUMMARY ") != len(ORDER):
+        raise ValueError("Expected one summary per online launch")
+    records = []
+    for row, lines in trial_logs(trial, log):
+        events = [line for line in lines.splitlines() if "OQ_SUMMARY " in line]
+        if len(events) != int(row["mode"] == "online"):
+            raise ValueError("Unexpected summary count for load mode")
+        if not events:
+            continue
+        prefix, payload = events[0].split("OQ_SUMMARY ", 1)
+        if f"(MainProcess pid={row['pid']})" not in prefix:
+            raise ValueError("Mismatched summary process")
+        event = json.loads(payload)
+        for key, value in expected.items():
+            if key not in event or event[key] != value or type(event[key]) is not type(value):
+                raise ValueError(f"Unexpected {key} in round {row['round']}")
+        if [json.loads(entry) for entry in event["recipes"]] != [row["config"]["quantization_config"]["linear"]]:
+            raise ValueError("Unexpected conversion recipe")
+        if not target <= row["allocated"] <= row["peak"]:
+            raise ValueError("Final allocation does not cover the target tensors")
+        records.append(
+            dict(
+                round=row["round"],
+                pid=row["pid"],
+                final_bytes=row["allocated"],
+                other_bytes=row["allocated"] - target,
+                peak_bytes=row["peak"],
+            )
+        )
+    return dict(
+        linear=linear,
+        expert_modules=len(experts),
+        tensors=len(weights),
+        source_bytes=source,
+        code_bytes=elements,
+        scale_bytes=4 * channels,
+        offset_bytes=2 * channels,
+        target_bytes=target,
+        records=records,
+    )
+
+
+def prefetch_timings(trial, log):
+    """Check the actual background reads for each launch, including short shard lists."""
+    if not trial.get("prefetch") or "Failed to prefetch" in log:
+        raise ValueError("Expected a successful prefetch suite")
+    elapsed = []
+    for row, lines in trial_logs(trial, log):
+        mode = row["mode"]
         starts = re.findall(r"into page cache started .*num_threads=(\d+), block_size=(\d+) bytes", lines)
         finishes = re.findall(r"into page cache finished in ([\d.]+)s", lines)
         files = trial["meta"]["offline" if mode == "offline" else "source"]["files"]
@@ -248,7 +329,12 @@ if __name__ == "__main__":
         help="Check an interrupted cold JSONL prefix without a timing verdict",
     )
     cli.add_argument("--lazy-record", type=Path, help="Compare a complete prefetched run with a cold lazy run")
+    cli.add_argument(
+        "--audit-log", type=Path, help="Audit conversion totals for one complete run using its benchmark log"
+    )
     args = cli.parse_args()
+    if args.audit_log and (args.lazy_record or args.incomplete_journal or args.prefetch_log):
+        cli.error("Use --audit-log alone with one complete record")
     if args.lazy_record:
         if args.incomplete_journal or not args.prefetch_log:
             cli.error("--lazy-record requires a complete run and --prefetch-log")
@@ -264,7 +350,12 @@ if __name__ == "__main__":
         else:
             trial = json.loads(args.record.read_bytes())
             result = compare(trial)
-        if bool(args.prefetch_log) != bool(trial.get("prefetch")):
+        if args.audit_log:
+            log = args.audit_log.read_text()
+            result["conversions"] = audit_conversions(trial, log)
+            if trial.get("prefetch"):
+                result["prefetch_seconds"] = prefetch_timings(trial, log)
+        elif bool(args.prefetch_log) != bool(trial.get("prefetch")):
             cli.error("Supply --prefetch-log only and always for prefetch suites")
         if args.prefetch_log:
             result["prefetch_seconds"] = prefetch_timings(trial, args.prefetch_log.read_text())

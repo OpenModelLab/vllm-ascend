@@ -625,3 +625,70 @@ def check_policy_comparison(trial, log):
             bad["rows"].pop()
         with pytest.raises(ValueError, match="processes" if reason == "pid" else reason):
             compare_io_policies(bad, trial, log)
+
+
+@pytest.mark.parametrize("moe", [False, True])
+def test_hif8_load_summary_matches_pid_shapes_and_bytes(moe):
+    import json
+
+    from tools.profiling.compare_load_hif8 import audit_conversions
+
+    trial = warm_trial(moe)
+    source, target = (67242557440, 33814027520) if moe else (13891534848, 6954172416)
+    schemes = {"AscendW8A8HIF8LinearMethod": 190 if moe else 144}
+    if moe:
+        schemes["AscendW8A8HIF8FusedMoEMethod"] = 40
+    event = dict(
+        status="ok",
+        phase="load",
+        rank=0,
+        device="npu:0",
+        error_type=None,
+        schemes=schemes,
+        converted=230 if moe else 144,
+        targets=230 if moe else 144,
+        existing_repack=0,
+        failed=0,
+        stats_errors=0,
+        source_bytes=source,
+        target_bytes=target,
+        recipes=[json.dumps({"weight": "hif8_per_channel_static", "activation": "hif8_per_tensor_dynamic"})],
+    )
+    lines = []
+    for r in trial["rows"]:
+        r.update(allocated=target + 100, peak=target + 120)
+        lines.append(f"START {r['round']} {r['mode']}")
+        if r["mode"] == "online":
+            lines.append(f"(MainProcess pid={r['pid']}) INFO OQ_SUMMARY {json.dumps(event)}")
+        lines.append(f"TRIAL {r['round']} {r['mode']} {r['seconds']} {r['peak']}")
+    log = "\n".join(lines)
+    summary = audit_conversions(trial, log)
+    assert summary["source_bytes"] == source and summary["target_bytes"] == target
+    assert summary["tensors"] == (270 if moe else 144)
+    assert len(summary["records"]) == 6 and all(r["other_bytes"] == 100 for r in summary["records"])
+    for key, bad in dict(
+        source_bytes=source - 1,
+        target_bytes=target - 1,
+        failed=1,
+        targets=0,
+        phase="update",
+        recipes=[],
+        schemes={},
+        existing_repack=1,
+        stats_errors=1,
+        converted=0,
+    ).items():
+        with pytest.raises(ValueError):
+            audit_conversions(trial, log.replace(json.dumps(event), json.dumps({**event, key: bad}), 1))
+    with pytest.raises(ValueError, match="process"):
+        audit_conversions(trial, log.replace("pid=", "pid=9", 1))
+    with pytest.raises(ValueError, match="summary"):
+        audit_conversions(trial, log.replace("OQ_SUMMARY ", "", 1))
+    moved = lines.copy()
+    event_index = next(i for i, line in enumerate(moved) if "OQ_SUMMARY " in line)
+    moved[event_index], moved[event_index + 1] = moved[event_index + 1], moved[event_index]
+    with pytest.raises(ValueError, match="summary"):
+        audit_conversions(trial, "\n".join(moved))
+    trial["rows"][1]["allocated"] = target - 1
+    with pytest.raises(ValueError, match="allocation"):
+        audit_conversions(trial, log)

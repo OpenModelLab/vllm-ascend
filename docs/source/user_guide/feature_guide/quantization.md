@@ -712,6 +712,15 @@ changes, plus six estimates that each omit one complete round. Only
 the full six-round medians determine the 20% verdict for each policy.
 Changes between runs can also reflect competing disk or CPU activity.
 
+To cross-check the actual conversions, save the complete benchmark log
+including process IDs. Run `python -B -m tools.profiling.compare_load_hif8 cold.json --audit-log cold.log`
+on a single full suite. For a prefetched suite use its own JSON and log
+with the same option. This also checks background reads. Each online
+child must emit one matching load summary. Fused expert pairs count as
+one module and two weight tensors. Reported tensor bytes include HiF8
+codes, FP32 scales and BF16 offsets. The device allocation also includes
+unconverted layers and other buffers. Keep these figures separate.
+
 On network storage the check covers the Linux client file-page cache.
 Server caches, read-ahead and competing I/O can affect the result.
 Report cold and warm medians separately, with the backing storage and
