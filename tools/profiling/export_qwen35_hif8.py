@@ -90,6 +90,12 @@ def transform(keys, read):
     return outputs
 
 
+def write_manifest(path, data):
+    # The source groups are sets. Re-exporting the same tensors in another
+    # process must not change the index or description due to hash seeding.
+    path.write_text(json.dumps(data, sort_keys=True), encoding="utf-8")
+
+
 @contextmanager
 def reference(src):
     """Hold private, anonymous Linux files only for the duration of the run."""
@@ -159,8 +165,8 @@ def reference(src):
             ) and file.suffix in (".json", ".jinja", ".txt"):
                 shutil.copyfile(file, root / file.name)
         (root / "config.json").write_text(json.dumps(cfg))
-        (root / "quant_model_description.json").write_text(json.dumps(desc))
-        (root / idx).write_text(json.dumps(dict(metadata=dict(total_size=total), weight_map=out)))
+        write_manifest(root / "quant_model_description.json", desc)
+        write_manifest(root / idx, dict(metadata=dict(total_size=total), weight_map=out))
         torch.npu.empty_cache()
         print("EXPORTED", count, total, flush=True)
         yield root

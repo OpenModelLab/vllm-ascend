@@ -677,6 +677,14 @@ Use the same device and checkpoint. Resume requires an incomplete,
 ordered journal and matching hashes for the restored files and
 metadata. The result records where the new private copies begin.
 
+To check an interrupted cold run without assigning a pass or fail, run
+`python -B -m tools.profiling.compare_load_hif8 cold.jsonl --incomplete-journal`.
+For prefetch, also pass `--prefetch-log` with only the completed sections.
+This reports counts and the next scheduled launch. Full comparisons
+still require all 18 starts. The Qwen3.5 reference exporter now sorts
+JSON keys to keep the index stable across processes. If a journal from
+an earlier exporter has a different index digest, start a fresh suite.
+
 To test host prefetch, repeat the entire cold suite with a new output
 name. Capture the log for verification. The two background threads read
 16 MiB blocks for all three modes. The time spent prefetching overlaps

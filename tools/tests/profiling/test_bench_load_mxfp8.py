@@ -539,3 +539,49 @@ def test_verify_cold_prefetch_logs(moe):
     trial["rows"][2]["config"]["safetensors_load_strategy"] = "lazy"
     with pytest.raises(ValueError, match="launch settings"):
         compare(trial)
+
+
+def test_reexport_manifest_stable_for_nested_tensor_maps(tmp_path):
+    import json
+
+    from tools.profiling.export_qwen35_hif8 import write_manifest
+
+    path = tmp_path / "index.json"
+    data = {"weight_map": {"z": "2", "a": "1"}, "metadata": {"total_size": 8}}
+    write_manifest(path, data)
+    content = path.read_bytes()
+    write_manifest(path, {"metadata": data["metadata"], "weight_map": {"a": "1", "z": "2"}})
+    assert path.read_bytes() == content
+    assert json.loads(content) == data
+    data["weight_map"]["a"] = "2"
+    write_manifest(path, data)
+    assert path.read_bytes() != content
+
+
+@pytest.mark.parametrize("boundary", [1, 10, 16, 17])
+def test_incomplete_journal_never_returns_verdict(tmp_path, boundary):
+    import json
+
+    from tools.profiling.bench_load_hif8 import config, read_cold_prefix
+    from tools.profiling.compare_load_hif8 import compare, partial_progress
+
+    data = warm_trial(True)
+    for row in data["rows"]:
+        row.update(config=config(row["mode"], True, cold=True), resident=0)
+    p = tmp_path / "trial.jsonl"
+    p.write_text("\n".join(map(json.dumps, [data["meta"], *data["rows"][:boundary]])))
+    trial = read_cold_prefix(p)
+    status = partial_progress(trial)
+    assert status["status"] == "incomplete" and status["completed"] == boundary
+    assert status["complete_rounds"] == boundary // 3
+    assert sum(status["counts"].values()) == boundary
+    assert status["next_mode"] == data["rows"][boundary]["mode"]
+    assert "within_20pct" not in status and "vs_bf16" not in status
+    with pytest.raises(ValueError, match="order"):
+        compare(trial)
+    trial["rows"][-1]["resident"] = trial["rows"][-1]["pages"]
+    with pytest.raises(ValueError, match="file pages"):
+        partial_progress(trial)
+    trial["rows"] = data["rows"]
+    with pytest.raises(ValueError, match="incomplete"):
+        partial_progress(trial)

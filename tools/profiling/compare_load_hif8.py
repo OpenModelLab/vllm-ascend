@@ -8,7 +8,7 @@ import re
 from pathlib import Path
 from statistics import median
 
-from tools.profiling.bench_load_hif8 import METHODS, MODES, ORDER, config, shapes
+from tools.profiling.bench_load_hif8 import METHODS, MODES, ORDER, config, read_cold_prefix, shapes
 
 
 def expected_layout(moe, mode):
@@ -122,6 +122,25 @@ def validate(trial, *, prefix=False):
         raise ValueError("HiF8 generation mismatch")
 
 
+def partial_progress(trial):
+    """Report completed launches without a verdict for unbalanced schedules."""
+    if trial.get("cache") != "cold":
+        raise ValueError("Expected a cold journal")
+    validate(trial, prefix=True)
+    rows = trial["rows"]
+    schedule = [(i, m) for i, order in enumerate(ORDER, 1) for m in order]
+    next_round, next_mode = schedule[len(rows)]
+    return dict(
+        status="incomplete",
+        completed=len(rows),
+        planned=len(schedule),
+        complete_rounds=len(rows) // len(MODES),
+        counts={m: sum(r["mode"] == m for r in rows) for m in MODES},
+        next_round=next_round,
+        next_mode=next_mode,
+    )
+
+
 def compare(trial):
     validate(trial)
     rows = trial["rows"]
@@ -176,9 +195,18 @@ if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("record", type=Path)
     cli.add_argument("--prefetch-log", type=Path, help="Complete benchmark stdout and stderr for prefetch runs")
+    cli.add_argument(
+        "--incomplete-journal",
+        action="store_true",
+        help="Check an interrupted cold JSONL prefix without a timing verdict",
+    )
     args = cli.parse_args()
-    trial = json.loads(args.record.read_bytes())
-    result = compare(trial)
+    if args.incomplete_journal:
+        trial = read_cold_prefix(args.record)
+        result = partial_progress(trial)
+    else:
+        trial = json.loads(args.record.read_bytes())
+        result = compare(trial)
     if bool(args.prefetch_log) != bool(trial.get("prefetch")):
         cli.error("Supply --prefetch-log only and always for prefetch suites")
     if args.prefetch_log:

@@ -256,24 +256,36 @@ def trial(args):
         llm.llm_engine.engine_core.shutdown(timeout=30)
 
 
-def resume_cold(path, meta, moe, card, *, prefetch=False):
-    """Accept only a verified prefix from the same device and byte-identical files."""
-    from tools.profiling.compare_load_hif8 import validate
-
+def read_cold_prefix(path):
+    """Normalize the legacy manifest-only journal and the version with stage identities."""
     records = path.read_bytes().splitlines()
     if len(records) < 2:
         raise ValueError("Empty checkpoint journal")
     header = json.loads(records[0])
     rows = [json.loads(r) for r in records[1:]]
     # Early cold journals carried only the manifest in their header.
-    if header.get("prefetch", False) != prefetch:
+    return dict(
+        meta=header.get("meta", header),
+        rows=rows,
+        cache="cold",
+        stages=header.get("stages", []),
+        prefetch=header.get("prefetch", False),
+    )
+
+
+def resume_cold(path, meta, moe, card, *, prefetch=False):
+    """Accept only a verified prefix from the same device and byte-identical files."""
+    from tools.profiling.compare_load_hif8 import validate
+
+    trial = read_cold_prefix(path)
+    if trial["prefetch"] != prefetch:
         raise ValueError("Changed prefetch policy")
-    if header.get("meta", header) != meta:
+    if trial["meta"] != meta:
         raise ValueError("Checkpoint files changed since the previous run")
+    rows, stages = trial["rows"], trial["stages"]
     if rows[0]["card"] != card or rows[0]["moe"] != moe:
         raise ValueError("Changed device or model")
-    stages = header.get("stages", [])
-    validate(dict(meta=meta, rows=rows, cache="cold", stages=stages, prefetch=prefetch), prefix=True)
+    validate(trial, prefix=True)
     if not stages:
         ids = {("offline" if r["mode"] == "offline" else "source"): r["identity"] for r in rows}
         if "offline" not in ids:
