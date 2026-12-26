@@ -631,6 +631,38 @@ operator signatures and counts inside and outside the graph. Inspect
 unmatched signatures in the raw counters before interpreting differences.
 These are closed-loop engine trials, not a request-rate or service SLA test.
 
+#### Measure paired streaming requests with the output head enabled
+
+Prepare the matching offline reference as above. Use one idle A5 that
+can hold two independent servers with 8 GiB of KV cache each. Run from
+the repository root with a short scratch path for Unix sockets.
+
+```bash
+set -eu
+umask 077
+export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+export ASCEND_RT_VISIBLE_DEVICES="${CARD:?}"
+export VLLM_WORKER_MULTIPROC_METHOD=spawn VLLM_ENABLE_V1_MULTIPROCESSING=1
+s="${SCHEME:?int8 or mxfp8}"
+dir="${SCRATCH:?}/joint-$s"
+python -B -m tools.profiling.bench_joint_stream "${MODEL:?}" "$dir/ref" "$s" online "$dir/http"
+python -B -m tools.profiling.compare_joint_stream "$dir/http/run.json" "$dir/http.json"
+```
+
+The fourth argument chooses which server starts first. For a second run
+choose `offline` and fresh output paths. The two services use separate
+Unix sockets. Only one receives traffic per window. The worker snapshots
+145 quantized modules and checks addresses on the first decode replay.
+The timing loop runs after warmup and excludes startup.
+
+For each workload, three seeds and both request orders give six pairs
+of windows. Compare the median of paired throughput ratios with the
+ratio from total durations. With fixed arrivals, check send delays, time
+to first token, per-token time, request tail latency and time to drain
+the queue. Low offered loads can mask capacity differences. Output
+lengths are fixed for timing. Token digests test repeatability and do
+not measure answer quality.
+
 #### Quantify single-request INT8 variation using two offline controls
 
 Use the same offline reference and one idle A5 with enough free memory
