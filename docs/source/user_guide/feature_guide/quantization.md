@@ -459,6 +459,59 @@ was one of the four options. Wins and losses use only the questions
 scored by the corresponding variant. Repeat sampling with multiple seeds
 before drawing conclusions about model quality.
 
+#### Compare quantized GPQA generation and BF16 prefix replay
+
+Use the Qwen3-8B BF16 checkpoint, the original 198 GPQA Diamond questions
+and the same TP1 settings as the thinking diagnostic above. Each engine
+needs room for 64 GiB of KV cache plus weights and runtime buffers.
+The following commands run sequentially on a single idle A5. Choose
+a private, empty scratch location. The BF16 JSON includes the reasoning
+prefixes needed for replay. All private JSON files contain sensitive
+evaluation data. Keep them local and delete them after aggregation.
+
+```bash
+set -eu
+umask 077
+export ASCEND_RT_VISIBLE_DEVICES="${CARD:?}"
+export VLLM_WORKER_MULTIPROC_METHOD=spawn VLLM_ENABLE_V1_MULTIPROCESSING=1
+out="${SCRATCH:?}/gpqa-quantized"
+mkdir "$out"
+for part in 0 1; do
+    python -B -u -m tools.profiling.audit_gpqa_thought "${MODEL:?}" "${DATA:?}" "$out/bf16-$part" "$part" 2 --save-prefixes
+    for scheme in int8 mxfp8; do
+        python -B -u -m tools.profiling.audit_gpqa_thought "$MODEL" "$DATA" "$out/$scheme-$part" "$part" 2 --scheme "$scheme"
+        python -B -u -m tools.profiling.audit_gpqa_thought "$MODEL" "$DATA" "$out/$scheme-replay-$part" "$part" 2 --scheme "$scheme" --replay "$out/bf16-$part/private.json"
+    done
+done
+python -B -m tools.profiling.compare_gpqa_quantized "$out/summary.json" \
+    --bf16 "$out"/bf16-[01]/private.json \
+    --int8 "$out"/int8-[01]/private.json --mxfp8 "$out"/mxfp8-[01]/private.json \
+    --int8-replay "$out"/int8-replay-[01]/private.json --mxfp8-replay "$out"/mxfp8-replay-[01]/private.json
+```
+
+Each online engine converts the backbone and the independent output head.
+In the independent runs the model generates its own reasoning before
+scoring. In replay it receives the BF16 tokens through the closing think
+marker and recomputes every hidden state. The original final answer is
+excluded from the input. Replay measures how changing the model affects
+scores for a fixed token sequence. It cannot isolate the output head
+alone. The `_switch` pairs hold the quantized weights fixed and change
+the source of the reasoning tokens.
+
+Compare the `after` and `cue` variants separately. Count incomplete
+answers as incorrect out of 198. Paired flips and exact two-sided
+McNemar tests use only the intersection of scored questions. Report
+how many answers are missing for either member. The single seed
+and unadjusted comparisons are diagnostic. Use independent seeds and
+the agreed evaluation protocol for release decisions.
+
+A first-position score mismatch between independent engines fails
+the comparison by default. For diagnosis, add `--diagnose` to the
+comparison command and choose a fresh output path. Inspect
+`controls.<scheme>.passed`, changed rows and choice flips before
+interpreting any pair. A failed control remains a failure in this mode.
+Repeat on one engine with fixed request grouping to investigate.
+
 #### Interleave two independent output head engines
 
 On a single idle A5 with room for **two engines**, set `CARD` and `MODEL`
