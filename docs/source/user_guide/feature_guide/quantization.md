@@ -358,6 +358,72 @@ Use repeated, interleaved runs for performance decisions. Share only aggregate
 results and remove the private inputs and raw scores from the scratch area
 after validation.
 
+#### Audit GPQA generation and truncation
+
+The first-token probe above is a regression check. It disables thinking
+and ranks the four option tokens without generating a solution. To check
+the evaluation protocol, run a BF16 reference on one idle A5 with enough
+memory for the 64 GiB KV cache, model and execution buffers.
+
+```bash
+set -eu
+umask 077
+export ASCEND_RT_VISIBLE_DEVICES="${CARD:?}"
+export VLLM_WORKER_MULTIPROC_METHOD=spawn VLLM_ENABLE_V1_MULTIPROCESSING=1
+python -B -u -m tools.profiling.audit_gpqa_generation "${MODEL:?}" "${DATA:?}" "$PWD/gpqa-generation"
+```
+
+Use the same Qwen3-8B checkpoint and GPQA Diamond file. The output
+directory must be new. The direct run uses greedy decoding for up to
+128 tokens. It compares the complete prompt token stream against the
+historical first-token run. The thinking run uses the
+[model card](https://huggingface.co/Qwen/Qwen3-8B#best-practices)
+settings with up to 32,768 output tokens. Both runs verify the exact
+prompt IDs returned by the engine and reserve the entire output budget
+inside a 40,960-token context.
+
+Inspect `summary` in each JSON. All 198 questions count. An output
+that hits the length limit or lacks a valid final choice is scored as
+incorrect. In thinking mode the scorer requires exactly one closing
+think marker and checks only the text after it. Compare `literal_correct`
+(single letters only) against `correct` (also accepts simple formatting).
+`no_answer` includes `length`. Keep item-level records private.
+Changing the thinking mode and sampling settings together tests a
+different protocol. Single-seed results are unsuitable for release
+decisions or attributing differences to quantization alone.
+
+The companion diagnostic repeats first-token scoring one question at a
+time and counts how often the unrestricted first token is an option.
+Then it allows 8,192 tokens with thinking off, first using the same
+instructions and then requesting an explanation and a final answer line.
+The direct format check scores the entire response. The last-line check
+accepts only a choice on the final line, including simple answer markers.
+Both reject length stops. Keep both counts to expose parsing sensitivity.
+
+```bash
+set -eu
+umask 077
+export ASCEND_RT_VISIBLE_DEVICES="${CARD:?}"
+export VLLM_WORKER_MULTIPROC_METHOD=spawn VLLM_ENABLE_V1_MULTIPROCESSING=1
+python -B -u -m tools.profiling.audit_gpqa_direct "${MODEL:?}" "${DATA:?}" "$PWD/gpqa-direct"
+```
+
+To use the non-thinking parameters from the
+[Qwen3 technical report](https://arxiv.org/html/2505.09388v1), run the
+same direct audit with `--sample` and a new output directory. This uses
+a 64 GiB KV cache, a 40,960-token context, up to 32,768 output tokens,
+temperature 0.7, top-p 0.8, top-k 20 and presence penalty 1.5.
+Each setting uses the same question order and shuffled choices.
+The prompts and strict parser are local diagnostics.
+
+```bash
+set -eu
+umask 077
+export ASCEND_RT_VISIBLE_DEVICES="${CARD:?}"
+export VLLM_WORKER_MULTIPROC_METHOD=spawn VLLM_ENABLE_V1_MULTIPROCESSING=1
+python -B -u -m tools.profiling.audit_gpqa_direct "${MODEL:?}" "${DATA:?}" "$PWD/gpqa-sampled" --sample
+```
+
 #### Interleave two independent output head engines
 
 On a single idle A5 with room for **two engines**, set `CARD` and `MODEL`
