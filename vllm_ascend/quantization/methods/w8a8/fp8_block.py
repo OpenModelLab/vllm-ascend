@@ -55,7 +55,7 @@ from vllm.utils.math_utils import cdiv
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
-from vllm_ascend.quantization.utils import get_dynamic_mx_quant_scale_alg, is_absorbed_by_attention
+from vllm_ascend.quantization.utils import get_dynamic_mx_quant_scale_alg
 from vllm_ascend.utils import FP8_METHOD, NATIVE_FP8_METHOD, dispose_tensor, maybe_trans_nz
 
 from ..base import (
@@ -209,6 +209,16 @@ def _supports_mx_regroup(in_features: int, group_size: int) -> bool:
     return in_features % group_size == 0
 
 
+def _is_absorbed_by_attention(layer: torch.nn.Module) -> bool:
+    """True for projections that MLA/SFA folds into its own weights.
+
+    ``kv_b_proj`` is split into ``W_UK``/``W_UV`` and the layer is disposed right
+    after, so it never runs a matmul. Quantizing it buys nothing and destroys the
+    dense matrix the attention backend has to absorb.
+    """
+    return getattr(layer, "prefix", "").endswith("kv_b_proj")
+
+
 def _get_layer_tp_size(layer: torch.nn.Module) -> int:
     tp_size = getattr(layer, "tp_size", None)
     return get_tensor_model_parallel_world_size() if tp_size is None else tp_size
@@ -335,7 +345,7 @@ class AscendFp8BlockLinearMethod(_BlockWiseFp8LinearScheme):
             self.model_dtype,
         )
 
-        if is_absorbed_by_attention(getattr(layer, "prefix", "")):
+        if _is_absorbed_by_attention(layer):
             # The attention backend splits this layer and disposes of it, so
             # apply() is never reached. The matrix it absorbs is dense, so neither
             # the matmul nor the weight switch may describe this layer as MXFP8;
@@ -654,7 +664,7 @@ class AscendNativeFp8BlockLinearMethod(_BlockWiseFp8LinearScheme):
                 )
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        if is_absorbed_by_attention(getattr(layer, "prefix", "")):
+        if _is_absorbed_by_attention(layer):
             resolved = resolve_block_scales(
                 layer.weight.data,
                 layer.weight_scale_inv.data,

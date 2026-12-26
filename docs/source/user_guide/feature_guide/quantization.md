@@ -134,31 +134,26 @@ Layers the checkpoint left unquantized, such as `visual.merger.*` on multimodal 
 
 Only the block-wise flavour is supported. A native FP8 checkpoint without `weight_block_size` (per-tensor or per-channel scales) has no Ascend execution path yet; re-quantize it with ModelSlim or LLM-Compressor instead.
 
-### 4. Online quantization from floating-point weights
+### 4. Online INT8 quantization from floating-point weights
 
-Use `--quantization online` with a plain BF16 or FP16 checkpoint. The loader converts selected projections when their source weights arrive. Inference uses the existing Ascend kernels and quantizes activations dynamically. You do not need a calibration dataset or a second checkpoint.
+Use `--quantization online` with a BF16 or FP16 checkpoint on A2, A3 or Ascend 950. The loader quantizes each selected weight to INT8 with one scale per output channel. The existing W8A8 kernels quantize activations dynamically per token. You do not need a calibration dataset or a second checkpoint.
 
 !!! warning "Experimental"
 
     This path supports initial layerwise loading of Linear layers and gated routed experts without expert bias. It does not support online LM heads, pre-quantized inputs, direct reload or training-time weight updates. The peak memory during loading depends on the order of the checkpoint tensors.
 
-| Recipe | Hardware | Weight scale | Activation |
-| --- | --- | --- | --- |
-| `int8_per_channel_static` | A2, A3 and Ascend 950 | One per output channel | Dynamic INT8 per token |
-| `mxfp8` | Ascend 950 | One E8M0 scale per 32 values | Dynamic MXFP8 |
-
-For dynamic INT8 activations, omit the activation field. Both recipes require W8A8. Avoid the weight-only shorthand `int8_per_channel_weight_only`, which some vLLM versions normalize to W8A8. An explicit `"activation": null` is rejected.
+Set `linear` to `int8_per_channel_static` and omit the activation field for dynamic INT8 activations. Weight-only quantization is unsupported. An explicit `"activation": null` is rejected. Avoid the `int8_per_channel_weight_only` shorthand, which some vLLM versions normalize to W8A8.
 
 ```bash
 vllm serve /path/to/Qwen3-8B --quantization online \
     --quantization-config '{"linear":"int8_per_channel_static"}'
 ```
 
-For Linear layers and routed experts on Ascend 950, set both fields to `mxfp8` or `int8_per_channel_static`. Keep `--quantization online` in both cases. The top-level `--quantization mxfp8` shortcut may select a different backend.
+To quantize both Linear layers and routed experts, set both `linear` and `moe`.
 
 ```bash
 vllm serve /path/to/Qwen3-30B-A3B --quantization online \
-    --quantization-config '{"linear":"mxfp8","moe":"mxfp8"}'
+    --quantization-config '{"linear":"int8_per_channel_static","moe":"int8_per_channel_static"}'
 ```
 
 Use `ignore` to skip layers or `targets` to select individual projections. All shards of a fused layer must use the same recipe. MLA/SFA consumes `kv_b_proj` in floating point. Broad recipes skip it and explicit requests to quantize it are rejected. The following example selects only the routed experts.
@@ -168,7 +163,7 @@ vllm serve /path/to/Qwen3-30B-A3B --quantization online \
     --quantization-config '{"targets":{"*mlp.experts*":{"weight":"int8_per_channel_static"}}}'
 ```
 
-For tensor-parallel INT8, ranks that split the input dimension reduce the row maxima during loading. Tensor-sharded experts spanning data or prefill context parallel groups are unsupported. For MXFP8, align split input dimensions to 32 values and both local expert dimensions to 64. Each model must also support the requested compute dtype.
+For tensor-parallel INT8, ranks that split the input dimension reduce the row maxima during loading. Tensor-sharded experts spanning data or prefill context parallel groups are unsupported. Each model must also support the requested compute dtype.
 
 ## Running Quantized Models
 

@@ -43,13 +43,10 @@ from vllm_ascend.quantization.methods.online.int8 import (
     AscendInt8PerChannelOnlineLinearMethod,
     AscendInt8PerChannelOnlineMoEMethod,
 )
-from vllm_ascend.quantization.methods.online.mxfp8 import AscendMXFP8OnlineLinearMethod, AscendMXFP8OnlineMoEMethod
 
 MODULE = "vllm_ascend.quantization.configs.online_config"
 
-_STANDARD = SimpleNamespace(
-    quantization_backend_family=QuantizationBackendFamily.STANDARD, supports_weight_format=lambda _: True
-)
+_STANDARD = SimpleNamespace(quantization_backend_family=QuantizationBackendFamily.STANDARD)
 _COMPATIBILITY = SimpleNamespace(quantization_backend_family=QuantizationBackendFamily.COMPATIBILITY)
 
 _VLLM_CONFIG = SimpleNamespace(model_config=SimpleNamespace(dtype=torch.bfloat16))
@@ -205,23 +202,6 @@ class TestAscendOnlineConfigInit(TestBase):
             with self.subTest(args=args), _profile(_STANDARD), self.assertRaisesRegex(NotImplementedError, message):
                 AscendOnlineQuantizationConfig(QuantizationConfigArgs(**args))
 
-    def test_mxfp8_and_mixed_recipes_use_native_classes(self):
-        with _profile(_STANDARD):
-            cfg = AscendOnlineQuantizationConfig(QuantizationConfigArgs(linear="mxfp8", moe="int8_per_channel_static"))
-            self.assertIs(cfg.resolve_quant_method_cls(LinearBase, "proj")[-1], AscendMXFP8OnlineLinearMethod)
-            self.assertIs(
-                cfg.resolve_quant_method_cls(RoutedExperts, "experts")[-1], AscendInt8PerChannelOnlineMoEMethod
-            )
-            cfg = AscendOnlineQuantizationConfig(QuantizationConfigArgs(targets={"*experts": "mxfp8"}))
-            self.assertIs(cfg.resolve_quant_method_cls(RoutedExperts, "model.experts")[-1], AscendMXFP8OnlineMoEMethod)
-
-    def test_unsupported_hardware_rejects_mxfp8_at_startup(self):
-        profile = SimpleNamespace(
-            quantization_backend_family=QuantizationBackendFamily.STANDARD, supports_weight_format=lambda _: False
-        )
-        with _profile(profile), self.assertRaisesRegex(NotImplementedError, "950"):
-            AscendOnlineQuantizationConfig(QuantizationConfigArgs(linear="mxfp8"))
-
     def test_direct_reload_cannot_use_a_checkpoint_backend(self):
         with (
             _profile(_STANDARD),
@@ -272,14 +252,13 @@ class TestAscendOnlineConfigMethods(TestBase):
 
     def test_absorbed_attention_projection_stays_dense(self):
         layer = _LinearLayer("model.layers.0.self_attn.kv_b_proj")
-        for weight in ("int8_per_channel_static", "mxfp8"):
-            with self.subTest(weight=weight), _profile(_STANDARD):
-                config = AscendOnlineQuantizationConfig(QuantizationConfigArgs(linear=weight))
-                self.assertIsInstance(config.get_quant_method(layer, layer.prefix), AscendUnquantizedLinearMethod)
-                self.assertFalse(config.quantized_layers)
-                target = QuantizationConfigArgs(targets={layer.prefix: {"weight": weight}})
-                with self.assertRaisesRegex(ValueError, "absorbed by attention"):
-                    AscendOnlineQuantizationConfig(target).get_quant_method(layer, layer.prefix)
+        with _profile(_STANDARD):
+            config = AscendOnlineQuantizationConfig(_int8_args())
+            self.assertIsInstance(config.get_quant_method(layer, layer.prefix), AscendUnquantizedLinearMethod)
+            self.assertFalse(config.quantized_layers)
+            target = QuantizationConfigArgs(targets={layer.prefix: {"weight": "int8_per_channel_static"}})
+            with self.assertRaisesRegex(ValueError, "absorbed by attention"):
+                AscendOnlineQuantizationConfig(target).get_quant_method(layer, layer.prefix)
 
     def test_v2_loader_uses_layer_rank_before_first_slice(self):
         source = torch.arange(64, dtype=torch.bfloat16).reshape(8, 8)

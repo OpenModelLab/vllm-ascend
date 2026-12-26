@@ -16,19 +16,13 @@
 #
 """Ascend load-time recipes. Keep vLLM's own method tables unchanged."""
 
-from vllm.model_executor.layers.quantization.utils.quant_utils import (
-    QuantKey,
-    kInt8StaticChannelSym,
-    kMxfp8Static,
-)
+from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey, kInt8StaticChannelSym
 
 from vllm_ascend.quantization.method_adapters import AscendOnlineFusedMoEMethod, AscendOnlineLinearMethod
 
 from .int8 import AscendInt8PerChannelOnlineLinearMethod, AscendInt8PerChannelOnlineMoEMethod
-from .mxfp8 import AscendMXFP8OnlineLinearMethod, AscendMXFP8OnlineMoEMethod
 
 # Each backend method owns its activation format.
 ONLINE_METHODS: dict[QuantKey, tuple[type[AscendOnlineLinearMethod], type[AscendOnlineFusedMoEMethod]]] = {
     kInt8StaticChannelSym: (AscendInt8PerChannelOnlineLinearMethod, AscendInt8PerChannelOnlineMoEMethod),
-    kMxfp8Static: (AscendMXFP8OnlineLinearMethod, AscendMXFP8OnlineMoEMethod),
 }

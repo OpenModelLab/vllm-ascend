@@ -23,14 +23,13 @@ from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.quantization import register_quantization_config
 from vllm.model_executor.layers.quantization.online.base import OnlineQuantizationConfig
-from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey, kMxfp8Static
+from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 
-from vllm_ascend.device.hardware_profile import QuantizationBackendFamily, WeightFormat, get_current_hardware_profile
+from vllm_ascend.device.hardware_profile import QuantizationBackendFamily, get_current_hardware_profile
 from vllm_ascend.ops.fused_moe.routed_experts import AscendUnquantizedFusedMoEMethod
 from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 from vllm_ascend.quantization.methods.online import ONLINE_METHODS
-from vllm_ascend.quantization.utils import is_absorbed_by_attention
 
 
 def _check_spec(spec: QuantSpec | None, where: str, *, moe: bool = False) -> type | None:
@@ -44,8 +43,6 @@ def _check_spec(spec: QuantSpec | None, where: str, *, moe: bool = False) -> typ
             f"Ascend online quantization does not support {where} weight={quant_key_name(spec.weight)}. "
             f"Supported weights: {supported}."
         )
-    if spec.weight == kMxfp8Static and not get_current_hardware_profile().supports_weight_format(WeightFormat.MXFP8):
-        raise NotImplementedError("Online MXFP8 requires Ascend 950.")
     linear_method, moe_method = ONLINE_METHODS[spec.weight]
     method = moe_method if moe else linear_method
     # An omitted activation selects the fixed W8A8 recipe. Explicit null is weight-only.
@@ -87,10 +84,7 @@ class AscendOnlineQuantizationConfig(OnlineQuantizationConfig):
         _check_spec(args.linear, "linear")
         _check_spec(args.moe, "moe", moe=True)
         for pattern, spec in (args.targets or {}).items():
-            # Only the MXFP8 shorthand describes a supported W8A8 pair.
-            if spec == "mxfp8":
-                spec = QuantSpec(weight=kMxfp8Static)
-            elif isinstance(spec, str):
+            if isinstance(spec, str):
                 raise ValueError(f"Unsupported online shorthand {spec!r} for targets[{pattern}]. Use a weight spec.")
             _check_spec(spec, f"targets[{pattern}]")
         super().__init__(args)
@@ -114,7 +108,8 @@ class AscendOnlineQuantizationConfig(OnlineQuantizationConfig):
 
     def resolve_quant_method_cls(self, layer_cls, prefix):
         resolved = super().resolve_quant_method_cls(layer_cls, prefix)
-        if resolved is not None and issubclass(layer_cls, LinearBase) and is_absorbed_by_attention(prefix):
+        # MLA/SFA splits kv_b_proj into W_UK and W_UV and needs the dense matrix.
+        if resolved is not None and issubclass(layer_cls, LinearBase) and prefix.endswith("kv_b_proj"):
             pattern = resolved[2]
             if pattern and prefix.rsplit(".", 1)[-1] in pattern:
                 raise ValueError(f"{prefix} is absorbed by attention and must remain in floating point.")
