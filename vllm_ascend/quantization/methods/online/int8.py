@@ -43,6 +43,7 @@ from vllm.model_executor.utils import replace_parameter
 from vllm_ascend.quantization.method_adapters import (
     AscendOnlineFusedMoEMethod,
     AscendOnlineLinearMethod,
+    _zero_expert_padding,
 )
 from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import (
     AscendW8A8DynamicFusedMoEMethod,
@@ -60,24 +61,15 @@ __all__ = [
 # scale is ``amax / 127``, matching ModelSlim and llm-compressor's
 # INT8 W8A8_DYNAMIC recipe.
 _INT8_MAX = torch.iinfo(torch.int8).max
-# Bound the float32 intermediate of the quantize pass: each element costs 4
-# bytes, so 32M elements is a 128 MB temporary regardless of the weight shape.
-# The amax pass needs no such bound -- ``weight_amax`` reduces with ``aminmax``
-# and never materializes a full-size ``|weight|``.
-_QUANT_CHUNK_ELEMS = 32 * 1024 * 1024
-
-# Same contract as upstream online quantization: a layer's process pass is
-# idempotent and may be re-entered by vLLM's post-load hook.
-_PROCESSED_FLAG = "_already_called_process_weights_after_loading"
+# Limit each FP32 encoding tile to 16 MiB for large expert stacks.
+_QUANT_CHUNK_ELEMS = 4 * 1024 * 1024
 
 
-def _int8_max(device: torch.device) -> torch.Tensor:
-    """0-d float32 divisor, so the scale uses the kernels' true division.
-
-    Dividing by a Python scalar can be lowered to multiply-by-reciprocal, which
-    rounds differently; upstream's FP8 scale helper uses the same trick.
-    """
-    return torch.tensor(_INT8_MAX, device=device, dtype=torch.float32)
+def _scale_dtype(dtype: torch.dtype) -> torch.dtype:
+    # Per-token INT8 matmul and GMM consume FP32 scales for FP16 compute.
+    if dtype not in (torch.bfloat16, torch.float16):
+        raise ValueError(f"Ascend online INT8 requires BF16 or FP16 weight storage, got {dtype}")
+    return torch.float32 if dtype == torch.float16 else dtype
 
 
 def _reduce_amax(amax: torch.Tensor, reduce_group) -> torch.Tensor:
@@ -109,9 +101,8 @@ def quantize_last_dim_to_int8(
         reduce_group: Group coordinator spanning the ranks that shard the last
             dim. ``None`` means each rank already owns the whole reduction dim
             and therefore derives the same scale the unsharded weight would.
-        scale_dtype: dtype of the returned dequant scale. Ascend's
-            ``npu_quant_matmul`` consumes the INT8 W8A8 scale in the activation
-            dtype, so this must match the offline scheme's parameter dtype.
+        scale_dtype: Storage for the dequantization scales. Online W8A8 uses
+            BF16 for BF16 compute and FP32 for FP16 compute.
 
     Returns:
         ``(qweight, scale)`` where ``qweight`` is ``int8`` with the same shape
@@ -147,44 +138,22 @@ def quantize_last_dim_to_int8(
     amax = weight_amax(flat, dim=-1, keepdim=True).float()
     amax = _reduce_amax(amax, reduce_group)
 
-    # An all-zero row would make the scale zero and the division undefined.
-    # Quantize with a neutral scale and zero the stored scale afterwards; the
-    # reconstruction ``q * scale`` is still exactly zero.
-    nonzero = amax > 0
-    safe_amax = torch.where(nonzero, amax, torch.ones_like(amax))
-    scale = (safe_amax / _int8_max(amax.device)).to(scale_dtype)
-
-    # A tiny positive amax can still round to a zero scale when cast to the
-    # activation dtype: FP16 cannot represent ``amax / 127`` below about
-    # 2**-25. Flush those channels instead of dividing by zero -- with a zero
-    # scale the kernel already reconstructs the channel as zero, and the
-    # division would rely on the undefined inf/nan -> int8 conversion.
-    usable = nonzero & (scale > 0)
-    flushed = nonzero & (scale == 0)
-    if flushed.any():
-        logger.warning_once(
-            "Online int8: %d weight channel(s) are below the %s scale resolution and are stored as zero. "
-            "This only affects channels whose weights are vanishingly small.",
-            int(flushed.sum()),
-            scale_dtype,
-        )
-    scale = torch.where(usable, scale, torch.zeros_like(scale))
-
-    # Quantize with the *stored* scale so ``q * scale`` is the best
-    # reconstruction the round-tripped scale allows. Flushed and all-zero rows
-    # use a neutral divisor and are zeroed below, so they reconstruct as zero.
-    divisor = torch.where(usable, scale.float(), torch.ones_like(scale.float()))
+    # Avoid tensor division by a device scalar here: on A5 that can flush
+    # representable BF16 subnormal scales. Encode against the stored scale.
+    scale = (amax * (1.0 / _INT8_MAX) if weight.dtype == torch.float16 else amax / _INT8_MAX).to(scale_dtype)
+    stored = scale.float()
+    valid = stored > 0
+    # A subnormal divisor can overflow the device reciprocal. Rescale both
+    # operands by the same power of two, and use a neutral divisor for zero.
+    shift = torch.where(stored < torch.finfo(torch.float32).tiny, 2.0**64, 1.0)
+    divisor = torch.where(valid, stored * shift, 1.0)
     row_step = max(1, _QUANT_CHUNK_ELEMS // contraction_dim)
-    qweight = torch.empty(flat.shape, dtype=torch.int8, device=flat.device)
+    qweight = torch.empty_like(flat, dtype=torch.int8)
     for start in range(0, rows, row_step):
-        end = min(start + row_step, rows)
-        # The divide allocates the only float32 temporary; round/clamp on it.
-        codes = flat[start:end].float() / divisor[start:end]
-        qweight[start:end] = codes.round_().clamp_(-_INT8_MAX, _INT8_MAX).to(torch.int8)
-
-    invalid_rows = ~usable.squeeze(-1)
-    if invalid_rows.any():
-        qweight[invalid_rows] = 0
+        tile = slice(start, start + row_step)
+        codes = flat[tile].float() * shift[tile]
+        codes.div_(divisor[tile]).round_().clamp_(-_INT8_MAX, _INT8_MAX)
+        qweight[tile] = torch.where(valid[tile], codes, 0.0).to(torch.int8)
     return qweight.view(original_shape), scale.view(reduction_shape)
 
 
@@ -275,7 +244,7 @@ class AscendInt8PerChannelOnlineLinearMethod(AscendOnlineLinearMethod):
     scheme_cls = AscendW8A8DynamicLinearMethod
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        if getattr(layer, _PROCESSED_FLAG, False):
+        if self._already_processed(layer):
             return
 
         weight = layer.weight.data
@@ -285,7 +254,7 @@ class AscendInt8PerChannelOnlineLinearMethod(AscendOnlineLinearMethod):
                 f"for {getattr(layer, 'prefix', '<unknown>')}."
             )
 
-        params_dtype = weight.dtype
+        params_dtype = _scale_dtype(weight.dtype)
         qweight, scale = quantize_last_dim_to_int8(
             weight,
             reduce_group=_linear_reduce_group(layer),
@@ -304,46 +273,16 @@ class AscendInt8PerChannelOnlineLinearMethod(AscendOnlineLinearMethod):
         replace_parameter(layer, "weight_scale", scale_buffer)
         replace_parameter(layer, "weight_offset", offset_buffer)
 
+        del weight, qweight
         # Transpose to K-major, cast to FRACTAL_NZ and flatten the scales.
         super().process_weights_after_loading(layer)
 
-        setattr(layer, _PROCESSED_FLAG, True)
+        layer._already_called_process_weights_after_loading = True
         logger.debug(
             "Online int8 quantized linear %s to %s.",
             getattr(layer, "prefix", "<unknown>"),
             tuple(layer.weight.data.shape),
         )
-
-
-def _zero_expert_padding(moe_config, layer: torch.nn.Module) -> None:
-    """Zero the rounded-up rows/columns of the expert weights.
-
-    ``RoutedExperts`` may allocate the expert weights padded to a hardware
-    friendly size. Those elements are never written by the checkpoint, so they
-    hold whatever ``torch.empty`` returned and would otherwise dominate the
-    per-channel amax. The padded lanes are masked out of the matmul anyway, so
-    zeroing them is safe; the quantized values there are never read.
-    """
-    hidden_size = getattr(moe_config, "hidden_dim_unpadded", None)
-    intermediate_size = getattr(moe_config, "intermediate_size_per_partition_unpadded", None)
-    if hidden_size is None or intermediate_size is None:
-        return
-
-    num_shards = getattr(moe_config, "w13_num_shards", 2)
-    w13_weight = layer.w13_weight.data
-    w2_weight = layer.w2_weight.data
-
-    shard_size = w13_weight.shape[1] // num_shards
-    if shard_size > intermediate_size:
-        for shard in range(num_shards):
-            start = shard * shard_size + intermediate_size
-            w13_weight[:, start : (shard + 1) * shard_size, :] = 0
-    if w13_weight.shape[2] > hidden_size:
-        w13_weight[:, :, hidden_size:] = 0
-    if w2_weight.shape[1] > hidden_size:
-        w2_weight[:, hidden_size:, :] = 0
-    if w2_weight.shape[2] > intermediate_size:
-        w2_weight[:, :, intermediate_size:] = 0
 
 
 class AscendInt8PerChannelOnlineMoEMethod(AscendOnlineFusedMoEMethod):
@@ -371,7 +310,7 @@ class AscendInt8PerChannelOnlineMoEMethod(AscendOnlineFusedMoEMethod):
         super().__init__(moe)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        if getattr(layer, _PROCESSED_FLAG, False):
+        if self._already_processed(layer):
             return
 
         w13_weight = layer.w13_weight.data
@@ -383,7 +322,7 @@ class AscendInt8PerChannelOnlineMoEMethod(AscendOnlineFusedMoEMethod):
                 f"for {getattr(layer, 'prefix', '<unknown>')}."
             )
 
-        params_dtype = w13_weight.dtype
+        params_dtype = _scale_dtype(w13_weight.dtype)
         num_experts, w13_out, hidden_size = w13_weight.shape
         if w13_out % 2 != 0:
             raise ValueError(
@@ -416,11 +355,12 @@ class AscendInt8PerChannelOnlineMoEMethod(AscendOnlineFusedMoEMethod):
         for name in ("w13_weight_scale", "w13_weight_offset", "w2_weight_scale", "w2_weight_offset"):
             replace_parameter(layer, name, buffers[name])
 
+        del w13_weight, w2_weight
         # Expert transpose, FRACTAL_NZ cast, scale flattening, fused-MC2 scale
         # packing and the EPLB per-expert views.
         super().process_weights_after_loading(layer)
 
-        setattr(layer, _PROCESSED_FLAG, True)
+        layer._already_called_process_weights_after_loading = True
         logger.debug(
             "Online int8 quantized MoE %s: %d experts, w13=%s, w2=%s.",
             getattr(layer, "prefix", "<unknown>"),

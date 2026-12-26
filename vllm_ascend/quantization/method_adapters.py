@@ -27,7 +27,7 @@ from vllm.model_executor.layers.quantization.online.fp8 import OnlineLinearBase
 from vllm.model_executor.layers.quantization.online.moe_base import OnlineMoEMethodBase
 from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
 from vllm.model_executor.parameter import BlockQuantScaleParameter, PerTensorScaleParameter
-from vllm.model_executor.utils import copy_weight_, set_weight_attrs
+from vllm.model_executor.utils import copy_weight_, is_weights_pre_processed, set_weight_attrs
 
 from vllm_ascend.distributed.parallel_state import get_mlp_tp_group, get_otp_group
 from vllm_ascend.utils import mlp_tp_enable, oproj_tp_enable
@@ -397,10 +397,49 @@ class AscendEmbeddingMethod(AscendLinearMethod):
         self.quant_method = scheme
 
 
+def _zero_expert_padding(moe_config, layer: torch.nn.Module) -> None:
+    """Zero the rounded-up rows/columns of the expert weights.
+
+    ``RoutedExperts`` may allocate the expert weights padded to a hardware
+    friendly size. Those elements are never written by the checkpoint, so they
+    hold whatever ``torch.empty`` returned and would otherwise dominate the
+    per-channel amax. The padded lanes are masked out of the matmul anyway, so
+    zeroing them is safe; the quantized values there are never read.
+    """
+    hidden_size = getattr(moe_config, "hidden_dim_unpadded", None)
+    intermediate_size = getattr(moe_config, "intermediate_size_per_partition_unpadded", None)
+    if hidden_size is None or intermediate_size is None:
+        return
+
+    num_shards = getattr(moe_config, "w13_num_shards", 2)
+    w13_weight = layer.w13_weight.data
+    w2_weight = layer.w2_weight.data
+
+    shard_size = w13_weight.shape[1] // num_shards
+    if shard_size > intermediate_size:
+        for shard in range(num_shards):
+            start = shard * shard_size + intermediate_size
+            w13_weight[:, start : (shard + 1) * shard_size, :] = 0
+    if w13_weight.shape[2] > hidden_size:
+        w13_weight[:, :, hidden_size:] = 0
+    if w2_weight.shape[1] > hidden_size:
+        w2_weight[:, hidden_size:, :] = 0
+    if w2_weight.shape[2] > intermediate_size:
+        w2_weight[:, :, intermediate_size:] = 0
+
+
 class _AscendOnlineMethodMixin:
     """Each Ascend scheme has a fixed activation format and accepts floating-point sources."""
 
     activation_quant_key: QuantKey | None
+
+    @staticmethod
+    def _already_processed(layer: torch.nn.Module) -> bool:
+        if getattr(layer, "_already_called_process_weights_after_loading", False):
+            return True
+        if is_weights_pre_processed():
+            raise RuntimeError("Ascend online quantization requires original floating-point weights.")
+        return False
 
     @classmethod
     def resolve_activation_quant_key(cls, activation_quant_key: QuantKey | None, explicit: bool) -> QuantKey | None:

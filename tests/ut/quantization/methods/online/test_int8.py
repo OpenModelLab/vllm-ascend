@@ -96,6 +96,13 @@ class TestQuantizeLastDimToInt8(TestBase):
         self.assertGreater(scale[0].item(), 0.0)
         self.assertTrue(torch.any(qweight[0] != 0))
 
+    def test_subnormal_bf16_scales_encode_against_stored_values(self):
+        unit = 2.0**-133
+        weight = torch.tensor([[127 * unit, -64 * unit], [254 * unit, 64 * unit], [unit, 0]], dtype=torch.bfloat16)
+        q, scale = quantize_last_dim_to_int8(weight, scale_dtype=torch.bfloat16)
+        self.assertEqual(scale.flatten().tolist(), [unit, 2 * unit, 0])
+        self.assertEqual(q.tolist(), [[127, -64], [127, 32], [0, 0]])
+
     def test_scale_dtype_follows_request(self):
         weight = torch.randn(4, 8, dtype=torch.bfloat16)
 
@@ -198,6 +205,16 @@ class TestInt8PerChannelOnlineLinearMethod(TestBase):
         layout.assert_called_once_with(layer)
         self.assertTrue(getattr(layer, PROCESSED_FLAG))
 
+    def test_fp16_linear_keeps_small_channels_and_fp32_scales(self):
+        layer = self._layer(torch.tensor([[2.0**-20, -(2.0**-21)]], dtype=torch.float16))
+        layer.quant_method = self._method()
+        with patch("vllm_ascend.quantization.methods.w8a8.w8a8_dynamic.maybe_trans_nz", side_effect=lambda x: x):
+            layer.quant_method.process_weights_after_loading(layer)
+        self.assertEqual(layer.weight_scale.dtype, torch.float32)
+        self.assertGreater(layer.weight_scale.item(), 0)
+        self.assertEqual(layer.weight[0, 0].item(), 127)
+        self.assertEqual(layer.weight.untyped_storage().nbytes(), layer.weight.numel())
+
     def test_process_weights_is_idempotent(self):
         layer = self._layer()
         setattr(layer, PROCESSED_FLAG, True)
@@ -257,6 +274,11 @@ class TestInt8PerChannelOnlineMoEMethod(TestBase):
         self.assertTrue(torch.all(layer.w13_weight_offset == 0))
         self.assertTrue(torch.all(layer.w2_weight_offset == 0))
         method.quant_method.process_weights_after_loading.assert_called_once_with(layer)
+
+    def test_fp16_compute_uses_fp32_scales_without_changing_gmm_output(self):
+        layer = SimpleNamespace(moe_config=SimpleNamespace(in_dtype=torch.float16))
+        self.assertEqual(AscendW8A8DynamicFusedMoEMethod._gmm_output_dtype(layer, torch.float32), torch.float16)
+        self.assertEqual(AscendW8A8DynamicFusedMoEMethod._gmm_output_dtype(layer, torch.bfloat16), torch.bfloat16)
 
     def test_tensor_sharded_experts_spanning_dp_are_rejected(self):
         with self.assertRaises(NotImplementedError):
