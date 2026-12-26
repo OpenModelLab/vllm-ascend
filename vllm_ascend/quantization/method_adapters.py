@@ -25,6 +25,7 @@ from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBa
 from vllm.model_executor.layers.quantization.kv_cache import BaseKVCacheMethod
 from vllm.model_executor.layers.quantization.online.fp8 import OnlineLinearBase
 from vllm.model_executor.layers.quantization.online.moe_base import OnlineMoEMethodBase
+from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
 from vllm.model_executor.parameter import BlockQuantScaleParameter, PerTensorScaleParameter
 from vllm.model_executor.utils import copy_weight_, set_weight_attrs
 
@@ -396,7 +397,26 @@ class AscendEmbeddingMethod(AscendLinearMethod):
         self.quant_method = scheme
 
 
-class AscendOnlineLinearMethod(OnlineLinearBase):
+class _AscendOnlineMethodMixin:
+    """Each Ascend scheme has a fixed activation format and accepts floating-point sources."""
+
+    activation_quant_key: QuantKey | None
+
+    @classmethod
+    def resolve_activation_quant_key(cls, activation_quant_key: QuantKey | None, explicit: bool) -> QuantKey | None:
+        if explicit and activation_quant_key != cls.activation_quant_key:
+            raise NotImplementedError(f"{cls.__name__} does not support activation={activation_quant_key}.")
+        return cls.activation_quant_key
+
+    def set_requantization_source(self, source_method: QuantizeMethodBase) -> None:
+        raise NotImplementedError(
+            "Online re-quantization of a checkpoint-quantized layer is not supported on Ascend yet "
+            f"(checkpoint method: {type(source_method).__name__}). Serve the quantized checkpoint with "
+            "its own quantization method, or use a bf16/fp16 checkpoint with --quantization online."
+        )
+
+
+class AscendOnlineLinearMethod(_AscendOnlineMethodMixin, OnlineLinearBase):
     """Linear method for Ascend online (load-time) quantization.
 
     vLLM owns the lifecycle: :meth:`OnlineLinearBase.create_weights` stages the
@@ -410,7 +430,6 @@ class AscendOnlineLinearMethod(OnlineLinearBase):
     without arguments.
     """
 
-    activation_quant_key = None
     scheme_cls: type[AscendLinearScheme]
     quant_method: AscendLinearScheme
 
@@ -423,13 +442,6 @@ class AscendOnlineLinearMethod(OnlineLinearBase):
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         self.quant_method.process_weights_after_loading(layer)
 
-    def set_requantization_source(self, source_method: QuantizeMethodBase) -> None:
-        raise NotImplementedError(
-            "Online re-quantization of a checkpoint-quantized layer is not supported on Ascend yet "
-            f"(checkpoint method: {type(source_method).__name__}). Serve the quantized checkpoint with "
-            "its own quantization method, or use a bf16/fp16 checkpoint with --quantization online."
-        )
-
     def apply(
         self,
         layer: torch.nn.Module,
@@ -439,7 +451,7 @@ class AscendOnlineLinearMethod(OnlineLinearBase):
         return self.quant_method.apply(layer, x, bias, _linear_tp_rank(layer))
 
 
-class AscendOnlineFusedMoEMethod(_AscendMoEMethodMixin, OnlineMoEMethodBase):
+class AscendOnlineFusedMoEMethod(_AscendOnlineMethodMixin, _AscendMoEMethodMixin, OnlineMoEMethodBase):
     """FusedMoE method for Ascend online (load-time) quantization.
 
     vLLM creates the checkpoint-dtype expert weights on the meta device and
@@ -451,9 +463,6 @@ class AscendOnlineFusedMoEMethod(_AscendMoEMethodMixin, OnlineMoEMethodBase):
     with ``moe=<FusedMoEConfig>``.
     """
 
-    # Ascend quantizes activations dynamically inside the scheme, so there is no
-    # single activation QuantKey for vLLM to reason about.
-    activation_quant_key = None
     scheme_cls: type[AscendMoEScheme]
 
     def __init__(self, moe: FusedMoEConfig) -> None:
@@ -462,10 +471,3 @@ class AscendOnlineFusedMoEMethod(_AscendMoEMethodMixin, OnlineMoEMethodBase):
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         self.quant_method.process_weights_after_loading(layer)
-
-    def set_requantization_source(self, source_method: QuantizeMethodBase) -> None:
-        raise NotImplementedError(
-            "Online re-quantization of a checkpoint-quantized layer is not supported on Ascend yet "
-            f"(checkpoint method: {type(source_method).__name__}). Serve the quantized checkpoint with "
-            "its own quantization method, or use a bf16/fp16 checkpoint with --quantization online."
-        )

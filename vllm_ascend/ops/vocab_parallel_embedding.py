@@ -31,7 +31,6 @@ from vllm.distributed.parallel_state import get_pcp_group, get_tp_group
 from vllm.forward_context import is_forward_context_available
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
-from vllm.model_executor.layers.quantization import resolve_quant_method
 from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
     QuantizeMethodBase,
@@ -258,7 +257,7 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
         )
         self.embedding_dim = embedding_dim
         if quant_method is None and quant_config is not None:
-            quant_method = resolve_quant_method(quant_config, self, prefix=prefix)
+            quant_method = quant_config.get_quant_method(self, prefix=prefix)
         if quant_method is None:
             quant_method = UnquantizedEmbeddingMethod()
 

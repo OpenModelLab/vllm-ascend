@@ -14,70 +14,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-"""Ascend online (load-time) quantization methods.
+"""Ascend load-time recipes. Keep vLLM's own method tables unchanged."""
 
-vLLM's online quantization is table driven: ``(layer kind, QuantKey)`` selects a
-method class and a ``--quantization`` name selects default
-``QuantizationConfigArgs``.
-
-This package declares the recipes Ascend supports: ``ONLINE_LINEAR_METHODS`` /
-``ONLINE_MOE_METHODS`` for the dispatch and ``ONLINE_SHORTHANDS`` for the
-``--quantization`` names. ``patch_online_quant`` applies them on top of vLLM's
-tables; vLLM's other entries are left untouched, and a recipe Ascend cannot
-execute is rejected explicitly by ``AscendOnlineQuantizationConfig`` when the
-config is built.
-"""
-
-from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
+    kInt8DynamicTokenSym,
     kInt8StaticChannelSym,
 )
 
-from .int8 import (
-    AscendInt8PerChannelOnlineLinearMethod,
-    AscendInt8PerChannelOnlineMoEMethod,
-    quantize_last_dim_to_int8,
-)
+from .int8 import AscendInt8PerChannelOnlineLinearMethod, AscendInt8PerChannelOnlineMoEMethod
 
-# ``(layer kind, QuantKey) -> Ascend method class``. ``patch_online_quant``
-# writes these into vLLM's dispatch tables; their keys are the weight keys
-# ``AscendOnlineQuantizationConfig`` accepts, so listing a method here is what
-# makes a recipe supported end to end.
-ONLINE_LINEAR_METHODS: dict[QuantKey, type] = {
-    kInt8StaticChannelSym: AscendInt8PerChannelOnlineLinearMethod,
+# Only an omitted activation uses the recipe default. Explicit None means
+# weight-only, which must never silently select a dynamic W8A8 kernel.
+DEFAULT_ACTIVATIONS: dict[QuantKey, QuantKey | None] = {kInt8StaticChannelSym: kInt8DynamicTokenSym}
+ONLINE_LINEAR_METHODS: dict[tuple[QuantKey, QuantKey | None], type] = {
+    (kInt8StaticChannelSym, kInt8DynamicTokenSym): AscendInt8PerChannelOnlineLinearMethod,
 }
-ONLINE_MOE_METHODS: dict[QuantKey, type] = {
-    # vLLM maps this key to its CUDA-only Int8OnlineMoEMethod.
-    kInt8StaticChannelSym: AscendInt8PerChannelOnlineMoEMethod,
+ONLINE_MOE_METHODS: dict[tuple[QuantKey, QuantKey | None], type] = {
+    (kInt8StaticChannelSym, kInt8DynamicTokenSym): AscendInt8PerChannelOnlineMoEMethod,
 }
-
-# Weight keys Ascend has an execution path for, for either layer kind.
-SUPPORTED_ONLINE_WEIGHT_KEYS: frozenset[QuantKey] = frozenset(ONLINE_LINEAR_METHODS) | frozenset(ONLINE_MOE_METHODS)
-
-# The online ``--quantization`` names Ascend supports, with the config we test
-# them with. They are *applied on top of* vLLM's table: a name vLLM already
-# knows is rewritten to this definition, every other vLLM entry is left
-# untouched, and a recipe Ascend cannot execute is rejected by
-# ``AscendOnlineQuantizationConfig`` instead of being removed here.
-ONLINE_SHORTHANDS: dict[str, QuantizationConfigArgs] = {
-    # Ascend's own name: per-channel INT8 weights with dynamically per-token
-    # INT8 activations, for dense linear layers and routed experts. vLLM's
-    # `int8_per_channel_weight_only` does not describe this path (it is
-    # experts-only and its name implies weight-only quantization), so it is not
-    # reused.
-    "int8_per_channel": QuantizationConfigArgs(
-        linear=QuantSpec(weight=kInt8StaticChannelSym),
-        moe=QuantSpec(weight=kInt8StaticChannelSym),
-    ),
-}
-
-__all__ = [
-    "AscendInt8PerChannelOnlineLinearMethod",
-    "AscendInt8PerChannelOnlineMoEMethod",
-    "ONLINE_LINEAR_METHODS",
-    "ONLINE_MOE_METHODS",
-    "ONLINE_SHORTHANDS",
-    "SUPPORTED_ONLINE_WEIGHT_KEYS",
-    "quantize_last_dim_to_int8",
-]

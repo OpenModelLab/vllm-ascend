@@ -14,88 +14,48 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-"""Ascend's online (load-time) quantization config.
+"""Platform-local online quantization for floating-point checkpoints."""
 
-Ascend reuses vLLM's online quantization machinery: ``OnlineQuantizationConfig``
-owns the per-layer weight staging and the ``--quantization`` /
-``--quantization-config`` frontend, and ``patch_online_quant`` writes Ascend's
-``(layer kind, QuantKey) -> method class`` entries into vLLM's dispatch tables.
-This subclass adds the two things a table cannot express:
-
-* the request is validated when the config is built, so an unsupported recipe,
-  an activation override or a non-standard quantization backend fails before any
-  weight is loaded, with the supported set in the message;
-* a layer that online quantization leaves alone gets Ascend's unquantized
-  method, which applies the NPU post-load weight processing (NZ layout, fp32
-  precast, the wo_a reshape).
-
-``patch_online_quant`` rebinds ``online.base.OnlineQuantizationConfig`` to this
-class, so vLLM's construction sites -- the plain online path, the shorthands,
-the "checkpoint format + online overlay" path and the deprecated
-``--quantization fp8`` alias -- instantiate it directly.
-"""
-
+import torch
+from vllm import envs
 from vllm.config.quantization import QuantizationConfigArgs, QuantSpec, quant_key_name
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.linear import LinearBase
+from vllm.model_executor.layers.quantization import register_quantization_config
 from vllm.model_executor.layers.quantization.online.base import OnlineQuantizationConfig
+from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
+from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 
-from vllm_ascend.device.hardware_profile import (
-    QuantizationBackendFamily,
-    get_current_hardware_profile,
-)
+from vllm_ascend.device.hardware_profile import QuantizationBackendFamily, get_current_hardware_profile
 from vllm_ascend.ops.fused_moe.routed_experts import AscendUnquantizedFusedMoEMethod
 from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
-from vllm_ascend.quantization.methods.online import SUPPORTED_ONLINE_WEIGHT_KEYS
-
-__all__ = ["AscendOnlineQuantizationConfig"]
+from vllm_ascend.quantization.methods.online import DEFAULT_ACTIVATIONS, ONLINE_LINEAR_METHODS, ONLINE_MOE_METHODS
 
 
-def _supported_names() -> str:
-    return ", ".join(sorted(quant_key_name(key) for key in SUPPORTED_ONLINE_WEIGHT_KEYS))
-
-
-def _check_spec(spec: QuantSpec | None, where: str) -> None:
+def _check_spec(
+    spec: QuantSpec | None, where: str, methods: dict[tuple[QuantKey, QuantKey | None], type]
+) -> type | None:
     if spec is None or spec.weight is None:
-        # Activation-only specs override the *checkpoint* method; they are not
-        # an online quantization request and stay vLLM's business.
-        return
-    if spec.weight not in SUPPORTED_ONLINE_WEIGHT_KEYS:
+        return None
+    if spec.hadamard_size is not None:
+        raise NotImplementedError(f"Ascend online {where} does not support hadamard_size.")
+    if spec.weight not in DEFAULT_ACTIVATIONS:
+        supported = ", ".join(sorted(str(quant_key_name(key)) for key in DEFAULT_ACTIVATIONS))
         raise ValueError(
-            f"online quantization on Ascend does not support {where} weight={quant_key_name(spec.weight)}; "
-            f"supported: {_supported_names()}"
+            f"Ascend online quantization does not support {where} weight={quant_key_name(spec.weight)}. "
+            f"Supported weights: {supported}."
         )
-    if "activation" in spec.fields_set:
-        # Mirrors `OnlineRequantizationMixin.resolve_activation_quant_key`: the
-        # Ascend W8A8 kernels always quantize activations dynamically per
-        # token, so there is no activation key to honour.
+    activation = spec.activation if "activation" in spec.fields_set else DEFAULT_ACTIVATIONS[spec.weight]
+    method = methods.get((spec.weight, activation))
+    if method is None:
         raise NotImplementedError(
-            f"online quantization on Ascend does not support {where} activation overrides: the Ascend W8A8 "
-            "kernels always quantize activations dynamically per token"
+            f"Unsupported Ascend online {where} recipe: weight={quant_key_name(spec.weight)}, "
+            f"activation={quant_key_name(activation)}. Omit activation for the default recipe."
         )
+    return method
 
 
-def _check_targets(args: QuantizationConfigArgs) -> None:
-    from vllm.config import quantization as vllm_quantization
-
-    for pattern, target in (args.targets or {}).items():
-        if isinstance(target, str):
-            shorthand = vllm_quantization._ONLINE_SHORTHANDS.get(target)
-            if shorthand is None:
-                # vLLM already rejected unknown `targets` names.
-                continue
-            _check_spec(shorthand.linear, f"targets[{pattern}] linear")
-            _check_spec(shorthand.moe, f"targets[{pattern}] moe")
-        else:
-            _check_spec(target, f"targets[{pattern}]")
-
-
-def _validate_args(args: QuantizationConfigArgs) -> None:
-    _check_spec(args.linear, "linear")
-    _check_spec(args.moe, "moe")
-    _check_targets(args)
-
-
+@register_quantization_config("online")
 class AscendOnlineQuantizationConfig(OnlineQuantizationConfig):
     """vLLM's online quantization config with Ascend's validation and methods."""
 
@@ -117,7 +77,18 @@ class AscendOnlineQuantizationConfig(OnlineQuantizationConfig):
                 "online quantization is not supported on this hardware profile: only the standard Ascend "
                 "quantization backend (A2/A3/A5) ships the INT8 W8A8 schemes it reuses."
             )
-        _validate_args(args)
+        if envs.VLLM_RELOAD_MODE == "direct":
+            raise NotImplementedError("Ascend online INT8 requires layerwise loading, not direct reload.")
+        if args.lm_head is not None:
+            raise NotImplementedError("Ascend online quantization does not support lm_head.")
+        _check_spec(args.linear, "linear", ONLINE_LINEAR_METHODS)
+        _check_spec(args.moe, "moe", ONLINE_MOE_METHODS)
+        for pattern, spec in (args.targets or {}).items():
+            # The upstream string shorthands do not describe W8A8. In
+            # particular, int8_per_channel_weight_only must stay weight-only.
+            if isinstance(spec, str):
+                raise ValueError(f"Unsupported online shorthand {spec!r} for targets[{pattern}]. Use a weight spec.")
+            _check_spec(spec, f"targets[{pattern}]", ONLINE_LINEAR_METHODS | ONLINE_MOE_METHODS)
         super().__init__(args)
 
     @classmethod
@@ -126,7 +97,21 @@ class AscendOnlineQuantizationConfig(OnlineQuantizationConfig):
         # skipped; keep this callable for code that probes it unconditionally.
         return 0
 
+    def _get_method_cls(
+        self, spec: QuantSpec | None, table: dict[QuantKey, type], layer_cls: type[torch.nn.Module]
+    ) -> type | None:
+        # TODO: use a public backend method hook when vLLM exposes one.
+        # Keep upstream target matching, packed-layer checks and coverage.
+        if spec is None or spec.weight is None:
+            return None
+        if issubclass(layer_cls, ParallelLMHead):
+            raise NotImplementedError("Ascend online quantization does not support lm_head.")
+        methods = ONLINE_MOE_METHODS if issubclass(layer_cls, RoutedExperts) else ONLINE_LINEAR_METHODS
+        return _check_spec(spec, layer_cls.__name__, methods)
+
     def get_quant_method(self, layer, prefix):
+        # Choose the NPU fallback before upstream instantiates a default
+        # method, which can trigger non-Ascend MoE backend selection.
         if self.resolve_quant_method_cls(type(layer), prefix) is None:
             if isinstance(layer, LinearBase):
                 return AscendUnquantizedLinearMethod()

@@ -36,8 +36,8 @@ from __future__ import annotations
 import torch
 from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
-from vllm.model_executor.layers.linear import RowParallelLinear
-from vllm.model_executor.layers.quantization.utils.quant_utils import weight_amax
+from vllm.model_executor.layers.linear import RowParallelLinear, register_weight_loader_v2_supported_method
+from vllm.model_executor.layers.quantization.utils.quant_utils import kInt8DynamicTokenSym, weight_amax
 from vllm.model_executor.utils import replace_parameter
 
 from vllm_ascend.quantization.method_adapters import (
@@ -260,6 +260,7 @@ def _params_on(device: torch.device, params: dict[str, torch.Tensor]) -> dict[st
     return {name: tensor.to(device) for name, tensor in params.items()}
 
 
+@register_weight_loader_v2_supported_method
 class AscendInt8PerChannelOnlineLinearMethod(AscendOnlineLinearMethod):
     """Online INT8 per-output-channel quantization for dense linear layers.
 
@@ -270,6 +271,7 @@ class AscendInt8PerChannelOnlineLinearMethod(AscendOnlineLinearMethod):
     kernel call and the scale parameters unchanged.
     """
 
+    activation_quant_key = kInt8DynamicTokenSym
     scheme_cls = AscendW8A8DynamicLinearMethod
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
@@ -352,6 +354,7 @@ class AscendInt8PerChannelOnlineMoEMethod(AscendOnlineFusedMoEMethod):
     weights come from :class:`AscendW8A8DynamicFusedMoEMethod` unchanged.
     """
 
+    activation_quant_key = kInt8DynamicTokenSym
     scheme_cls = AscendW8A8DynamicFusedMoEMethod
 
     def __init__(self, moe: FusedMoEConfig) -> None:

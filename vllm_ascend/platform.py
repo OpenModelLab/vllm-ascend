@@ -58,7 +58,6 @@ from vllm_ascend.models.config import (
 
 # isort: off
 from vllm_ascend.utils import (
-    ASCEND_ONLINE_QUANT_METHODS,
     ASCEND_QUANTIZATION_METHOD,
     COMPILATION_PASS_KEY,
     COMPRESSED_TENSORS_METHOD,
@@ -125,15 +124,7 @@ class NPUPlatform(Platform):
         "inkling2",
         "modelopt_mxfp8",
         "mxfp8",
-        # Online (load-time) quantization: a plain bf16 checkpoint quantized
-        # while the weights are loaded. `online` is vLLM's generic name and
-        # `int8_per_channel` is Ascend's own recipe (per-channel INT8 weights
-        # with dynamically per-token INT8 activations, dense and routed-expert
-        # layers). Both are listed here because verify_quantization() checks
-        # this list; patch_online_quant adds `int8_per_channel` to vLLM's
-        # method list and makes vLLM construct `AscendOnlineQuantizationConfig`,
-        # which rejects the online weight keys Ascend has no method for.
-        *ASCEND_ONLINE_QUANT_METHODS,
+        "online",
     ]
 
     @classmethod
@@ -454,6 +445,7 @@ class NPUPlatform(Platform):
                 AscendFp8Config,
                 AscendModelOptMxFp8Config,
                 AscendModelSlimConfig,
+                AscendOnlineQuantizationConfig,
             )
         else:
             from vllm_ascend._310p.quantization import AscendModelSlimConfig310  # noqa: F401

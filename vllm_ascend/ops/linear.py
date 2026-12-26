@@ -195,15 +195,11 @@ class AscendLinearBase(LinearBase):
         self.prefix = prefix
         if quant_config is None:
             self.quant_method: QuantizeMethodBase | None = AscendUnquantizedLinearMethod()
+        elif isinstance(quant_config, QuantizationConfig):
+            self.quant_method = resolve_quant_method(quant_config, self, prefix)
         else:
-            # Route through vLLM's resolver, exactly like `LinearBase.__init__`
-            # does, instead of calling `quant_config.get_quant_method` directly.
-            # Calling the config directly skips the online-quantization overlay
-            # (`quant_config.online_quantization_config`), so a checkpoint that
-            # carries quantization metadata plus an online target would silently
-            # leave the layer in its checkpoint dtype.
-            quant_method = resolve_quant_method(quant_config, self, prefix=prefix)
-            self.quant_method = quant_method if quant_method is not None else AscendUnquantizedLinearMethod()
+            # Legacy adapters only implement get_quant_method, without a checkpoint overlay.
+            self.quant_method = quant_config.get_quant_method(self, prefix=prefix)
         self.return_bias = return_bias
         self.disable_tp = disable_tp
 

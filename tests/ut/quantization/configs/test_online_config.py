@@ -21,22 +21,30 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
-from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
+from vllm.config.quantization import QuantizationConfigArgs, QuantSpec, resolve_quantization_config
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.linear import LinearBase
+from vllm.model_executor.layers.quantization import get_quantization_config
 from vllm.model_executor.layers.quantization.online.base import OnlineQuantizationConfig
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8StaticChannelSym,
     kFp8StaticTensorSym,
+    kInt8DynamicTokenSym,
     kInt8StaticChannelSym,
 )
+from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
+from vllm.model_executor.model_loader.weight_utils import get_quant_config
 
 from tests.ut.base import TestBase
 from vllm_ascend.device.hardware_profile import QuantizationBackendFamily
 from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 from vllm_ascend.quantization.configs import online_config
+from vllm_ascend.quantization.configs.modelopt_mxfp8_config import AscendModelOptMxFp8Config
 from vllm_ascend.quantization.configs.online_config import AscendOnlineQuantizationConfig
-from vllm_ascend.quantization.methods.online.int8 import AscendInt8PerChannelOnlineLinearMethod
+from vllm_ascend.quantization.methods.online.int8 import (
+    AscendInt8PerChannelOnlineLinearMethod,
+    AscendInt8PerChannelOnlineMoEMethod,
+)
 
 MODULE = "vllm_ascend.quantization.configs.online_config"
 
@@ -152,8 +160,54 @@ class TestAscendOnlineConfigInit(TestBase):
         with _profile(_STANDARD), self.assertRaises(NotImplementedError):
             AscendOnlineQuantizationConfig(args)
 
-    def test_min_capability_is_zero(self):
-        self.assertEqual(AscendOnlineQuantizationConfig.get_min_capability(), 0)
+    def test_registered_backend_via_upstream_loader(self):
+        args = resolve_quantization_config("online", {"linear": "int8_per_channel_static"})
+        model = SimpleNamespace(
+            quantization="online", quantization_config=args, hf_config=SimpleNamespace(), hf_overrides={}
+        )
+        with _profile(_STANDARD):
+            config = get_quant_config(model, MagicMock())
+        self.assertIsInstance(config, AscendOnlineQuantizationConfig)
+        self.assertIs(get_quantization_config("mxfp8"), AscendModelOptMxFp8Config)
+        # A non-Ascend config keeps vLLM's own MoE method.
+        other = OnlineQuantizationConfig(_int8_args())
+        self.assertIsNot(
+            other.resolve_quant_method_cls(RoutedExperts, "experts")[-1], AscendInt8PerChannelOnlineMoEMethod
+        )
+
+    def test_omitted_activation_and_explicit_dynamic_select_w8a8(self):
+        args = QuantizationConfigArgs(
+            linear="int8_per_channel_static",
+            moe=QuantSpec(weight=kInt8StaticChannelSym, activation=kInt8DynamicTokenSym),
+        )
+        with _profile(_STANDARD):
+            config = AscendOnlineQuantizationConfig(args)
+        for kind, method in (
+            (LinearBase, AscendInt8PerChannelOnlineLinearMethod),
+            (RoutedExperts, AscendInt8PerChannelOnlineMoEMethod),
+        ):
+            resolved = config.resolve_quant_method_cls(kind, "model.layer")
+            self.assertIs(resolved[-1], method)
+            self.assertEqual(resolved[-2].activation, kInt8DynamicTokenSym)
+        self.assertIsNone(config.resolve_quant_method_cls(ParallelLMHead, "lm_head"))
+
+    def test_reject_unsupported_requests_before_matching(self):
+        for args, message in (
+            ({"linear": {"weight": "int8_per_channel_static", "activation": None}}, "activation"),
+            ({"targets": {"unused": {"weight": "int8_per_channel_static", "activation": None}}}, "unused"),
+            ({"moe": {"weight": "int8_per_channel_static", "hadamard_size": 32}}, "hadamard"),
+            ({"lm_head": "int8_per_channel_static"}, "lm_head"),
+        ):
+            with self.subTest(args=args), _profile(_STANDARD), self.assertRaisesRegex(NotImplementedError, message):
+                AscendOnlineQuantizationConfig(QuantizationConfigArgs(**args))
+
+    def test_direct_reload_cannot_use_a_checkpoint_backend(self):
+        with (
+            _profile(_STANDARD),
+            patch(f"{MODULE}.envs.VLLM_RELOAD_MODE", "direct"),
+            self.assertRaisesRegex(NotImplementedError, "direct"),
+        ):
+            AscendOnlineQuantizationConfig(_int8_args())
 
 
 class TestAscendOnlineConfigMethods(TestBase):
@@ -181,6 +235,24 @@ class TestAscendOnlineConfigMethods(TestBase):
 
         ascend_moe.assert_called_once_with(moe=sentinel)
         self.assertIs(method, ascend_moe.return_value)
+
+    def test_targets_use_upstream_fused_mapping_and_coverage(self):
+        args = QuantizationConfigArgs(targets={"model.*_proj": {"weight": "int8_per_channel_static"}})
+        with _profile(_STANDARD):
+            config = AscendOnlineQuantizationConfig(args)
+        config.packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
+        layer = _LinearLayer("model.gate_up_proj")
+        with _patch_vllm_config():
+            self.assertIsInstance(config.get_quant_method(layer, layer.prefix), AscendInt8PerChannelOnlineLinearMethod)
+        self.assertEqual(config.unmatched_selections, [])
+        self.assertIsInstance(config.get_quant_method(layer, "model.other"), AscendUnquantizedLinearMethod)
+
+    def test_ignore_has_the_native_fallback(self):
+        with _profile(_STANDARD):
+            config = AscendOnlineQuantizationConfig(_int8_args(ignore=["*.down_proj"]))
+        layer = _LinearLayer()
+        self.assertIsInstance(config.get_quant_method(layer, layer.prefix), AscendUnquantizedLinearMethod)
+        self.assertFalse(config.quantized_layers)
 
     def test_a_matched_layer_is_left_to_upstream(self):
         with _profile(_STANDARD):

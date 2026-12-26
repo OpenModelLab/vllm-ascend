@@ -112,12 +112,3 @@ import vllm_ascend.patch.platform.patch_example_connector  # noqa
 import vllm_ascend.patch.platform.patch_kv_cache_coordinator  # noqa: F401,E402
 
 import vllm_ascend.patch.platform.patch_mamba_manager  # noqa: F401,E402
-
-# Online quantization dispatches through vLLM's global tables, so this has to run
-# in every process that builds layers. Apply it last: importing it pulls in the
-# Ascend ops package, which must happen after the MoE factory patch above.
-from vllm_ascend.patch.platform.patch_online_quant import (  # noqa: E402
-    apply_online_quantization_patch,
-)
-
-apply_online_quantization_patch()
