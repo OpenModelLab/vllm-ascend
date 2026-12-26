@@ -213,6 +213,9 @@ runner_mapping:
     default: a3-2
   tests/e2e/pull_request/one_card/test_flash_attn_precision\.py$:
     default: a5-1
+  # The online MXFP8 recipe needs Ascend 950 MX matmul.
+  tests/e2e/pull_request/one_card/test_online_quantization\.py$:
+    default: a5-1
   tests/e2e/pull_request/one_card/test_swiglu_mx_quant\.py$:
     default: a5-1
   tests/e2e/pull_request/one_card/test_hisparse_(attention|integration|prefill_staging)\.py$:

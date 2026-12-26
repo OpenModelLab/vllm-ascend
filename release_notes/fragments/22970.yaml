@@ -2,9 +2,8 @@ pr: 22970
 entries:
   - category: feature
     text: >-
-      Added experimental online INT8 quantization on Ascend: a BF16/FP16
-      checkpoint can be quantized while its weights are loaded with
-      `--quantization int8_per_channel` (per-output-channel INT8 weights and
-      dynamically per-token INT8 activations, for dense linear layers and
-      routed experts), so no calibration dataset or pre-quantized checkpoint
-      is required.
+      Users can now quantize BF16 or FP16 Linear and gated MoE weights at load
+      time with `--quantization online` and
+      `--quantization-config '{"linear":"int8_per_channel_static","moe":"int8_per_channel_static"}'`.
+      Ascend 950 also accepts `mxfp8` in either field. This experimental path
+      requires no calibration data or pre-quantized checkpoint.

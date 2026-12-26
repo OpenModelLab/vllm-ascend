@@ -134,79 +134,41 @@ Layers the checkpoint left unquantized, such as `visual.merger.*` on multimodal 
 
 Only the block-wise flavour is supported. A native FP8 checkpoint without `weight_block_size` (per-tensor or per-channel scales) has no Ascend execution path yet; re-quantize it with ModelSlim or LLM-Compressor instead.
 
-### 4. Online quantization (no pre-quantized checkpoint needed)
+### 4. Online quantization from floating-point weights
+
+Use `--quantization online` with a plain BF16 or FP16 checkpoint. The loader converts selected projections when their source weights arrive. Inference uses the existing Ascend kernels and quantizes activations dynamically. You do not need a calibration dataset or a second checkpoint.
 
 !!! warning "Experimental"
 
-    Online quantization on Ascend is experimental and limited to what this section
-    describes: only the INT8 per-channel weight recipe has an execution path, only
-    on the standard Ascend quantization backend (A2/A3/A5), and the
-    `--quantization` / `--quantization-config` surface may change in later
-    releases. Evaluate it on your model before depending on it.
+    This path supports initial layerwise loading of Linear layers and gated routed experts without expert bias. It does not support online LM heads, pre-quantized inputs, direct reload or training-time weight updates. The peak memory during loading depends on the order of the checkpoint tensors.
 
-Instead of quantizing offline, vLLM Ascend can quantize a plain BF16/FP16
-checkpoint **while the weights are loaded**. No calibration dataset and no
-pre-quantized checkpoint are needed: each weight is quantized from the value
-stored in the checkpoint, so only the INT8 result is ever kept in device
-memory.
+| Recipe | Hardware | Weight scale | Activation |
+| --- | --- | --- | --- |
+| `int8_per_channel_static` | A2, A3 and Ascend 950 | One per output channel | Dynamic INT8 per token |
+| `mxfp8` | Ascend 950 | One E8M0 scale per 32 values | Dynamic MXFP8 |
 
-The only online recipe with an Ascend execution path is INT8
-per-output-channel weights with dynamically per-token quantized INT8
-activations, which is the same kernel used by a ModelSlim `W8A8_DYNAMIC`
-checkpoint:
+To load dense layers in INT8, leave the activation field unset. An explicit `"activation": null` requests a weight-only method and is unsupported by these W8A8 recipes.
 
 ```bash
-# Dense linear layers and routed experts
-vllm serve /path/to/Qwen3-30B-A3B --quantization int8_per_channel
-
-# Or select the layer kinds yourself
 vllm serve /path/to/Qwen3-8B --quantization online \
-    --quantization-config.linear int8_per_channel_static
+    --quantization-config '{"linear":"int8_per_channel_static"}'
 ```
 
-`int8_per_channel` is Ascend's name for this recipe and applies it to both dense
-linear layers and routed experts. To pick the layer kinds yourself, combine
-`--quantization online` with `linear` and/or `moe`:
+To quantize both Linear layers and routed experts on Ascend 950, use the following command. Use `int8_per_channel_static` in both fields for INT8. The explicit online entry preserves the existing `--quantization mxfp8` route for serialized ModelOpt checkpoints.
 
 ```bash
 vllm serve /path/to/Qwen3-30B-A3B --quantization online \
-    --quantization-config '{"linear": "int8_per_channel_static"}'
+    --quantization-config '{"linear":"mxfp8","moe":"mxfp8"}'
 ```
 
-`--quantization-config.ignore` skips matching layers and
-`--quantization-config.targets` gives individual layers their own recipe.
-Layers that match nothing keep the checkpoint dtype:
+Use `ignore` to skip layers or `targets` to select individual projections. A matched fused layer must use the same recipe for every shard. The following example selects only the routed experts.
 
 ```bash
 vllm serve /path/to/Qwen3-30B-A3B --quantization online \
-    --quantization-config '{"targets": {"*mlp.experts*": "int8_per_channel_static"}}'
+    --quantization-config '{"targets":{"*mlp.experts*":{"weight":"int8_per_channel_static"}}}'
 ```
 
-Online quantization converts a **plain** checkpoint. Combining `--quantization-config`
-with a checkpoint that already quantized the same layers asks for online
-*re-quantization*, which is not implemented on Ascend yet: loading fails with an
-explicit error while those layers are built. Serve such a checkpoint with its own
-quantization method instead (for example `--quantization ascend` for a ModelSlim
-checkpoint), or start from a BF16/FP16 checkpoint.
-
-Notes:
-
-- Layers are quantized one at a time. Each layer's full-precision weight is
-  staged on the meta device by vLLM's online quantization base and materialized
-  just before it is quantized, so the peak weight footprint is roughly one BF16
-  layer plus the already-quantized INT8 prefix.
-- FP8, MXFP8 and MXFP4 online recipes are rejected before any weight is loaded,
-  with the supported weight keys in the message: they need an FP8 matmul path
-  that Ascend A2/A3 does not provide.
-- Online re-quantization of a checkpoint-quantized layer is not supported yet;
-  such a combination is rejected while the layer is built.
-- Reloading weights into an online-quantized model is not supported yet.
-- MoE layers with expert bias (for example GPT-OSS) are rejected: the Ascend
-  W8A8 expert path does not consume `w13_bias`/`w2_bias`, so online
-  quantization would otherwise drop them silently.
-- The quantized result is numerically equivalent to re-quantizing the same
-  checkpoint with ModelSlim `W8A8_DYNAMIC` and serving it with
-  `--quantization ascend`; online quantization just removes the offline step.
+For tensor-parallel INT8, ranks that split the input dimension reduce the row maxima during loading. Tensor-sharded experts spanning data or prefill context parallel groups are unsupported. For MXFP8, align split input dimensions to 32 values and both local expert dimensions to 64. Each model must also support the requested compute dtype.
 
 ## Running Quantized Models
 
