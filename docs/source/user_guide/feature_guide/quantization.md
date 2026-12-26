@@ -591,6 +591,46 @@ incorrect in the full-set denominator. The answer cue is a diagnostic
 forced choice, not an official benchmark protocol. Keep private JSON,
 generated prefixes and checkpoint files out of published results.
 
+#### Interleave online and offline engines on one A5
+
+Use the matching disposable checkpoint from the previous section.
+Pick an idle A5 with room for both engines. Both runs use the same
+card and a fresh pair of processes. The second run reverses the launch
+order and workload order. CANN profiling must produce kernel_details.csv.
+
+```bash
+set -eu
+umask 077
+export ASCEND_RT_VISIBLE_DEVICES="${CARD:?}"
+export VLLM_WORKER_MULTIPROC_METHOD=spawn VLLM_ENABLE_V1_MULTIPROCESSING=1
+s="${SCHEME:?set int8 or mxfp8}"
+dir="${SCRATCH:?}/joint-$s"
+for first in online offline; do
+    python -B -m tools.profiling.bench_checkpoint_pair "${MODEL:?}" "$dir/ref" "$s" \
+        "$first" "$dir/first-$first"
+done
+python -B -m tools.profiling.compare_checkpoint_pair "$dir/first-online" \
+    "$dir/first-offline" "$dir/interleaved.json"
+```
+
+Run this comparison with dedicated devices and a fixed host workload.
+Both engines stay resident with 8 GiB of KV cache each. Each batch runs
+to completion before the next one starts. Five workloads cover batch
+sizes 1, 8 and 64, a 4096-token prompt and a 256-token decode. Warm up
+each engine five times per workload, then alternate ABBA and BAAB over
+12 blocks. Each block ratio divides total offline time by total online
+time for identical token counts. Compare per-order medians, the pooled
+throughput ratio, repeated offline spread and the TTFT and TPOT tails.
+The low and high fields are order statistics for a nominal 95% median
+interval assuming independent blocks. Drift can violate this assumption.
+
+Check the number of distinct output digests before interpreting the
+timings. A value above one needs investigation. The post-timing profile
+uses a fresh batch of eight and three decode graph replays. Compare
+operator signatures and counts inside and outside the graph. Inspect
+unmatched signatures in the raw counters before interpreting differences.
+These are closed-loop engine trials, not a request-rate or service SLA test.
+
 #### Interleave two independent output head engines
 
 On a single idle A5 with room for **two engines**, set `CARD` and `MODEL`
