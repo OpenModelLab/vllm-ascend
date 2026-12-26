@@ -505,8 +505,23 @@ class AscendOnlineFusedMoEMethod(_AscendOnlineMethodMixin, _AscendMoEMethodMixin
     scheme_cls: type[AscendMoEScheme]
 
     def __init__(self, moe: FusedMoEConfig) -> None:
-        OnlineMoEMethodBase.__init__(self, moe)
+        if moe.has_bias or moe.w13_num_shards != 2:
+            raise NotImplementedError("Online Ascend MoE requires gated experts without bias.")
+        super().__init__(moe)
         self.quant_method = self.scheme_cls()
+
+    def create_weights(
+        self, layer, num_experts, hidden_size, intermediate_size_per_partition, params_dtype, **extra_weight_attrs
+    ):
+        if (
+            params_dtype not in (torch.bfloat16, torch.float16)
+            or min(num_experts, hidden_size, intermediate_size_per_partition) <= 0
+        ):
+            raise ValueError("Online Ascend MoE requires non-empty BF16 or FP16 weights.")
+        self.quant_method.validate_weight_shapes(layer, intermediate_size_per_partition)
+        super().create_weights(
+            layer, num_experts, hidden_size, intermediate_size_per_partition, params_dtype, **extra_weight_attrs
+        )
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         self.quant_method.process_weights_after_loading(layer)

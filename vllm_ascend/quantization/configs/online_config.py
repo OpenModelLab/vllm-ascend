@@ -23,10 +23,10 @@ from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.quantization import register_quantization_config
 from vllm.model_executor.layers.quantization.online.base import OnlineQuantizationConfig
-from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
+from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey, kMxfp8Static
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 
-from vllm_ascend.device.hardware_profile import QuantizationBackendFamily, get_current_hardware_profile
+from vllm_ascend.device.hardware_profile import QuantizationBackendFamily, WeightFormat, get_current_hardware_profile
 from vllm_ascend.ops.fused_moe.routed_experts import AscendUnquantizedFusedMoEMethod
 from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 from vllm_ascend.quantization.methods.online import DEFAULT_ACTIVATIONS, ONLINE_LINEAR_METHODS, ONLINE_MOE_METHODS
@@ -45,6 +45,8 @@ def _check_spec(
             f"Ascend online quantization does not support {where} weight={quant_key_name(spec.weight)}. "
             f"Supported weights: {supported}."
         )
+    if spec.weight == kMxfp8Static and not get_current_hardware_profile().supports_weight_format(WeightFormat.MXFP8):
+        raise NotImplementedError("Online MXFP8 requires Ascend 950.")
     activation = spec.activation if "activation" in spec.fields_set else DEFAULT_ACTIVATIONS[spec.weight]
     method = methods.get((spec.weight, activation))
     if method is None:
@@ -75,18 +77,19 @@ class AscendOnlineQuantizationConfig(OnlineQuantizationConfig):
         if get_current_hardware_profile().quantization_backend_family is not QuantizationBackendFamily.STANDARD:
             raise NotImplementedError(
                 "online quantization is not supported on this hardware profile: only the standard Ascend "
-                "quantization backend (A2/A3/A5) ships the INT8 W8A8 schemes it reuses."
+                "quantization backend (A2/A3/A5) supports online quantization."
             )
         if envs.VLLM_RELOAD_MODE == "direct":
-            raise NotImplementedError("Ascend online INT8 requires layerwise loading, not direct reload.")
+            raise NotImplementedError("Ascend online quantization requires layerwise loading, not direct reload.")
         if args.lm_head is not None:
             raise NotImplementedError("Ascend online quantization does not support lm_head.")
         _check_spec(args.linear, "linear", ONLINE_LINEAR_METHODS)
         _check_spec(args.moe, "moe", ONLINE_MOE_METHODS)
         for pattern, spec in (args.targets or {}).items():
-            # The upstream string shorthands do not describe W8A8. In
-            # particular, int8_per_channel_weight_only must stay weight-only.
-            if isinstance(spec, str):
+            # Only the MXFP8 shorthand describes a supported W8A8 pair.
+            if spec == "mxfp8":
+                spec = QuantSpec(weight=kMxfp8Static)
+            elif isinstance(spec, str):
                 raise ValueError(f"Unsupported online shorthand {spec!r} for targets[{pattern}]. Use a weight spec.")
             _check_spec(spec, f"targets[{pattern}]", ONLINE_LINEAR_METHODS | ONLINE_MOE_METHODS)
         super().__init__(args)

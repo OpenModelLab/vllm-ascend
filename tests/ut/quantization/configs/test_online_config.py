@@ -45,10 +45,13 @@ from vllm_ascend.quantization.methods.online.int8 import (
     AscendInt8PerChannelOnlineLinearMethod,
     AscendInt8PerChannelOnlineMoEMethod,
 )
+from vllm_ascend.quantization.methods.online.mxfp8 import AscendMXFP8OnlineLinearMethod, AscendMXFP8OnlineMoEMethod
 
 MODULE = "vllm_ascend.quantization.configs.online_config"
 
-_STANDARD = SimpleNamespace(quantization_backend_family=QuantizationBackendFamily.STANDARD)
+_STANDARD = SimpleNamespace(
+    quantization_backend_family=QuantizationBackendFamily.STANDARD, supports_weight_format=lambda _: True
+)
 _COMPATIBILITY = SimpleNamespace(quantization_backend_family=QuantizationBackendFamily.COMPATIBILITY)
 
 _VLLM_CONFIG = SimpleNamespace(model_config=SimpleNamespace(dtype=torch.bfloat16))
@@ -141,7 +144,7 @@ class TestAscendOnlineConfigInit(TestBase):
         self.assertIn("targets[*mlp.experts*]", str(raised.exception))
 
     def test_target_shorthand_name_is_rejected_for_an_unsupported_recipe(self):
-        args = QuantizationConfigArgs(targets={"*mlp*": "mxfp8"})
+        args = QuantizationConfigArgs(targets={"*mlp*": "int8_per_channel_weight_only"})
 
         with _profile(_STANDARD), self.assertRaises(ValueError):
             AscendOnlineQuantizationConfig(args)
@@ -200,6 +203,23 @@ class TestAscendOnlineConfigInit(TestBase):
         ):
             with self.subTest(args=args), _profile(_STANDARD), self.assertRaisesRegex(NotImplementedError, message):
                 AscendOnlineQuantizationConfig(QuantizationConfigArgs(**args))
+
+    def test_mxfp8_and_mixed_recipes_use_native_classes(self):
+        with _profile(_STANDARD):
+            cfg = AscendOnlineQuantizationConfig(QuantizationConfigArgs(linear="mxfp8", moe="int8_per_channel_static"))
+            self.assertIs(cfg.resolve_quant_method_cls(LinearBase, "proj")[-1], AscendMXFP8OnlineLinearMethod)
+            self.assertIs(
+                cfg.resolve_quant_method_cls(RoutedExperts, "experts")[-1], AscendInt8PerChannelOnlineMoEMethod
+            )
+            cfg = AscendOnlineQuantizationConfig(QuantizationConfigArgs(targets={"*experts": "mxfp8"}))
+            self.assertIs(cfg.resolve_quant_method_cls(RoutedExperts, "model.experts")[-1], AscendMXFP8OnlineMoEMethod)
+
+    def test_unsupported_hardware_rejects_mxfp8_at_startup(self):
+        profile = SimpleNamespace(
+            quantization_backend_family=QuantizationBackendFamily.STANDARD, supports_weight_format=lambda _: False
+        )
+        with _profile(profile), self.assertRaisesRegex(NotImplementedError, "950"):
+            AscendOnlineQuantizationConfig(QuantizationConfigArgs(linear="mxfp8"))
 
     def test_direct_reload_cannot_use_a_checkpoint_backend(self):
         with (

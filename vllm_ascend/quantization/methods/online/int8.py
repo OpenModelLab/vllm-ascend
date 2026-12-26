@@ -35,7 +35,6 @@ from __future__ import annotations
 
 import torch
 from vllm.logger import logger
-from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
 from vllm.model_executor.layers.linear import RowParallelLinear, register_weight_loader_v2_supported_method
 from vllm.model_executor.layers.quantization.utils.quant_utils import kInt8DynamicTokenSym, weight_amax
 from vllm.model_executor.utils import replace_parameter
@@ -295,19 +294,6 @@ class AscendInt8PerChannelOnlineMoEMethod(AscendOnlineFusedMoEMethod):
 
     activation_quant_key = kInt8DynamicTokenSym
     scheme_cls = AscendW8A8DynamicFusedMoEMethod
-
-    def __init__(self, moe: FusedMoEConfig) -> None:
-        # The runtime delegates to AscendW8A8DynamicFusedMoEMethod, whose
-        # grouped matmuls pass bias=None; a biased expert layer would silently
-        # drop w13_bias/w2_bias, so reject it before any weight is loaded.
-        if getattr(moe, "has_bias", False):
-            raise NotImplementedError(
-                "Online int8 quantization does not support MoE layers with expert bias "
-                "(e.g. GPT-OSS): the Ascend W8A8_DYNAMIC expert path does not apply "
-                "w13_bias/w2_bias. Serve this model without online quantization, or use "
-                "an unbiased MoE checkpoint."
-            )
-        super().__init__(moe)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if self._already_processed(layer):
