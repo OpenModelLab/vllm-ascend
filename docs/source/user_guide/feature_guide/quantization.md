@@ -358,6 +358,45 @@ Use repeated, interleaved runs for performance decisions. Share only aggregate
 results and remove the private inputs and raw scores from the scratch area
 after validation.
 
+#### Interleave two independent output head engines
+
+On a single idle A5 with room for **two engines**, set `CARD` and `MODEL`
+to the physical device and the local indexed Qwen3-8B BF16 checkpoint.
+The two engines reside on the same card. Only one generates at a time.
+Keep each pair in its own process and use fresh caches.
+
+```bash
+set -eu
+umask 077
+export ASCEND_RT_VISIBLE_DEVICES="${CARD:?}"
+export VLLM_WORKER_MULTIPROC_METHOD=spawn VLLM_ENABLE_V1_MULTIPROCESSING=1
+out="$PWD/head-pairs"
+mkdir "$out"
+for tag in int8-trace mxfp8-trace mxfp8-control int8-control; do
+    flags=()
+    if [[ "$tag" == *-trace ]]; then flags=(--trace); fi
+    python -B -u -m tools.profiling.bench_joint_head "${MODEL:?}" "${tag%-*}" \
+        "$out/$tag" "${flags[@]}" >"$out/$tag.log" 2>&1
+    cp "$out/$tag.log" "$out/$tag/load.log"
+done
+python -B -m tools.profiling.compare_head_interleaved "$out"
+```
+
+The trace run loads the BF16 head first and records allocation history
+during weight loading. The control reverses launch and batch order with
+history off. Both runs keep the quantized backbone and graph settings fixed.
+The comparator checks tensor digests and independently measured BF16 source
+lifetimes. `memory.csv` reports per-worker allocator deltas during model load,
+excluding graph capture and KV cache. A single live source can still raise
+the absolute peak if its conversion happens late in the load.
+
+For each batch size, each of eight blocks contains four generation calls.
+The order alternates between ABBA and BAAB. A uses a BF16 head. B quantizes the head online.
+In `blocks.csv`, a ratio greater than one means that the online head
+completed the same token budget faster. Inspect both orders and both
+runs before drawing conclusions from the combined median in `results.csv`.
+This benchmark does not measure minimum deployment capacity.
+
 ### Run the Qwen3.5 MoE text path with MXFP8
 
 This single-card A5 example selects language-model projections and routed
