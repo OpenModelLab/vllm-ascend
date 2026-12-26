@@ -512,6 +512,39 @@ comparison command and choose a fresh output path. Inspect
 interpreting any pair. A failed control remains a failure in this mode.
 Repeat on one engine with fixed request grouping to investigate.
 
+#### Test GPQA submission size within one engine
+
+Run this before cleaning up the private inputs from the previous section.
+This checks the batch sensitivity of prefill using the same BF16 prefix
+tokens, including for the quantized models. It generates no new reasoning.
+Use one idle card per active engine and a new output directory.
+
+```bash
+set -eu
+umask 077
+export ASCEND_RT_VISIBLE_DEVICES="${CARD:?}"
+export VLLM_WORKER_MULTIPROC_METHOD=spawn VLLM_ENABLE_V1_MULTIPROCESSING=1
+out="${SCRATCH:?}/gpqa-quantized"
+for scheme in bf16 int8 mxfp8; do
+    trial="$scheme-replay"
+    if [ "$scheme" = bf16 ]; then trial=bf16; fi
+    python -B -u -m tools.profiling.audit_gpqa_batches "${MODEL:?}" "${DATA:?}" "$scheme" \
+        "$out/batches-$scheme" "$out"/bf16-[01]/private.json
+    python -B -m tools.profiling.compare_gpqa_batches "$out/batches-$scheme" "$out/$scheme-batches.json" \
+        --bf16 "$out"/bf16-[01]/private.json --trial "$out"/"$trial"-[01]/private.json \
+        --own "$out"/"$scheme"-[01]/private.json
+done
+```
+
+Every variant uses the same engine for the four passes. Submit 99, 1, 1
+and 99 prompts per call. Engine scheduling may split requests further.
+Compare passes 0 and 3 for repeated grouping and 1 and 2 for repeated
+single requests. Compare 0 and 1, then 3 and 2 for submission effects.
+The comparator also checks the earlier run and its independent-generation
+control. A changed score need not change the winning option. A stable
+overall count need not imply the same choices. Keep the per-item score
+files private and export only the aggregate reports.
+
 #### Interleave two independent output head engines
 
 On a single idle A5 with room for **two engines**, set `CARD` and `MODEL`
