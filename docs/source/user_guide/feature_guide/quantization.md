@@ -631,6 +631,40 @@ operator signatures and counts inside and outside the graph. Inspect
 unmatched signatures in the raw counters before interpreting differences.
 These are closed-loop engine trials, not a request-rate or service SLA test.
 
+#### Quantify single-request INT8 variation using two offline controls
+
+Use the same offline reference and one idle A5 with enough free memory
+for three engines (each reserves 8 GiB of KV cache). Keep the host idle
+and use the same physical card throughout if testing launch order.
+
+```bash
+set -eu
+umask 077
+export ASCEND_RT_VISIBLE_DEVICES="${CARD:?}"
+export VLLM_WORKER_MULTIPROC_METHOD=spawn VLLM_ENABLE_V1_MULTIPROCESSING=1
+dir="${SCRATCH:?}/joint-int8"
+for position in 0 1 2; do
+    python -B -m tools.profiling.bench_int8_single "${MODEL:?}" "$dir/ref" "$position" "$dir/slot-$position"
+    python -B -m tools.profiling.compare_int8_single "$dir/slot-$position" "$dir/result-$position.json"
+done
+```
+
+The position specifies when the online engine starts. The offline
+engines read the same checkpoint into separate processes. Per round all
+six execution orders run once. Each call generates 64 tokens on a single
+128-token prompt. Divide the average duration of the two offline
+controls by the online duration for equal numbers of requests. Also
+compare each control separately and report the offline-to-offline ratio.
+A difference between devices can confound differences in launch order.
+
+After timing, profile each engine with 16 batch-one decode replays.
+The interval between successive graph starts includes graph kernels,
+gaps within the graph span and the time until the next graph starts.
+Kernel coverage uses interval unions to avoid double counting parallel
+streams. Time not covered by recorded kernels cannot be assigned to
+host code without further evidence. Compare latency from unprofiled
+requests separately from device intervals during profiling.
+
 #### Interleave two independent output head engines
 
 On a single idle A5 with room for **two engines**, set `CARD` and `MODEL`
