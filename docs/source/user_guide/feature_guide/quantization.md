@@ -631,6 +631,45 @@ operator signatures and counts inside and outside the graph. Inspect
 unmatched signatures in the raw counters before interpreting differences.
 These are closed-loop engine trials, not a request-rate or service SLA test.
 
+#### Restart the online service between two paired HTTP trials
+
+Use the same Qwen3-8B checkpoint and offline reference as in the paired
+streaming experiment. Reserve one idle A5 for three simultaneous TP1
+servers with 8 GiB of KV cache each. Use a short scratch path. The
+driver reads Linux process counters and calls `npu-smi` for the visible
+physical card after each timed window.
+
+```bash
+set -eu
+umask 077
+export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+export ASCEND_RT_VISIBLE_DEVICES="${CARD:?}"
+export VLLM_WORKER_MULTIPROC_METHOD=spawn VLLM_ENABLE_V1_MULTIPROCESSING=1
+s="${SCHEME:?int8 or mxfp8}"
+dir="${SCRATCH:?}/joint-$s"
+python -B -m tools.profiling.monitor_stream_crossover "$dir/cross" "$dir/cpu.log" &
+observer=$!
+trap 'kill "$observer" 2>/dev/null || true' EXIT
+python -B -m tools.profiling.bench_stream_crossover "${MODEL:?}" "$dir/ref" "$s" "$dir/cross"
+wait "$observer"
+trap - EXIT
+python -B -m tools.profiling.compare_stream_crossover "$dir/cross/run.json" "$dir/cross.json" --samples "$dir/cpu.log"
+```
+
+Start the online server before two independent offline controls. Exercise
+all six service orders per workload. Restart only the online server and
+reverse the order for each input. The controls stay loaded throughout.
+INT8 covers 512-token output. MXFP8 also covers one and 32 concurrent
+requests with 64-token output. Requests use matched synthetic token IDs.
+
+Divide the mean of both offline durations by the online duration for
+equal output counts. Report each control separately, pooled request
+percentiles and complete token digest agreement. Compare the first and
+last launches with care. Restart order and elapsed time change together.
+Process CPU time covers all threads. Context switches and CPU placement
+describe only the main thread at the window boundaries. Device samples
+are taken after the requests finish and cannot attribute kernel time.
+
 #### Measure paired streaming requests with the output head enabled
 
 Prepare the matching offline reference as above. Use one idle A5 that
