@@ -45,7 +45,7 @@ class TestOnlineMXFP8(TestBase):
     def test_moe_waits_for_both_projections_before_quantization(self):
         layer = torch.nn.Module()
         layer.quant_config = None
-        config = SimpleNamespace(has_bias=False, w13_num_shards=2)
+        config = SimpleNamespace(has_bias=False, w13_num_shards=2, hidden_dim=64, intermediate_size_per_partition=128)
         with patch.object(AscendMXFP8OnlineMoEMethod, "scheme_cls") as scheme:
             method = AscendMXFP8OnlineMoEMethod(config)
         layer.quant_method = method

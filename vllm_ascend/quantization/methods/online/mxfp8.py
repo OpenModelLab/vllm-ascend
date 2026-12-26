@@ -86,6 +86,14 @@ class AscendMXFP8OnlineMoEMethod(AscendOnlineFusedMoEMethod):
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if self._already_processed(layer):
             return
+        # Validate both projections before replacing either source parameter.
+        for name, rows, k in (
+            ("w13_weight", 2 * self.moe.intermediate_size_per_partition, self.moe.hidden_dim),
+            ("w2_weight", self.moe.hidden_dim, self.moe.intermediate_size_per_partition),
+        ):
+            weight = getattr(layer, name)
+            if weight.is_meta or weight.dtype != layer.orig_dtype or weight.shape != (layer.num_experts, rows, k):
+                raise ValueError(f"Invalid MXFP8 expert shard for {name}.")
         _zero_expert_padding(self.moe, layer)
         # Release each BF16 projection before allocating the next one.
         for name in ("w13_weight", "w2_weight"):

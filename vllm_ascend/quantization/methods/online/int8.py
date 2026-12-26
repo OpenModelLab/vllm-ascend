@@ -34,8 +34,9 @@ from that scheme unchanged.
 from __future__ import annotations
 
 import torch
+from vllm.distributed import get_tp_group
 from vllm.logger import logger
-from vllm.model_executor.layers.linear import RowParallelLinear, register_weight_loader_v2_supported_method
+from vllm.model_executor.layers.linear import register_weight_loader_v2_supported_method
 from vllm.model_executor.layers.quantization.utils.quant_utils import kInt8DynamicTokenSym, weight_amax
 from vllm.model_executor.utils import replace_parameter
 
@@ -48,7 +49,6 @@ from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import (
     AscendW8A8DynamicFusedMoEMethod,
     AscendW8A8DynamicLinearMethod,
 )
-from vllm_ascend.utils import mlp_tp_enable, oproj_tp_enable
 
 __all__ = [
     "AscendInt8PerChannelOnlineLinearMethod",
@@ -175,18 +175,60 @@ def _linear_reduce_group(layer: torch.nn.Module):
         # Column-parallel (or replicated): every row this rank owns is complete.
         return None
 
-    prefix = getattr(layer, "prefix", "") or ""
-    if isinstance(layer, RowParallelLinear):
-        from vllm_ascend.distributed.parallel_state import get_mlp_tp_group, get_otp_group
+    # Custom ops own the actual partition (including shared-expert TP).
+    # Layer names alone cannot identify the correct communicator.
+    op = getattr(layer, "custom_op", None)
+    return op.comm_group if op is not None else get_tp_group()
 
-        if "o_proj" in prefix and oproj_tp_enable():
-            return get_otp_group()
-        if "down_proj" in prefix and mlp_tp_enable():
-            return get_mlp_tp_group()
 
-    from vllm.distributed import get_tp_group
+def _check_shards(layer, group, weights: tuple[torch.Tensor, ...]) -> None:
+    """Check load order and local shapes before entering a device MAX collective."""
+    name = getattr(layer, "layer_name", None) or getattr(layer, "prefix", "")
+    shapes = tuple((tuple(w.shape), w.dtype) for w in weights)
+    error = None
+    if any(w.is_meta or w.dtype not in (torch.float16, torch.bfloat16) or not w.numel() for w in weights):
+        error = "expected nonempty materialized BF16 or FP16 weights"
+    elif len(weights) == 1:
+        w = weights[0]
+        if w.ndim != 2 or w.shape != (
+            getattr(layer, "output_size_per_partition", w.shape[0]),
+            getattr(layer, "input_size_per_partition", w.shape[1]),
+        ):
+            error = "invalid linear shard"
+        elif group is not None and (
+            group.world_size != layer.tp_size
+            or group.rank_in_group != layer.tp_rank
+            or group.world_size * w.shape[1] != layer.input_size
+        ):
+            error = "linear communication group disagrees with K partition"
+    else:
+        w13, w2 = weights
+        cfg = layer.moe_config
+        if (
+            w13.ndim != 3
+            or w2.ndim != 3
+            or w13.dtype != w2.dtype
+            or w13.shape != (w2.shape[0], 2 * w2.shape[2], w2.shape[1])
+            or w2.shape
+            != (
+                getattr(layer, "num_experts", w2.shape[0]),
+                getattr(cfg, "hidden_dim", w2.shape[1]),
+                getattr(cfg, "intermediate_size_per_partition", w2.shape[2]),
+            )
+        ):
+            error = "invalid gated expert shards"
+        elif group is not None and (group.world_size != cfg.tp_size or group.rank_in_group != cfg.tp_rank):
+            error = "expert communication group disagrees with TP configuration"
 
-    return get_tp_group()
+    if group is not None:
+        # A malformed shard must not leave its peers waiting in HCCL.
+        state = (name, shapes, error)
+        peers = [None] * group.world_size
+        torch.distributed.all_gather_object(peers, state, group=group.cpu_group)
+        if any(peer != state for peer in peers):
+            raise ValueError(f"{name}: inconsistent INT8 shards or load order: {peers}")
+    if error:
+        raise ValueError(f"{name}: {error}: {shapes}")
 
 
 def _moe_reduce_group(moe_config):
@@ -210,8 +252,6 @@ def _moe_reduce_group(moe_config):
             "Enable expert parallelism (--enable-expert-parallel) or use "
             "--tensor-parallel-size 1 for the expert weights."
         )
-
-    from vllm.distributed import get_tp_group
 
     return get_tp_group()
 
@@ -247,16 +287,12 @@ class AscendInt8PerChannelOnlineLinearMethod(AscendOnlineLinearMethod):
             return
 
         weight = layer.weight.data
-        if weight.dim() != 2:
-            raise ValueError(
-                f"Online int8 quantization expects a 2-D linear weight, got shape {tuple(weight.shape)} "
-                f"for {getattr(layer, 'prefix', '<unknown>')}."
-            )
-
+        reduce_group = _linear_reduce_group(layer)
+        _check_shards(layer, reduce_group, (weight,))
         params_dtype = _scale_dtype(weight.dtype)
         qweight, scale = quantize_last_dim_to_int8(
             weight,
-            reduce_group=_linear_reduce_group(layer),
+            reduce_group=reduce_group,
             scale_dtype=params_dtype,
         )
 
@@ -301,25 +337,12 @@ class AscendInt8PerChannelOnlineMoEMethod(AscendOnlineFusedMoEMethod):
 
         w13_weight = layer.w13_weight.data
         w2_weight = layer.w2_weight.data
-        if w13_weight.dim() != 3 or w2_weight.dim() != 3:
-            raise ValueError(
-                "Online int8 quantization expects 3-D expert weights, got "
-                f"w13={tuple(w13_weight.shape)} and w2={tuple(w2_weight.shape)} "
-                f"for {getattr(layer, 'prefix', '<unknown>')}."
-            )
-
+        reduce_group = _moe_reduce_group(layer.moe_config)
+        _check_shards(layer, reduce_group, (w13_weight, w2_weight))
         params_dtype = _scale_dtype(w13_weight.dtype)
-        num_experts, w13_out, hidden_size = w13_weight.shape
-        if w13_out % 2 != 0:
-            raise ValueError(
-                "Online int8 quantization expects a fused gate/up expert weight with an even output dim, "
-                f"got {w13_out} for {getattr(layer, 'prefix', '<unknown>')}."
-            )
-        intermediate_size = w13_out // 2
-
+        num_experts, hidden_size, intermediate_size = w2_weight.shape
         _zero_expert_padding(layer.moe_config, layer)
 
-        reduce_group = _moe_reduce_group(layer.moe_config)
         # w13 contracts over hidden_size, which expert parallelism never shards.
         # w2 contracts over intermediate_size, which is sharded when the experts
         # themselves are tensor-parallel.

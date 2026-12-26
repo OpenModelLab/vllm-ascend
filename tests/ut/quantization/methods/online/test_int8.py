@@ -26,6 +26,7 @@ from tests.ut.base import TestBase
 from vllm_ascend.quantization.methods.online.int8 import (
     AscendInt8PerChannelOnlineLinearMethod,
     AscendInt8PerChannelOnlineMoEMethod,
+    _check_shards,
     _linear_reduce_group,
     _moe_reduce_group,
     _zero_expert_padding,
@@ -359,38 +360,43 @@ class TestReduceGroupSelection(TestBase):
         layer.input_size_per_partition = 8
         layer.prefix = "lm_head"
         tp_group = object()
-        with (
-            patch(f"{MODULE}.oproj_tp_enable", return_value=False),
-            patch("vllm.distributed.get_tp_group", return_value=tp_group),
-        ):
+        with patch(f"{MODULE}.get_tp_group", return_value=tp_group):
             self.assertIs(_linear_reduce_group(layer), tp_group)
 
-    def test_reduction_follows_the_fine_grained_o_proj_group(self):
-        layer = MagicMock(spec=RowParallelLinear)
-        layer.tp_size = 8
-        layer.input_size = 64
-        layer.input_size_per_partition = 8
-        layer.prefix = "model.layers.0.self_attn.o_proj"
-        otp_group = object()
-        with (
-            patch(f"{MODULE}.oproj_tp_enable", return_value=True),
-            patch("vllm_ascend.distributed.parallel_state.get_otp_group", return_value=otp_group),
-        ):
-            self.assertIs(_linear_reduce_group(layer), otp_group)
+    def test_reduction_uses_the_custom_ops_group(self):
+        group = object()
+        for prefix in ("self_attn.o_proj", "mlp.down_proj", "shared_experts.down_proj"):
+            layer = SimpleNamespace(
+                prefix=prefix,
+                tp_size=2,
+                input_size=64,
+                input_size_per_partition=32,
+                custom_op=SimpleNamespace(comm_group=group),
+            )
+            self.assertIs(_linear_reduce_group(layer), group)
 
-    def test_reduction_follows_the_fine_grained_down_proj_group(self):
-        layer = MagicMock(spec=RowParallelLinear)
-        layer.tp_size = 8
-        layer.input_size = 64
-        layer.input_size_per_partition = 8
-        layer.prefix = "model.layers.0.mlp.down_proj"
-        mlp_tp_group = object()
+    def test_remote_shard_error_stops_before_device_collective(self):
+        group = SimpleNamespace(world_size=2, rank_in_group=0, cpu_group=object())
+        layer = SimpleNamespace(prefix="proj", tp_size=2, tp_rank=0, input_size=64)
+
+        def gather(peers, state, group):
+            peers[:] = [state, (state[0], state[1], "invalid linear shard")]
+
         with (
-            patch(f"{MODULE}.oproj_tp_enable", return_value=False),
-            patch(f"{MODULE}.mlp_tp_enable", return_value=True),
-            patch("vllm_ascend.distributed.parallel_state.get_mlp_tp_group", return_value=mlp_tp_group),
+            patch("torch.distributed.all_gather_object", side_effect=gather),
+            self.assertRaisesRegex(ValueError, "invalid linear shard"),
         ):
-            self.assertIs(_linear_reduce_group(layer), mlp_tp_group)
+            _check_shards(layer, group, (torch.ones(4, 32, dtype=torch.bfloat16),))
+
+    def test_ep_does_not_reduce_different_experts(self):
+        self.assertIsNone(_moe_reduce_group(SimpleNamespace(tp_size=1, ep_size=4)))
+
+    def test_mismatched_expert_projections_fail_before_quantization(self):
+        layer = SimpleNamespace(moe_config=SimpleNamespace())
+        with self.assertRaisesRegex(ValueError, "invalid gated expert"):
+            _check_shards(
+                layer, None, (torch.ones(2, 32, 64, dtype=torch.bfloat16), torch.ones(2, 64, 8, dtype=torch.bfloat16))
+            )
 
 
 class TestRequantizationIsRejected(TestBase):
