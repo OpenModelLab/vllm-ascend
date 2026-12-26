@@ -315,6 +315,49 @@ Use public test prompts only, keep these files private and remove them
 after comparison. The probe adds synchronization and copies, so do not use
 its wall time to measure inference speed.
 
+#### Isolate the LM head on GPQA Diamond
+
+Use one idle A5 and an untied BF16 Qwen3-8B checkpoint. Use the same
+GPQA Diamond JSONL as the existing Qwen evaluations. Set `MODEL`, `DATA`
+and `CARD` before running. Keep the raw folder private. It contains answer
+keys, per-item log probabilities and potentially sensitive log lines.
+
+```bash
+set -eu
+umask 077
+export ASCEND_RT_VISIBLE_DEVICES="${CARD:?}"
+export VLLM_WORKER_MULTIPROC_METHOD=spawn VLLM_ENABLE_V1_MULTIPROCESSING=1
+out="$PWD/joint-gpqa"
+mkdir "$out" "$out/raw"
+for tag in bf16 int8-base int8-graph int8-split int8-eager mxfp8-base mxfp8-graph; do
+    export VLLM_CACHE_ROOT="$out/cache-$tag"
+    export TORCHINDUCTOR_CACHE_DIR="$out/inductor-$tag"
+    python -B -u -m tools.profiling.eval_joint_head_gpqa "${MODEL:?}" "${DATA:?}" \
+        "$tag" "$out/raw/$tag.json" >"$out/raw/$tag.log" 2>&1
+done
+python -B -m tools.profiling.compare_joint_head_gpqa "$out/raw" "$out/summary"
+```
+
+`bf16` is the floating-point reference. Each `-base` trial keeps the BF16
+head on the online quantized backbone. Its `-graph` counterpart also quantizes
+the head. The comparator rejects a head-only attribution if the input
+digests differ. `int8-split` turns off only Ascend norm-quant fusion.
+`int8-eager` runs without graph replay. The probe compares the online
+projection against a same-recipe offline layer on the captured inputs.
+
+Scoring uses single requests and ranks A through D at the first token.
+Ties go to the first label. Review ties in `results.csv` and paired losses,
+gains and changes between incorrect options in `pairs.csv`. The
+`uniform_tie_correct` column credits the correct answer with 1/k when
+it shares first place with k-1 others. `choice_nll_nats` is mean negative
+log likelihood after renormalizing over A-D only. The first-token
+task alone does not establish decode performance. A separate trace checks
+graph replay before timing. See `bench.csv` for medians from seven timed
+runs after two warmups, each with 128 input and 64 output tokens per request.
+Use repeated, interleaved runs for performance decisions. Share only aggregate
+results and remove the private inputs and raw scores from the scratch area
+after validation.
+
 ### Run the Qwen3.5 MoE text path with MXFP8
 
 This single-card A5 example selects language-model projections and routed
