@@ -545,6 +545,52 @@ control. A changed score need not change the winning option. A stable
 overall count need not imply the same choices. Keep the per-item score
 files private and export only the aggregate reports.
 
+#### Compare online loading with a matching offline checkpoint
+
+Use the original untied BF16 Qwen3-8B and the same GPQA Diamond file.
+Run from the repository root in an A5 environment. Use private scratch
+space with at least 10 GiB available for each disposable checkpoint plus
+space for runtime caches. The checkpoint includes the output head and
+excludes the token embedding. The MXFP8 exporter uses the same NPU
+primitive on unfused source tensors. INT8 uses a separate CPU reference
+with rounded BF16 per-channel scales and no smoothing.
+
+```bash
+set -eu
+umask 077
+export ASCEND_RT_VISIBLE_DEVICES="${CARD:?}"
+export VLLM_WORKER_MULTIPROC_METHOD=spawn VLLM_ENABLE_V1_MULTIPROCESSING=1
+s="${SCHEME:?set int8 or mxfp8}"
+dir="${SCRATCH:?}/joint-$s"
+mkdir "$dir"
+python -B -m tools.profiling.export_qwen3_joint "${MODEL:?}" "$dir/ref" "$s"
+for mode in online offline; do
+    for part in 0 1; do
+        r="$dir/$mode-$part"
+        python -B -m tools.profiling.eval_gpqa_checkpoint "$MODEL" "$dir/ref" "${DATA:?}" \
+            "$s" "$mode" "$part" "$r"
+        python -B -m tools.profiling.replay_gpqa_checkpoint "$MODEL" "$dir/ref" "$DATA" \
+            "$r/private.json" "$r-replay.json"
+    done
+done
+python -B -m tools.profiling.compare_gpqa_checkpoint "$s" "$dir/summary.json" \
+    --online "$dir"/online-[01]/private.json --offline "$dir"/offline-[01]/private.json
+```
+
+You may distribute the four runs across idle cards. Keep each replay on
+the original card. The main run submits 99 prompts together, rescores
+one at a time, then measures two fixed workloads. Replay changes the
+loader, keeps the reasoning prefix, repeats serial scoring and repeats
+the fixed workloads. The two runs have different warm-up histories.
+Do not use throughput from variable-length generation as a speed gate.
+
+Check exact tensor digests, graph replay, identical outputs, completion
+counts and changed choices separately. Compare scores on matched
+prefixes for the effect of the loader. Count unfinished answers as
+incorrect in the full-set denominator. The answer cue is a diagnostic
+forced choice, not an official benchmark protocol. Keep private JSON,
+generated prefixes and checkpoint files out of published results.
+
 #### Interleave two independent output head engines
 
 On a single idle A5 with room for **two engines**, set `CARD` and `MODEL`
