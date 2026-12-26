@@ -57,7 +57,7 @@ def _check_keys(expected, actual, label):
 
 
 def ordered_weights(
-    root: Path, config, *, prefetch: Callable[[list[str]], None] | None = None
+    root: Path, config, *, prefetch: Callable[[list[str]], None] | None = None, head_first: bool = False
 ) -> Iterator[tuple[str, torch.Tensor]]:
     """Validate the entire manifest and all shard headers before the first yield.
 
@@ -125,7 +125,11 @@ def ordered_weights(
                     f"{name}: expected {'/'.join(types)} {expected}, got {view.get_dtype()} {view.get_shape()}"
                 )
         order: Iterable[str] = shapes
-        if config.model_type == "glm5_next" and quantized:
+        if head_first:
+            if config.model_type != "qwen3" or "lm_head.weight" not in shapes:
+                raise ValueError("Head-first delivery requires an independent Qwen3 output head")
+            order = ["lm_head.weight", *(name for name in shapes if name != "lm_head.weight")]
+        elif config.model_type == "glm5_next" and quantized:
             order = glm5_fp8_order(shapes, owners)
         if prefetch is not None:
             # All ranks must derive the same file order, even when the JSON

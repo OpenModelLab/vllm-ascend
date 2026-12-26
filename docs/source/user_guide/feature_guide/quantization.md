@@ -397,6 +397,45 @@ completed the same token budget faster. Inspect both orders and both
 runs before drawing conclusions from the combined median in `results.csv`.
 This benchmark does not measure minimum deployment capacity.
 
+#### Check early output-head loading
+
+For an untied dense Qwen3 model without pipeline parallelism, the
+`ascend_online` loader delivers the selected meta-device output head
+before the backbone. This avoids materializing the large floating-point
+vocabulary matrix when the quantized backbone is already resident. All
+checkpoint headers are still validated before prefetch or delivery.
+A floating-point head retains the previous order. The optimization does
+not reduce the size of the largest individual source matrix.
+
+To verify the order on one idle A5, use the same BF16 checkpoint and
+GPQA Diamond file as above. Each run starts a fresh engine. Keep the
+trace and the untraced control separate.
+
+```bash
+set -eu
+umask 077
+export ASCEND_RT_VISIBLE_DEVICES="${CARD:?}"
+export VLLM_WORKER_MULTIPROC_METHOD=spawn VLLM_ENABLE_V1_MULTIPROCESSING=1
+out="$PWD/head-first"
+mkdir "$out"
+for tag in int8-trace mxfp8-trace mxfp8-control int8-control; do
+    flags=()
+    if [[ "$tag" == *-trace ]]; then flags=(--trace); fi
+    export VLLM_CACHE_ROOT="$out/cache-$tag"
+    export TORCHINDUCTOR_CACHE_DIR="$out/inductor-$tag"
+    python -B -u -m tools.profiling.check_head_first "${MODEL:?}" "${DATA:?}" \
+        "${tag%-*}" "$out/$tag.json" "${flags[@]}" >"$out/$tag.log" 2>&1
+done
+```
+
+Check `measured.head_order`, `source_count` and `pending` in the trace.
+Expect 1, 1 and 0 respectively. Use the control's `measured.peak_bytes`
+to confirm the peak independently. Compare `worker.hidden`,
+`worker.vocabulary` and `gpqa.scores` to the corresponding `-graph`
+entry in the earlier task evaluation. The JSON reports the common
+benchmark settings under `meta.settings` and the scoring worker extension
+used for this probe under `extension`.
+
 ### Run the Qwen3.5 MoE text path with MXFP8
 
 This single-card A5 example selects language-model projections and routed

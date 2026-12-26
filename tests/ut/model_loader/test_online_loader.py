@@ -185,3 +185,50 @@ class TestOnlineLoader(TestBase):
         cfg.model = str(self.root / "missing")
         with self.assertRaisesRegex(ValueError, "local indexed"):
             loader.download_model(cfg)
+
+    @patch("vllm.model_executor.model_loader.weight_utils._prefetch_all_checkpoints")
+    def test_early_online_head(self, prefetch):
+        from vllm.config.load import LoadConfig
+
+        loader = AscendOnlineLoader(LoadConfig(load_format="ascend_online", safetensors_load_strategy="prefetch"))
+        cfg = SimpleNamespace(model=str(self.root), hf_text_config=self.config, quantization="online")
+        parallel = SimpleNamespace(pipeline_parallel_size=1)
+        head = SimpleNamespace(
+            quant_method=SimpleNamespace(supports_lm_head=True), weight=torch.empty(37, 8, device="meta")
+        )
+        model = SimpleNamespace(lm_head=head, vllm_config=SimpleNamespace(parallel_config=parallel))
+        # Put the head alone in a different file so file prefetch order is observable.
+        self.mapping = {k: self.files[int(k == "lm_head.weight")] for k in self.shapes}
+        self.write()
+        expected = ["lm_head.weight", *list(self.shapes)[:-1]]
+        for _ in range(2):
+            prefetch.reset_mock()
+            items = list(loader.get_all_weights(cfg, model))
+            self.assertEqual([name for name, _ in items], expected)
+            self.assertEqual(prefetch.call_args.args[0], [str(self.root / f) for f in reversed(self.files)])
+            for name, t in items:
+                torch.testing.assert_close(t, self.data[name])
+        for size, support, device in ((2, True, "meta"), (1, False, "meta"), (1, True, "cpu")):
+            parallel.pipeline_parallel_size = size
+            head.quant_method.supports_lm_head = support
+            head.weight = torch.empty(37, 8, device=device)
+            self.assertEqual([n for n, _ in loader.get_all_weights(cfg, model)], list(self.shapes))
+
+    def test_head_first_still_preflights_every_shard(self):
+        from unittest.mock import Mock
+
+        prefetch = Mock()
+        self.data["model.norm.weight"] = torch.zeros(3, dtype=torch.bfloat16)
+        self.write()
+        with self.assertRaisesRegex(ValueError, "model.norm.weight"):
+            next(ordered_weights(self.root, self.config, prefetch=prefetch, head_first=True))
+        prefetch.assert_not_called()
+
+    def test_no_independent_head(self):
+        self.config.tie_word_embeddings = True
+        del self.mapping["lm_head.weight"]
+        del self.data["lm_head.weight"]
+        self.write()
+        self.assertEqual([k for k, _ in self.stream()], list(qwen3_shapes(self.config)))
+        with self.assertRaisesRegex(ValueError, "independent"):
+            next(ordered_weights(self.root, self.config, head_first=True))

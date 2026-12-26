@@ -51,4 +51,16 @@ class AscendOnlineLoader(DefaultModelLoader):
                 num_prefetch_threads=self.load_config.safetensors_prefetch_num_threads,
                 block_size=self.load_config.safetensors_prefetch_block_size,
             )
-        yield from ordered_weights(Path(model_config.model), config, prefetch=prefetch)
+        # A large independent head converted last overlaps the entire quantized
+        # backbone. Only move an actual online meta head, never a shared embedding
+        # or a missing pipeline stage. Keep the same stream on every TP rank.
+        head = getattr(model, "lm_head", None)
+        parallel = getattr(getattr(model, "vllm_config", None), "parallel_config", None)
+        head_first = (
+            config.model_type == "qwen3"
+            and not config.tie_word_embeddings
+            and getattr(parallel, "pipeline_parallel_size", None) == 1
+            and getattr(getattr(head, "quant_method", None), "supports_lm_head", False) is True
+            and getattr(getattr(head, "weight", None), "is_meta", False) is True
+        )
+        yield from ordered_weights(Path(model_config.model), config, prefetch=prefetch, head_first=head_first)
