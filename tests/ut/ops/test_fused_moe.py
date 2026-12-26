@@ -1654,11 +1654,16 @@ def test_mxfp_shared_expert_preserves_output_gate(monkeypatch, has_expert_gate):
 @pytest.mark.parametrize("gate_mode", ["absent", "none", "present"])
 @pytest.mark.parametrize("use_situ", [False, True])
 @pytest.mark.parametrize("multistream_overlap", [False, True])
-def test_int_shared_expert_preserves_output_gate(monkeypatch, quant_type, gate_mode, use_situ, multistream_overlap):
+@pytest.mark.parametrize("limit", [0.0, 7.0])
+def test_int_shared_expert_preserves_output_gate(
+    monkeypatch, quant_type, gate_mode, use_situ, multistream_overlap, limit
+):
     shared_experts = AscendSharedExperts.__new__(AscendSharedExperts)
     shared_experts.multistream_overlap = multistream_overlap
     shared_experts.situ_activation = SimpleNamespace(beta=4.0, linear_beta=25.0) if use_situ else None
-    shared_experts.swiglu_limit = 0.0
+    shared_experts.swiglu_limit = limit
+    shared_experts.swiglu_alpha = 1.0
+    shared_experts.swiglu_beta = 0.0
     shared_experts.quant_type = quant_type
     shared_experts.lora_context = None
     hidden_states = torch.tensor([[1.0, -1.0], [2.0, 1.0]], dtype=torch.bfloat16)
@@ -1708,6 +1713,9 @@ def test_int_shared_expert_preserves_output_gate(monkeypatch, quant_type, gate_m
 
     result = shared_experts._finish_shared_mlp(submitted, milestones)
 
+    if not use_situ:
+        assert activation.call_args.kwargs["swiglu_mode"] == (1 if limit else 0)
+        assert activation.call_args.kwargs["clamp_limit"] == (limit or torch.finfo(torch.float32).max)
     expected = down_output
     if gate_mode == "present":
         expected = down_output * torch.sigmoid(F.linear(hidden_states, gate_weight))
