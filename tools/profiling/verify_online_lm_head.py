@@ -201,6 +201,9 @@ class AuditHead:
                 methods, ptrs = inspect_backbone(self.model_runner.model, scheme)
                 if methods != self.head_methods or ptrs != self.head_backbone_ptrs:
                     raise ValueError("backbone pointers changed")
+                from vllm_ascend.ascend_config import get_ascend_config
+
+                data["norm_quant"] = get_ascend_config().ascend_compilation_config.fuse_norm_quant
                 data["backbone"] = methods
                 del self.head_methods, self.head_backbone_ptrs
             del self.head_backbone
@@ -220,6 +223,35 @@ class AuditHead:
             del self.gathered_logits
         data.update(graph=graph, replays=calls)
         return json.dumps(data)
+
+
+def shard_stats(baseline, online, start):
+    """Sufficient statistics for FP64 full-vocabulary checks across TP ranks."""
+    import torch
+
+    if baseline.shape != online.shape or baseline.ndim != 2 or baseline.shape[1] < 5:
+        raise ValueError("incompatible local scores")
+    a, b = baseline.double(), online.double()
+    if not torch.isfinite(a).all() or not torch.isfinite(b).all():
+        raise ValueError("nonfinite projection")
+
+    def top(row):
+        # Within equal scores prefer the smaller original vocabulary ID.
+        return [(int(i) + start, float(row[i])) for i in torch.argsort(row, descending=True, stable=True)[:5]]
+
+    return [
+        dict(
+            bf16=top(p),
+            online=top(q),
+            pp=float(p @ p),
+            qq=float(q @ q),
+            pq=float(p @ q),
+            log_p=float(torch.logsumexp(p, 0)),
+            log_q=float(torch.logsumexp(q, 0)),
+            delta=float(torch.softmax(p, 0) @ (p - q)),
+        )
+        for p, q in zip(a, b, strict=True)
+    ]
 
 
 def audit_head(model, root, scheme, samples, *, joint=False):
@@ -314,12 +346,15 @@ def audit_head(model, root, scheme, samples, *, joint=False):
     top5 = 0
     cosine = 0.0
     bf16_weight = src.to(device)
+    parts = []
     for hidden, scores in samples:
         logits = scores[:, : len(src)].float().cpu()
         expected = ref.apply(offline, hidden).float().cpu()[:, : len(src)]
         assert logits.shape == (len(hidden), len(src)) and torch.isfinite(logits).all()
         torch.testing.assert_close(logits, expected, atol=0, rtol=0)
         baseline = torch.nn.functional.linear(hidden, bf16_weight).float().cpu()
+        if joint and head.tp_size == 2:
+            parts.append(shard_stats(baseline, logits, start))
         top = logits.topk(5).indices
         base = baseline.topk(5).indices
         rows += len(hidden)
@@ -335,6 +370,8 @@ def audit_head(model, root, scheme, samples, *, joint=False):
         generation_bf16_cosine=cosine / rows,
     )
     if joint:
+        if head.tp_size == 2:
+            data["parts"] = parts
         data["storage"] = head_storage(head, scheme)
         data["bf16_bytes"] = bf16_weight.untyped_storage().nbytes()
         data["timing_ms"] = paired_projection(head, samples[-1][0], bf16_weight)
@@ -357,7 +394,14 @@ def main():
         action="store_true",
         help="Quantize 144 Qwen3-8B projections and the independent head using the same recipe",
     )
+    p.add_argument(
+        "--disable-norm-quant",
+        action="store_true",
+        help="Keep graph replay but disable Ascend norm-quant fusion in joint INT8 checks",
+    )
     args = p.parse_args()
+    if args.disable_norm_quant and not (args.with_backbone and args.graph and args.scheme == "int8"):
+        p.error("--disable-norm-quant requires a joint INT8 graph trial")
     if args.with_backbone:
         cfg = json.loads((args.model / "config.json").read_bytes())
         if (
@@ -376,6 +420,7 @@ def main():
 
     llm = LLM(
         model=str(args.model),
+        additional_config={"ascend_compilation_config": {"fuse_norm_quant": False}} if args.disable_norm_quant else {},
         quantization_config=head_recipe(args.scheme, args.with_backbone),
         load_format="ascend_online" if args.with_backbone else "auto",
         dtype="bfloat16",
@@ -408,6 +453,8 @@ def main():
             raise ValueError("serial generation should project exactly one row per call")
         result["text"] = text
         if args.with_backbone:
+            if any(r["norm_quant"] is not (not args.disable_norm_quant) for r in ranks):
+                raise ValueError("unexpected effective norm-quant setting")
             result["recipe"] = head_recipe(args.scheme, True)
             result["cards"] = os.environ["ASCEND_RT_VISIBLE_DEVICES"].split(",")
             print("JOINT", args.scheme, args.graph, [len(r["backbone"]) for r in ranks], flush=True)

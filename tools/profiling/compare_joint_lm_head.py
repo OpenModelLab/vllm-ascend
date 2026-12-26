@@ -21,25 +21,28 @@ N = 151936
 K = 4096
 
 
-def expected(scheme):
-    shapes = expected_shapes("dense", 1, False)
-    shapes["lm_head"] = [N, K]
+def expected(scheme, world=1, rank=0):
+    if world not in (1, 2) or rank not in range(world):
+        raise ValueError("expected TP1 or TP2")
+    width = N // world
+    shapes = expected_shapes("dense", world, False)
+    shapes["lm_head"] = [width, K]
     source = sum(2 * n * k for n, k in shapes.values())
-    storage = dict(weight=N * K)
+    storage = dict(weight=width * K)
     if scheme == "int8":
-        storage.update(weight_scale=2 * N, weight_offset=2 * N, weight_scale_fp32=4 * N)
+        storage.update(weight_scale=2 * width, weight_offset=2 * width, weight_scale_fp32=4 * width)
         base, pad = int8_storage(shapes)
         extra = int8_derived_scales(shapes)
         method = "AscendW8A8DynamicLinearMethod"
     elif scheme == "mxfp8":
-        storage.update(weight_scale=N * K // 32)
+        storage.update(weight_scale=width * K // 32)
         base, pad = mxfp8_storage(shapes)
         extra = 0
         method = "AscendW8A8MXFP8DynamicLinearMethod"
     else:
         raise ValueError("unknown format")
     summary = dict(
-        rank=0,
+        rank=rank,
         phase="load",
         status="ok",
         failed=0,
@@ -47,7 +50,7 @@ def expected(scheme):
         targets=145,
         converted=145,
         existing_repack=0,
-        device="npu:0",
+        device=f"npu:{rank}",
         recipes=['{"weight":"int8_per_channel_static","activation":"int8_per_token_dynamic"}']
         if scheme == "int8"
         else ["mxfp8"],
@@ -60,8 +63,9 @@ def expected(scheme):
     return storage, summary
 
 
-def validate(trial, load, scheme, graph):
-    storage, summary = expected(scheme)
+def validate(trial, load, scheme, graph, *, world=1, rank=0):
+    storage, summary = expected(scheme, world, rank)
+    width = N // world
     for key, value in summary.items():
         if load.get(key) != value:
             raise ValueError(f"load mismatch: {key}")
@@ -73,19 +77,20 @@ def validate(trial, load, scheme, graph):
         or trial["model"] != "Qwen3-8B"
         or trial["name"] != "lm_head"
         or trial["serial"] is not False
-        or trial["rank"] != 0
-        or len(trial["cards"]) != 1
-        or not trial["cards"][0].isdecimal()
+        or trial["rank"] != rank
+        or len(trial["cards"]) != world
+        or not all(card.isdecimal() for card in trial["cards"])
+        or len(set(map(int, trial["cards"]))) != world
         or trial["vocab"] != N
-        or trial["partition"] != N
-        or trial["shape"] != [N, K]
-        or trial["span"] != [0, N]
+        or trial["partition"] != width
+        or trial["shape"] != [width, K]
+        or trial["span"] != [rank * width, (rank + 1) * width]
     ):
         raise ValueError("wrong recipe or vocabulary")
     if (
         trial["storage"] != storage
-        or trial["bf16_bytes"] != N * K * 2
-        or trial["scale_shape"] != ([N] if scheme == "int8" else [64, N, 2])
+        or trial["bf16_bytes"] != width * K * 2
+        or trial["scale_shape"] != ([width] if scheme == "int8" else [64, width, 2])
     ):
         raise ValueError("invalid head storage")
     calls = trial["generation_calls"]
@@ -96,8 +101,8 @@ def validate(trial, load, scheme, graph):
         or rows < calls
         or len(hashes) != calls
         or any(len(pair) != 2 or not all(re.fullmatch("[a-f0-9]{64}", h) for h in pair) for pair in hashes)
-        or trial["generation_logits"] != N * rows
-        or trial["logits"] != N * 16
+        or trial["generation_logits"] != width * rows
+        or trial["logits"] != width * 16
         or trial["offline_max_error"] != 0
     ):
         raise ValueError("incomplete projections")
@@ -130,16 +135,16 @@ def validate(trial, load, scheme, graph):
     return dict(
         scheme=scheme,
         graph=graph,
-        card=trial["cards"][0],
+        card=trial["cards"][rank],
         targets=load["converted"],
         replays=sum(replays.values()),
         rows=rows,
-        checked=rows * N,
+        checked=rows * width,
         probe_offline_max_error=trial["offline_max_error"],
         bf16_top1=trial["generation_bf16_top1"],
         bf16_top5=trial["generation_bf16_top5"],
         bf16_cosine=trial["generation_bf16_cosine"],
-        bf16_bytes=2 * N * K,
+        bf16_bytes=2 * width * K,
         head_bytes=sum(storage.values()),
         target_bytes=load["total_target_bytes"],
         bf16_us=median(p["bf16"] for p in pairs) * 1000,

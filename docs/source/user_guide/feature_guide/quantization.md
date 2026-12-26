@@ -236,6 +236,49 @@ quantizer. The 12 alternating pairs in `timings.csv` measure single-row
 head execution with NPU events, excluding the backbone and sampling.
 The comparison requires the single-device EngineCore log format.
 
+#### Two-rank vocabulary checks
+
+Use the same untied BF16 checkpoint and two idle A5 devices.
+Set `CARDS` to two comma-separated physical IDs. These checks
+quantize the backbone and output head together. The extra INT8 trial keeps
+decode graph replay enabled and turns off only Ascend norm-quant fusion.
+Use it to investigate differences that already occur before the projection.
+
+```bash
+set -eu
+export ASCEND_RT_VISIBLE_DEVICES="${CARDS:?}"
+export VLLM_WORKER_MULTIPROC_METHOD=spawn VLLM_ENABLE_V1_MULTIPROCESSING=1
+out="$PWD/tp2-head"
+mkdir "$out"
+for trial in int8-eager int8-graph int8-split mxfp8-graph mxfp8-eager; do
+    flags=()
+    case "$trial" in
+        *-graph) flags=(--graph) ;;
+        *-split) flags=(--graph --disable-norm-quant) ;;
+    esac
+    export VLLM_CACHE_ROOT="$out/cache-$trial"
+    export TORCHINDUCTOR_CACHE_DIR="$out/inductor-$trial"
+    python -B -u -m tools.profiling.verify_online_lm_head "${MODEL:?}" \
+        "${trial%-*}" "$out/$trial.json" --with-backbone --tp 2 "${flags[@]}" \
+        >"$out/$trial.log" 2>&1
+done
+python -B -m tools.profiling.compare_tp2_joint_head "$out"
+```
+
+For each projection,
+the verifier checks that both ranks see the same input and that the
+gathered logits match the two vocabulary slices in order. The comparator
+uses the smaller token ID to break ties. It reconstructs global top-5
+sets, cosine similarity and KL divergence from each rank's statistics.
+The reference is a BF16 head evaluated on the same quantized backbone
+states. KL is measured in nats from BF16 to online. See `results.csv`
+for global metrics, `scores.csv` for individual rows and `calls.csv` for
+cross-mode digests. When batch layouts differ, the comparator records both
+layouts and leaves the digest comparison blank. Matching layouts alone
+do not establish that two calls used the same hidden states.
+The timings in `ranks.csv` cover only the local
+projection. They exclude the gather and cannot predict service latency.
+
 ### Run the Qwen3.5 MoE text path with MXFP8
 
 This single-card A5 example selects language-model projections and routed
