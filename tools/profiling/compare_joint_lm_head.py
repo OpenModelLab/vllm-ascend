@@ -63,7 +63,7 @@ def expected(scheme, world=1, rank=0):
     return storage, summary
 
 
-def validate(trial, load, scheme, graph, *, world=1, rank=0):
+def validate(trial, load, scheme, graph, *, world=1, rank=0, serial=False):
     storage, summary = expected(scheme, world, rank)
     width = N // world
     for key, value in summary.items():
@@ -76,7 +76,7 @@ def validate(trial, load, scheme, graph, *, world=1, rank=0):
         or trial["recipe"] != head_recipe(scheme, True)
         or trial["model"] != "Qwen3-8B"
         or trial["name"] != "lm_head"
-        or trial["serial"] is not False
+        or trial["serial"] is not serial
         or trial["rank"] != rank
         or len(trial["cards"]) != world
         or not all(card.isdecimal() for card in trial["cards"])

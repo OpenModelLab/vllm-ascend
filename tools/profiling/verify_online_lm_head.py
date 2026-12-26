@@ -177,7 +177,7 @@ class AuditHead:
 
             processor._get_logits = capture
 
-    def inspect_head(self, root, scheme, graph):
+    def inspect_head(self, root, scheme, graph, serial_output=None):
         from vllm.config import set_current_vllm_config
 
         from tools.profiling.mxfp8_audit import MxAudit
@@ -221,6 +221,19 @@ class AuditHead:
                     raise ValueError("wrong vocabulary after gather")
                 data["gathered"].append([fingerprint(part.float()) for part in scores.split(width, dim=1)])
             del self.gathered_logits
+            if serial_output is not None:
+                import numpy as np
+                import torch
+
+                if any(len(h) != 1 or h.dtype != torch.bfloat16 for h, _ in samples):
+                    raise ValueError("expected a single BF16 input per serial call")
+                path = Path(serial_output).with_suffix(f".rank{data['rank']}.npz")
+                with path.open("xb") as f:
+                    np.savez_compressed(
+                        f,
+                        hidden=torch.cat([h for h, _ in samples]).float().cpu().numpy(),
+                        scores=torch.cat([y for _, y in samples]).float().cpu().numpy(),
+                    )
         data.update(graph=graph, replays=calls)
         return json.dumps(data)
 
@@ -399,7 +412,18 @@ def main():
         action="store_true",
         help="Keep graph replay but disable Ascend norm-quant fusion in joint INT8 checks",
     )
+    p.add_argument(
+        "--save-serial",
+        action="store_true",
+        help="Save temporary per-rank states and scores for a joint serial TP2 comparison",
+    )
     args = p.parse_args()
+    if args.save_serial:
+        if not (args.with_backbone and args.serial and args.tp == 2):
+            p.error("--save-serial requires --serial --with-backbone --tp 2")
+        if args.output.suffix != ".json" or args.output.exists():
+            p.error("use a new .json output in a private directory")
+        os.umask(0o077)
     if args.disable_norm_quant and not (args.with_backbone and args.graph and args.scheme == "int8"):
         p.error("--disable-norm-quant requires a joint INT8 graph trial")
     if args.with_backbone:
@@ -440,10 +464,16 @@ def main():
     )
     try:
         llm.collective_rpc("start_head_audit", args=(args.graph, args.scheme if args.with_backbone else None))
-        text = check_generation(llm, serial=args.serial)
-        ranks = list(
-            map(json.loads, llm.collective_rpc("inspect_head", args=(str(args.model), args.scheme, args.graph)))
-        )
+        target = llm
+        serial_output = None
+        if args.save_serial:
+            from tools.profiling.probe_joint_int8_fusion import Capture
+
+            target = Capture(llm)
+            serial_output = str(args.output.resolve())
+        text = check_generation(target, serial=args.serial)
+        inspect_args = (str(args.model), args.scheme, args.graph, serial_output)
+        ranks = list(map(json.loads, llm.collective_rpc("inspect_head", args=inspect_args)))
         if len(ranks) != args.tp:
             raise ValueError("unexpected number of workers")
         result = ranks[0] if args.tp == 1 else dict(cards=cards, ranks=ranks, checked=validate_gather(ranks))
@@ -452,6 +482,8 @@ def main():
         if args.serial and any(r["generation_rows"] != r["generation_calls"] for r in ranks):
             raise ValueError("serial generation should project exactly one row per call")
         result["text"] = text
+        if args.save_serial:
+            result["batches"] = target.outputs
         if args.with_backbone:
             if any(r["norm_quant"] is not (not args.disable_norm_quant) for r in ranks):
                 raise ValueError("unexpected effective norm-quant setting")

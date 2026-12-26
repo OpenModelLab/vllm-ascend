@@ -74,7 +74,7 @@ def load_reports(path):
     return sorted([json.loads(line.split("OQ_SUMMARY ", 1)[1]) for line in logs], key=lambda item: item["rank"])
 
 
-def joint(data, loads, tag):
+def joint(data, loads, tag, *, serial=False):
     if tag not in TRIALS:
         raise ValueError("unknown profile")
     scheme, engine = tag.split("-")
@@ -85,7 +85,7 @@ def joint(data, loads, tag):
     common = {k: data[k] for k in ("model", "serial", "cards", "text", "recipe")}
     result = []
     for rank, (r, load) in enumerate(zip(ranks, loads, strict=True)):
-        row = validate(dict(r, **common), load, scheme, engine != "eager", world=2, rank=rank)
+        row = validate(dict(r, **common), load, scheme, engine != "eager", world=2, rank=rank, serial=serial)
         if r["norm_quant"] is not (engine != "split") or len(r["parts"]) != r["generation_calls"]:
             raise ValueError("wrong fusion flag or missing projections")
         if (

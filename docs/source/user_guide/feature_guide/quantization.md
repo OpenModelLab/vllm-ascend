@@ -279,6 +279,42 @@ do not establish that two calls used the same hidden states.
 The timings in `ranks.csv` cover only the local
 projection. They exclude the gather and cannot predict service latency.
 
+#### Match TP2 projections by request and token
+
+For a cross-mode comparison, repeat the five trials above in a **new private
+directory**. Use the same model, flags and card order. Replace the invocation
+inside the loop with the following command.
+
+```bash
+python -B -u -m tools.profiling.verify_online_lm_head "${MODEL:?}" \
+    "${trial%-*}" "$out/$trial.json" --with-backbone --tp 2 --serial --save-serial "${flags[@]}" \
+    >"$out/$trial.log" 2>&1
+```
+
+After the loop, run the serial comparator instead of the batched comparator.
+
+```bash
+python -B -m tools.profiling.compare_serial_tp2_head "$out"
+```
+
+Each prompt runs alone with greedy decoding. The comparator checks prompt
+digests, greedy token IDs and batch-one decode replays. It accepts either
+an exact token count or one extra projection after every Qwen3 EOS.
+Each emitted ID must match the full-vocabulary first choice at its step.
+The comparator verifies both ranks' arrays against the recorded input and
+vocabulary digests before comparing hidden states and full scores.
+`changes.csv` includes all projections. `returned.csv` covers only the positions
+that produced returned tokens (including EOS). `details.csv` gives the
+zero-based step within each prompt. A blank token marks a post-EOS row.
+A difference in a hidden state means that step already differs before the head projection. Use `scores.csv` to
+isolate the head against BF16 on each run's own inputs.
+These checks exclude speculative decoding and concurrent traffic.
+
+The temporary `*.rank*.npz` files contain model activations and scores.
+Use public test prompts only, keep these files private and remove them
+after comparison. The probe adds synchronization and copies, so do not use
+its wall time to measure inference speed.
+
 ### Run the Qwen3.5 MoE text path with MXFP8
 
 This single-card A5 example selects language-model projections and routed
