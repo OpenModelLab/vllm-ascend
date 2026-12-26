@@ -1,4 +1,8 @@
-# Balance Schedule Refactor
+# Balance Scheduling Refactor
+
+!!! warning "Balance scheduling sunset"
+
+    Balance scheduling is **deprecated as of v0.33.0** and is planned for removal in a future release. Enabling it still activates the feature and emits a startup warning, including through the legacy top-level key. Set `scheduler_config.enable_balance_scheduling=false` (the default) to use the normal scheduler path. See [RFC #23229](https://github.com/vllm-project/vllm-ascend/issues/23229) and [additional_config.md](../../user_guide/configuration/additional_config.md#scheduler_config).
 
 **TL;DR** The existing `patch_balance_schedule.py` copied three large upstream
 units verbatim to inject roughly 5 lines of real logic: `Scheduler.schedule()`
@@ -155,7 +159,7 @@ drafting assumptions did not hold; both are corrected here:
 - **Upstream `Scheduler` has no `new_step_starts()` lifecycle hook** (that is a
   `kv_cache_manager` method) and no "per-step scheduling start" overridable
   seam. So gather cannot live inside `schedule()` (see the deadlock lesson in
-  [Step 1 — Hook gather onto `_has_global_unfinished_reqs` and delete the EngineCore copies](#step-1--hook-gather-onto-_has_global_unfinished_reqs-and-delete-the-enginecore-copies));
+  [Step 1 — Hook gather onto `_has_global_unfinished_reqs` and delete the EngineCore copies](#step-1-hook-gather-onto-_has_global_unfinished_reqs-and-delete-the-enginecore-copies));
   it lives on the engine core's `_has_global_unfinished_reqs` instead.
 - **The scheduler cannot lazily fetch the DP group:** `dp_group` is produced in
   `_init_data_parallel` (earlier than scheduler creation) and there is no global
@@ -483,9 +487,8 @@ def _balance_run_engine_core(*args, dp_rank=0, local_dp_rank=0, **kwargs):
     return _OriginalRunEngineCore(*args, dp_rank=dp_rank, local_dp_rank=local_dp_rank, **kwargs)
 
 
-# Scheduler is constructed by module-global name when scheduler_cls is unset
-# (the PD-mixed balance path); recompute / dynamic-batch / profiling schedulers
-# set scheduler_cls and bypass this name, which is correct.
+# The PD-mixed balance path uses the module-level Scheduler when scheduler_cls
+# is unset. Explicit scheduler_cls selections bypass this replacement.
 _sched_mod.Scheduler = BalanceScheduler
 EngineCoreProc.run_engine_core = staticmethod(_balance_run_engine_core)
 ```
@@ -533,7 +536,7 @@ first inside `schedule()`, then inside `_process_engine_step`; now after
    group and a hand-set `balance_queue`, drive `schedule()` under several
    representative states (leader-at-cap freeze, lagging rank not full, disabled,
    empty waiting), and assert the `SchedulerOutput` is identical (contract item
-   2). Reuse the balance test scaffolding in `tests/ut/test_platform.py`.
+   2). Reuse the balance test scaffolding in `tests/ut/platform/test_platform.py`.
 3. **Gather cadence test.** Mock `torch.distributed.all_gather` (note: inside
    `balance_gather`, `dist = torch.distributed`, so the mock target must be
    `torch.distributed.all_gather`, not `vllm.distributed.all_gather`); assert
