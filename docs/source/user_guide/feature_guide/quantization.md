@@ -315,6 +315,59 @@ Use public test prompts only, keep these files private and remove them
 after comparison. The probe adds synchronization and copies, so do not use
 its wall time to measure inference speed.
 
+#### Check vocabulary padding and tied output heads
+
+Use an untied BF16 Qwen3-8B checkpoint and a tied Qwen3.5-2B checkpoint.
+The private boundary fixture retains every tokenizer ID and trims the two
+tables to 151669 rows. TP2 pads the vocabulary to 151680 rows. Allow space
+for copies of two shards. Use an executable filesystem for the Ascend
+extension and keep the source checkpoints read-only.
+
+```bash
+set -eu
+umask 077
+export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+export VLLM_WORKER_MULTIPROC_METHOD=spawn
+out="${SCRATCH:?}/vocab-test"
+mkdir "$out"
+python -B -m tools.profiling.prepare_vocab_tail "${MODEL:?}" "$out/trimmed" "$out/fixture.json"
+run_head() {
+    local name=$1 scheme=$2
+    shift 2
+    mkdir "$out/$name"
+    ASCEND_RT_VISIBLE_DEVICES="${PAIR:?}" VLLM_ENABLE_V1_MULTIPROCESSING=1 \
+        python -B -m tools.profiling.verify_online_lm_head "$out/trimmed" "$scheme" "$out/$name/result.json" \
+        --tp 2 --with-backbone --vocab-tail "$@" >"$out/$name.log" 2>&1
+}
+run_tied() {
+    mkdir "$out/$1"
+    ASCEND_RT_VISIBLE_DEVICES="${CARD:?}" VLLM_ENABLE_V1_MULTIPROCESSING=0 \
+        python -B -m tools.profiling.verify_tied_head "${TIED_MODEL:?}" "$2" "$3" "$out/$1/result.json" >"$out/$1.log" 2>&1
+}
+run_head ie int8
+run_head ig int8 --graph
+run_head me2 mxfp8
+run_head mg mxfp8 --graph
+run_tied tb bf16 tied-base
+run_tied ti int8 tied-reject
+run_tied tm mxfp8 tied-reject
+run_tied xi int8 tied-target
+run_tied xm mxfp8 tied-target
+run_tied ki int8 tied-keep
+run_tied km mxfp8 tied-keep
+python -B -m tools.profiling.compare_vocab_tail "$out" "$out/evidence.json" --collect "$MODEL"
+python -B -m tools.profiling.compare_vocab_tail "$out/evidence.json" "$out/report.json"
+```
+
+Set `PAIR` to two idle physical card IDs separated by a comma and `CARD`
+to one idle ID. Check zero scores on padding, gathered vocabulary width,
+byte-level weight and scale equality, and a synthetic FP32 bias on zero
+inputs. The original Qwen3-8B head has no bias. A tied main head must
+reject both an explicit head recipe and an explicit matching target.
+Selecting only the 24 MLP down projections must preserve the shared
+BF16 parameter, its address and its checkpoint bytes. Generation can
+change when the backbone is quantized.
+
 #### Isolate the LM head on GPQA Diamond
 
 Use one idle A5 and an untied BF16 Qwen3-8B checkpoint. Use the same

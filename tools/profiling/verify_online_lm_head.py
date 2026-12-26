@@ -382,6 +382,25 @@ def audit_head(model, root, scheme, samples, *, joint=False):
         generation_bf16_top5=top5,
         generation_bf16_cosine=cosine / rows,
     )
+    if joint and head.org_vocab_size != head.num_embeddings_per_partition * head.tp_size:
+        width = head.num_embeddings_per_partition
+        pad = width - len(src)
+        if any(y.shape != (len(h), width) for h, y in samples):
+            raise ValueError("incorrect local projection width")
+        if pad and any(torch.count_nonzero(y[:, len(src) :]).item() for _, y in samples):
+            raise ValueError("nonzero logits on padded vocabulary rows")
+        # This checkpoint has no native bias. A nonzero, exactly representable
+        # probe on zero hidden states isolates bias handling from GEMM rounding.
+        probe = torch.zeros_like(x[:1])
+        bias = torch.full((width,), 0.25, device=device, dtype=torch.float32)
+        bias[1::2] = -0.25
+        observed = head.quant_method.apply(head, probe, bias).float()
+        expected = ref.apply(offline, probe, bias).float()
+        torch.testing.assert_close(observed, expected, atol=0, rtol=0)
+        torch.testing.assert_close(observed, bias.unsqueeze(0), atol=0, rtol=0)
+        data.update(
+            padded_rows=pad, zero_scores=rows * pad, bias_scores=observed.numel(), source_digest=fingerprint(src)
+        )
     if joint:
         if head.tp_size == 2:
             data["parts"] = parts
@@ -417,6 +436,7 @@ def main():
         action="store_true",
         help="Save temporary per-rank states and scores for a joint serial TP2 comparison",
     )
+    p.add_argument("--vocab-tail", action="store_true", help="Use the tokenizer-sized Qwen3-8B TP2 fixture")
     args = p.parse_args()
     if args.save_serial:
         if not (args.with_backbone and args.serial and args.tp == 2):
@@ -426,13 +446,17 @@ def main():
         os.umask(0o077)
     if args.disable_norm_quant and not (args.with_backbone and args.graph and args.scheme == "int8"):
         p.error("--disable-norm-quant requires a joint INT8 graph trial")
+    if args.vocab_tail and (not args.with_backbone or args.tp != 2):
+        p.error("--vocab-tail requires --with-backbone --tp 2")
     if args.with_backbone:
+        from tools.profiling.prepare_vocab_tail import ORIGINAL, TRIMMED
+
         cfg = json.loads((args.model / "config.json").read_bytes())
         if (
             cfg["model_type"] != "qwen3"
             or cfg["num_hidden_layers"] != 36
             or cfg["hidden_size"] != 4096
-            or cfg["vocab_size"] != 151936
+            or cfg["vocab_size"] != (TRIMMED if args.vocab_tail else ORIGINAL)
             or cfg.get("tie_word_embeddings")
             or cfg.get("quantization_config")
         ):
