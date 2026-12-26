@@ -42,15 +42,20 @@ def validate_steps(steps, case, engine):
 
 
 def validate_trial(r, engine):
+    if r["profiled"] is not (tuple(r["target"]) == SELECTED[0]):
+        raise ValueError("wrong trace selection")
+    validate_batch(r, engine)
+
+
+def validate_batch(r, engine):
     target = tuple(r["target"])
     case = r["case"]
     if (
         r["inputs"] != digest(inputs(target, case))
         or r["lengths"] != schedule(case)
-        or r["profiled"] is not (target == SELECTED[0])
         or not re.fullmatch("[a-f0-9]{64}", r["peers"])
     ):
-        raise ValueError("wrong input, peer digest or trace selection")
+        raise ValueError("wrong input or peer digest")
     if len(r["tokens"]) != 4 or len(r["scores"]) != 4:
         raise ValueError("incomplete decision trace")
     for token, scores in zip(r["tokens"], r["scores"], strict=True):
