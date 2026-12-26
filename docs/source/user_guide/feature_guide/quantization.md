@@ -424,6 +424,41 @@ export VLLM_WORKER_MULTIPROC_METHOD=spawn VLLM_ENABLE_V1_MULTIPROCESSING=1
 python -B -u -m tools.profiling.audit_gpqa_direct "${MODEL:?}" "${DATA:?}" "$PWD/gpqa-sampled" --sample
 ```
 
+#### Compare GPQA choices after thinking
+
+Use a fresh private folder. The intermediate files contain questions
+as tokens, answer keys and the final answer text. Keep them off shared
+storage. The script discards the thinking tokens after rescoring.
+The following example uses a single card. For two independent engines,
+set the last two arguments to `0 2` and `1 2` on separate idle cards,
+use distinct output directories and pass both JSON files to the comparator.
+
+```bash
+set -eu
+umask 077
+export ASCEND_RT_VISIBLE_DEVICES="${CARD:?}"
+export VLLM_WORKER_MULTIPROC_METHOD=spawn VLLM_ENABLE_V1_MULTIPROCESSING=1
+python -B -u -m tools.profiling.audit_gpqa_thought "${MODEL:?}" "${DATA:?}" "$PWD/thought" 0 1
+python -B -m tools.profiling.compare_gpqa_thought "$PWD/aggregate.json" "$PWD/thought/private.json"
+```
+
+Use the same 198 questions and model as the generation audit. First,
+compare A-D with the empty thought template. For a completed response
+with exactly one closing think marker, cut the sequence immediately
+after that token. Discard everything that follows before scoring.
+Append the usual two newlines and compare A-D again. The cue control
+adds `Answer:` and compares tokens containing a leading space. The
+scorer checks token boundaries. Each variant uses a separate prefill.
+No gold choice is passed to the model.
+
+Inspect `counts` in the aggregate. `direct`, `after` and `cue` are forced
+choices. `strict` and `last` measure final-answer extraction from the
+unmodified generation. Always use 198 as the denominator and report
+coverage. The `natural` count indicates how often the greedy next token
+was one of the four options. Wins and losses use only the questions
+scored by the corresponding variant. Repeat sampling with multiple seeds
+before drawing conclusions about model quality.
+
 #### Interleave two independent output head engines
 
 On a single idle A5 with room for **two engines**, set `CARD` and `MODEL`
