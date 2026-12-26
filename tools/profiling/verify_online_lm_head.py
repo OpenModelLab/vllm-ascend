@@ -56,8 +56,83 @@ def validate_gather(results):
     return sum(r["generation_logits"] for r in ranks)
 
 
+def head_recipe(scheme, with_backbone):
+    if scheme not in ("int8", "mxfp8"):
+        raise ValueError("unknown head scheme")
+    spec = RECIPE["linear"] if scheme == "int8" else "mxfp8"
+    return {"linear": spec, "lm_head": spec} if with_backbone else {"lm_head": spec}
+
+
+def validate_backbone(names, scheme):
+    from tools.profiling.verify_qwen3_int8 import PACKED
+
+    expected = {f"model.layers.{i}.{p}" for i in range(36) for p in PACKED}
+    method = {"int8": "AscendOnlineInt8LinearMethod", "mxfp8": "AscendOnlineLinearMethod"}[scheme]
+    if set(names) != expected or set(names.values()) != {method}:
+        raise ValueError("wrong Qwen3-8B online backbone coverage or scheme")
+
+
+def inspect_backbone(model, scheme):
+    methods = {}
+    pointers = {}
+    for name, layer in model.named_modules():
+        method = type(getattr(layer, "quant_method", None)).__name__
+        if method.startswith("AscendOnline") and name != "lm_head":
+            methods[name] = method
+            pointers[name] = (layer.weight.data_ptr(), layer.weight_scale.data_ptr())
+    validate_backbone(methods, scheme)
+    return methods, pointers
+
+
+def head_storage(head, scheme):
+    names = ["weight", "weight_scale"]
+    if scheme == "int8":
+        names.extend(["weight_offset", "weight_scale_fp32"])
+    seen = set()
+    sizes = {}
+    for name in names:
+        t = getattr(head, name)
+        s = t.untyped_storage()
+        addr = (t.device, s.data_ptr())
+        if t.is_meta or addr in seen or not s.nbytes():
+            raise ValueError(f"bad head storage {name}")
+        seen.add(addr)
+        sizes[name] = s.nbytes()
+    return sizes
+
+
+def paired_projection(head, hidden, bf16_weight):
+    """Single-row local head microbenchmark, alternating order after warmup."""
+    import torch
+
+    x = hidden[:1].contiguous()
+    funcs = {
+        "bf16": lambda: torch.nn.functional.linear(x, bf16_weight),
+        "online": lambda: head.quant_method.apply(head, x),
+    }
+    for _ in range(10):
+        for fn in funcs.values():
+            fn()
+    torch.npu.synchronize()
+    before = torch.npu.Event(enable_timing=True)
+    after = torch.npu.Event(enable_timing=True)
+    samples = []
+    for i in range(12):
+        pair = {}
+        for label in ("bf16", "online") if i % 2 == 0 else ("online", "bf16"):
+            fn = funcs[label]
+            before.record()
+            for _ in range(32):
+                fn()
+            after.record()
+            after.synchronize()
+            pair[label] = before.elapsed_time(after) / 32
+        samples.append(pair)
+    return samples
+
+
 class AuditHead:
-    def start_head_audit(self, graph):
+    def start_head_audit(self, graph, backbone=None):
         from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 
         from tools.profiling.mxfp8_audit import MxAudit
@@ -65,6 +140,9 @@ class AuditHead:
         heads = [m for m in self.model_runner.model.modules() if isinstance(m, ParallelLMHead)]
         assert len(heads) == 1
         head = heads[0]
+        self.head_backbone = backbone
+        if backbone:
+            self.head_methods, self.head_backbone_ptrs = inspect_backbone(self.model_runner.model, backbone)
         self.head_samples = []
         self.head_pointers = (head.weight.data_ptr(), head.weight_scale.data_ptr())
         if graph:
@@ -118,7 +196,14 @@ class AuditHead:
         samples = self.head_samples
         del self.head_samples
         with set_current_vllm_config(self.vllm_config):
-            data = audit_head(self.model_runner.model, root, scheme, samples)
+            data = audit_head(self.model_runner.model, root, scheme, samples, joint=bool(self.head_backbone))
+            if self.head_backbone:
+                methods, ptrs = inspect_backbone(self.model_runner.model, scheme)
+                if methods != self.head_methods or ptrs != self.head_backbone_ptrs:
+                    raise ValueError("backbone pointers changed")
+                data["backbone"] = methods
+                del self.head_methods, self.head_backbone_ptrs
+            del self.head_backbone
         if head.tp_size == 2:
             width = head.num_embeddings_per_partition
             n = head.org_vocab_size
@@ -137,7 +222,7 @@ class AuditHead:
         return json.dumps(data)
 
 
-def audit_head(model, root, scheme, samples):
+def audit_head(model, root, scheme, samples, *, joint=False):
     import torch
     import torch_npu
     from safetensors import safe_open
@@ -249,6 +334,11 @@ def audit_head(model, root, scheme, samples):
         generation_bf16_top5=top5,
         generation_bf16_cosine=cosine / rows,
     )
+    if joint:
+        data["storage"] = head_storage(head, scheme)
+        data["bf16_bytes"] = bf16_weight.untyped_storage().nbytes()
+        data["timing_ms"] = paired_projection(head, samples[-1][0], bf16_weight)
+        data["generation_hashes"] = [(fingerprint(h), fingerprint(y)) for h, y in samples]
     return data
 
 
@@ -262,15 +352,32 @@ def main():
     p.add_argument("--graph", action="store_true")
     p.add_argument("--tp", type=int, choices=(1, 2), default=1)
     p.add_argument("--serial", action="store_true", help="Issue one prompt at a time for cross-host checks")
+    p.add_argument(
+        "--with-backbone",
+        action="store_true",
+        help="Quantize 144 Qwen3-8B projections and the independent head using the same recipe",
+    )
     args = p.parse_args()
+    if args.with_backbone:
+        cfg = json.loads((args.model / "config.json").read_bytes())
+        if (
+            cfg["model_type"] != "qwen3"
+            or cfg["num_hidden_layers"] != 36
+            or cfg["hidden_size"] != 4096
+            or cfg["vocab_size"] != 151936
+            or cfg.get("tie_word_embeddings")
+            or cfg.get("quantization_config")
+        ):
+            p.error("--with-backbone requires an untied floating-point Qwen3-8B checkpoint")
     if args.tp == 2:
         cards = os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "").split(",")
         if len(cards) != 2 or not all(i.isdecimal() for i in cards) or len(set(map(int, cards))) != 2:
             p.error("expose exactly two distinct physical cards")
-    spec = RECIPE["linear"] if args.scheme == "int8" else "mxfp8"
+
     llm = LLM(
         model=str(args.model),
-        quantization_config={"lm_head": spec},
+        quantization_config=head_recipe(args.scheme, args.with_backbone),
+        load_format="ascend_online" if args.with_backbone else "auto",
         dtype="bfloat16",
         tensor_parallel_size=args.tp,
         enforce_eager=not args.graph,
@@ -287,7 +394,7 @@ def main():
         worker_extension_cls="tools.profiling.verify_online_lm_head.AuditHead",
     )
     try:
-        llm.collective_rpc("start_head_audit", args=(args.graph,))
+        llm.collective_rpc("start_head_audit", args=(args.graph, args.scheme if args.with_backbone else None))
         text = check_generation(llm, serial=args.serial)
         ranks = list(
             map(json.loads, llm.collective_rpc("inspect_head", args=(str(args.model), args.scheme, args.graph)))
@@ -300,7 +407,12 @@ def main():
         if args.serial and any(r["generation_rows"] != r["generation_calls"] for r in ranks):
             raise ValueError("serial generation should project exactly one row per call")
         result["text"] = text
-        print("AUDIT", result if args.tp == 1 else (args.scheme, args.graph, result["checked"]), flush=True)
+        if args.with_backbone:
+            result["recipe"] = head_recipe(args.scheme, True)
+            result["cards"] = os.environ["ASCEND_RT_VISIBLE_DEVICES"].split(",")
+            print("JOINT", args.scheme, args.graph, [len(r["backbone"]) for r in ranks], flush=True)
+        else:
+            print("AUDIT", result if args.tp == 1 else (args.scheme, args.graph, result["checked"]), flush=True)
     finally:
         llm.llm_engine.engine_core.shutdown(timeout=30)
     args.output.write_text(json.dumps(result, ensure_ascii=False), encoding="utf8")

@@ -196,6 +196,46 @@ llm = LLM(
 print(llm.generate("The capital of France is", SamplingParams(temperature=0, max_tokens=8))[0].outputs[0].text)
 ```
 
+### Check the Qwen3-8B output head together with the backbone
+
+On this development branch, use an untied BF16 Qwen3-8B checkpoint and a
+matching vLLM build. For INT8, pass `{"linear": int8, "lm_head": int8}`
+using the pair above. For MXFP8 on A5, pass
+`{"linear": "mxfp8", "lm_head": "mxfp8"}`. The ordered loader should report
+145 conversions, including 144 backbone projections and the output head.
+The input embedding stays in BF16. Omit `lm_head` to retain a floating-point
+output projection. Tied embeddings and speculative decoding are unsupported
+when an online head is selected.
+
+To check both recipes on one idle A5, run the following from the repository
+root with a fresh output directory. Each trial starts a new engine. Set
+`MODEL` to a local indexed checkpoint directory named `Qwen3-8B` and
+`CARD` to the physical device ID.
+
+```bash
+set -eu
+export ASCEND_RT_VISIBLE_DEVICES="${CARD:?}"
+export VLLM_WORKER_MULTIPROC_METHOD=spawn VLLM_ENABLE_V1_MULTIPROCESSING=1
+out=joint-head
+mkdir "$out"
+for trial in int8-eager mxfp8-eager mxfp8-graph int8-graph; do
+    flags=()
+    if [[ $trial == *-graph ]]; then flags=(--graph); fi
+    python -B -u -m tools.profiling.verify_online_lm_head "${MODEL:?}" \
+        "${trial%-*}" "$out/$trial.json" --with-backbone "${flags[@]}" \
+        >"$out/$trial.log" 2>&1
+done
+python -B -m tools.profiling.compare_joint_lm_head "$out" --from-logs
+```
+
+Use `results.csv` to check output storage, actual backbone graph replays,
+and agreement with a BF16 head on the same hidden states. Each run also
+checks the full vocabulary against a same-recipe offline projection before
+sampling. A mismatch fails the run. The MXFP8 reference shares the device
+quantizer. The 12 alternating pairs in `timings.csv` measure single-row
+head execution with NPU events, excluding the backbone and sampling.
+The comparison requires the single-device EngineCore log format.
+
 ### Run the Qwen3.5 MoE text path with MXFP8
 
 This single-card A5 example selects language-model projections and routed
