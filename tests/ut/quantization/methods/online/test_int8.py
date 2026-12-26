@@ -234,7 +234,7 @@ class TestInt8PerChannelOnlineLinearMethod(TestBase):
 
 
 class TestInt8PerChannelOnlineMoEMethod(TestBase):
-    def _experts(self, hidden=8, intermediate=8):
+    def _experts(self, hidden=8, intermediate=8, dtype=torch.bfloat16):
         # Run the real routed weight loader. Global expert 1 belongs to a peer.
         layer = AscendRoutedExperts.__new__(AscendRoutedExperts)
         torch.nn.Module.__init__(layer)
@@ -260,7 +260,7 @@ class TestInt8PerChannelOnlineMoEMethod(TestBase):
         # The scheme constructor probes MC2. Leave scale allocation and encoding real.
         with patch.object(AscendW8A8DynamicFusedMoEMethod, "__init__", return_value=None):
             layer.quant_method = AscendInt8PerChannelOnlineMoEMethod(layer.moe_config)
-        layer.quant_method.create_weights(layer, 2, 8, 8, torch.bfloat16, weight_loader=layer.weight_loader)
+        layer.quant_method.create_weights(layer, 2, 8, 8, dtype, weight_loader=layer.weight_loader)
         return layer
 
     @staticmethod
@@ -313,17 +313,16 @@ class TestInt8PerChannelOnlineMoEMethod(TestBase):
                 encode.assert_not_called()
 
     def test_grouped_projection_load(self):
-        layer = self._experts()
-        with patch.object(AscendW8A8DynamicFusedMoEMethod, "process_weights_after_loading"):
-            for shard in ("w2", "w3", "w1"):
-                self._load(layer, shard, 0, torch.ones(2, 8, 8, dtype=torch.bfloat16))
-        self.assertTrue(torch.all(layer.w13_weight == 127))
-        self.assertTrue(torch.all(layer.w2_weight == 127))
-
-    def test_fp16_compute_uses_fp32_scales_without_changing_gmm_output(self):
-        layer = SimpleNamespace(moe_config=SimpleNamespace(in_dtype=torch.float16))
-        self.assertEqual(AscendW8A8DynamicFusedMoEMethod._gmm_output_dtype(layer, torch.float32), torch.float16)
-        self.assertEqual(AscendW8A8DynamicFusedMoEMethod._gmm_output_dtype(layer, torch.bfloat16), torch.bfloat16)
+        for dtype, scale_dtype in ((torch.bfloat16, torch.bfloat16), (torch.float16, torch.float32)):
+            with self.subTest(dtype=dtype):
+                layer = self._experts(dtype=dtype)
+                with patch.object(AscendW8A8DynamicFusedMoEMethod, "process_weights_after_loading"):
+                    for shard in ("w2", "w3", "w1"):
+                        self._load(layer, shard, 0, torch.ones(2, 8, 8, dtype=dtype))
+                for name in ("w13_weight", "w2_weight"):
+                    self.assertTrue(torch.all(getattr(layer, name) == 127))
+                    self.assertEqual(getattr(layer, name + "_scale").dtype, scale_dtype)
+                self.assertEqual(layer.quant_method.quant_method.gmm_output_dtype, dtype)
 
     def test_tensor_sharded_experts_spanning_dp_are_rejected(self):
         with self.assertRaises(NotImplementedError):

@@ -237,11 +237,14 @@ class AscendInt8PerChannelOnlineLinearMethod(AscendOnlineLinearMethod):
 class AscendInt8PerChannelOnlineMoEMethod(AscendOnlineFusedMoEMethod):
     activation_quant_key = kInt8DynamicTokenSym
     scheme_cls = AscendW8A8DynamicFusedMoEMethod
+    quant_method: AscendW8A8DynamicFusedMoEMethod
 
     def _quantize_weights(self, layer: torch.nn.Module) -> None:
         group = _moe_reduce_group(layer.moe_config)
         _check_shards(layer, group, (layer.w13_weight, layer.w2_weight))
         self._zero_expert_padding(layer)
+        # Online FP16 uses FP32 scales. Keep both GMM outputs in the model dtype.
+        self.quant_method.gmm_output_dtype = layer.w2_weight.dtype
         num_experts, hidden_size, intermediate_size = layer.w2_weight.shape
         with torch.device(layer.w2_weight.device):
             buffers = self.quant_method.get_dynamic_quant_param(

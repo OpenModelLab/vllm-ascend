@@ -157,6 +157,38 @@ class TestAscendW8A8FusedMoEMethod(TestBase):
             mock_rank.return_value = 0
             self.quant_method = AscendW8A8DynamicFusedMoEMethod()
 
+    def test_gmm_output_dtype_for_offline_and_online_weights(self):
+        # Offline FP16 with FP32 scales must retain main's FP32 output.
+        self.assertIsNone(self.quant_method.gmm_output_dtype)
+        for compute, scale_dtype, override in (
+            (torch.bfloat16, torch.bfloat16, None),
+            (torch.float16, torch.float16, None),
+            (torch.float16, torch.float32, None),
+            (torch.float16, torch.float32, torch.float16),
+        ):
+            with self.subTest(compute=compute, scale_dtype=scale_dtype, override=override):
+                layer = create_moe_layer(num_experts=2, hidden_size=8, intermediate_size=8, params_dtype=scale_dtype)
+                layer.moe_config = SimpleNamespace(in_dtype=compute)
+                layer.w13_weight_scale_fp32 = layer.w13_weight_scale.float()
+                inputs = SimpleNamespace(
+                    layer=layer,
+                    hidden_states=torch.ones(2, 8, dtype=torch.int8),
+                    dynamic_scale=torch.ones(2),
+                    group_list=torch.tensor([1, 2]),
+                    group_list_type=0,
+                )
+                self.quant_method.use_expert_weight_list = False
+                with (
+                    patch.object(self.quant_method, "gmm_output_dtype", override),
+                    patch("torch_npu.npu_grouped_matmul") as gmm,
+                ):
+                    self.quant_method.apply_gmm1(inputs)
+                    self.quant_method.apply_gmm2(inputs, torch.ones(2, 8, dtype=torch.int8), torch.ones(2))
+                self.assertEqual(gmm.call_count, 2)
+                for call in gmm.call_args_list:
+                    self.assertEqual(call.kwargs["scale"][0].dtype, scale_dtype)
+                    self.assertEqual(call.kwargs["output_dtype"], override or scale_dtype)
+
     def test_get_weight_various_expert_counts(self):
         expert_counts = [4, 8, 16, 32]
         for num_experts in expert_counts:
