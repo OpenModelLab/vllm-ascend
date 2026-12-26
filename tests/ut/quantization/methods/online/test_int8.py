@@ -21,15 +21,16 @@ from unittest.mock import MagicMock, patch
 
 import torch
 from vllm.model_executor.layers.linear import LinearBase, RowParallelLinear
+from vllm.model_executor.model_loader.reload.layerwise import finalize_layerwise_processing
 
 from tests.ut.base import TestBase
+from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
 from vllm_ascend.quantization.methods.online.int8 import (
     AscendInt8PerChannelOnlineLinearMethod,
     AscendInt8PerChannelOnlineMoEMethod,
     _check_shards,
     _linear_reduce_group,
     _moe_reduce_group,
-    _zero_expert_padding,
     quantize_last_dim_to_int8,
 )
 from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import (
@@ -233,12 +234,40 @@ class TestInt8PerChannelOnlineLinearMethod(TestBase):
 
 
 class TestInt8PerChannelOnlineMoEMethod(TestBase):
-    def _method(self):
-        # Bypass __init__: it builds the offline scheme, which probes the MC2
-        # communication group that does not exist in a unit-test process.
-        method = AscendInt8PerChannelOnlineMoEMethod.__new__(AscendInt8PerChannelOnlineMoEMethod)
-        method.quant_method = MagicMock()
-        return method
+    def _experts(self, hidden=8, intermediate=8):
+        # Run the real routed weight loader. Global expert 1 belongs to a peer.
+        layer = AscendRoutedExperts.__new__(AscendRoutedExperts)
+        torch.nn.Module.__init__(layer)
+        layer.layer_name = "model.layers.0.mlp.experts"
+        layer.quant_config = layer.shared_expert_online_loader = None
+        layer.expert_map_manager = SimpleNamespace(
+            num_fused_shared_experts=0, map_global_to_local=(0, -1, 1).__getitem__
+        )
+        layer.moe_config = SimpleNamespace(
+            num_experts=3,
+            tp_size=1,
+            tp_rank=0,
+            moe_parallel_config=SimpleNamespace(tp_size=1),
+            tp_shard_with_padding=False,
+            is_act_and_mul=True,
+            has_bias=False,
+            w13_num_shards=2,
+            hidden_dim=8,
+            intermediate_size_per_partition=8,
+            hidden_dim_unpadded=hidden,
+            intermediate_size_per_partition_unpadded=intermediate,
+        )
+        # The scheme constructor probes MC2. Leave scale allocation and encoding real.
+        with patch.object(AscendW8A8DynamicFusedMoEMethod, "__init__", return_value=None):
+            layer.quant_method = AscendInt8PerChannelOnlineMoEMethod(layer.moe_config)
+        layer.quant_method.create_weights(layer, 2, 8, 8, torch.bfloat16, weight_loader=layer.weight_loader)
+        return layer
+
+    @staticmethod
+    def _load(layer, shard, expert, weight):
+        name = "w2_weight" if shard == "w2" else "w13_weight"
+        param = getattr(layer, name)
+        param.weight_loader(param, weight, name, shard, expert)
 
     def test_reuses_the_offline_w8a8_dynamic_scheme(self):
         self.assertIs(AscendInt8PerChannelOnlineMoEMethod.scheme_cls, AscendW8A8DynamicFusedMoEMethod)
@@ -249,32 +278,47 @@ class TestInt8PerChannelOnlineMoEMethod(TestBase):
 
         self.assertIn("bias", str(raised.exception))
 
-    def test_process_weights_quantizes_both_projections_and_delegates_the_layout(self):
-        method = self._method()
-        layer = SimpleNamespace(
-            prefix="model.layers.0.mlp.experts",
-            moe_config=SimpleNamespace(tp_size=1, dp_size=1, pcp_size=1),
-        )
-        layer.w13_weight = torch.nn.Parameter(torch.randn(2, 32, 16, dtype=torch.bfloat16), requires_grad=False)
-        layer.w2_weight = torch.nn.Parameter(torch.randn(2, 16, 16, dtype=torch.bfloat16), requires_grad=False)
-
-        buffers = {
-            "w13_weight_scale": torch.empty(2, 32, 1, dtype=torch.bfloat16),
-            "w13_weight_offset": torch.empty(2, 32, 1, dtype=torch.bfloat16),
-            "w2_weight_scale": torch.empty(2, 16, 1, dtype=torch.bfloat16),
-            "w2_weight_offset": torch.empty(2, 16, 1, dtype=torch.bfloat16),
-        }
-        method.quant_method.get_dynamic_quant_param.return_value = dict(buffers)
-
-        method.process_weights_after_loading(layer)
-
-        method.quant_method.get_dynamic_quant_param.assert_called_once_with(2, 16, 16, torch.bfloat16)
+    def test_padded_experts_skip_nonlocal_shards_and_preserve_zero_weights(self):
+        layer = self._experts(hidden=6, intermediate=4)
+        with patch.object(AscendW8A8DynamicFusedMoEMethod, "process_weights_after_loading") as layout:
+            for expert in (1, 2, 0):
+                weight = torch.full((4, 6), expert, dtype=torch.bfloat16)
+                for shard in ("w1", "w3", "w2"):
+                    self._load(layer, shard, expert, weight.t() if shard == "w2" else weight)
+            self.assertTrue(layer.w2_weight.is_meta)
+            finalize_layerwise_processing(layer, SimpleNamespace())
         self.assertEqual(layer.w13_weight.dtype, torch.int8)
-        self.assertEqual(layer.w2_weight.dtype, torch.int8)
-        self.assertEqual(tuple(layer.w13_weight.shape), (2, 32, 16))
-        self.assertTrue(torch.all(layer.w13_weight_offset == 0))
+        self.assertTrue(torch.all(layer.w13_weight[0] == 0))
+        self.assertTrue(torch.all(layer.w13_weight[1, :4, :6] == 127))
+        self.assertTrue(torch.all(layer.w13_weight[1, 4:8] == 0))
+        self.assertTrue(torch.all(layer.w13_weight[1, 12:] == 0))
+        self.assertTrue(torch.all(layer.w2_weight[1, :6, :4] == 127))
+        self.assertTrue(torch.all(layer.w2_weight[1, :, 4:] == 0))
         self.assertTrue(torch.all(layer.w2_weight_offset == 0))
-        method.quant_method.process_weights_after_loading.assert_called_once_with(layer)
+        layout.assert_called_once_with(layer)
+
+    def test_incomplete_experts_fail_before_encoding(self):
+        full = [(s, i) for i in (0, 2) for s in ("w1", "w3", "w2")]
+        for pieces, error in (
+            ([], "missing w1"),
+            (full[:-1], "missing w2"),
+            (full[:-1] + full[:1], "duplicate"),
+        ):
+            layer = self._experts()
+            with self.subTest(error=error), patch(f"{MODULE}.quantize_last_dim_to_int8") as encode:
+                with self.assertRaisesRegex(ValueError, error):
+                    for shard, expert in pieces:
+                        self._load(layer, shard, expert, torch.ones(8, 8, dtype=torch.bfloat16))
+                    finalize_layerwise_processing(layer, SimpleNamespace())
+                encode.assert_not_called()
+
+    def test_grouped_projection_load(self):
+        layer = self._experts()
+        with patch.object(AscendW8A8DynamicFusedMoEMethod, "process_weights_after_loading"):
+            for shard in ("w2", "w3", "w1"):
+                self._load(layer, shard, 0, torch.ones(2, 8, 8, dtype=torch.bfloat16))
+        self.assertTrue(torch.all(layer.w13_weight == 127))
+        self.assertTrue(torch.all(layer.w2_weight == 127))
 
     def test_fp16_compute_uses_fp32_scales_without_changing_gmm_output(self):
         layer = SimpleNamespace(moe_config=SimpleNamespace(in_dtype=torch.float16))
@@ -286,56 +330,6 @@ class TestInt8PerChannelOnlineMoEMethod(TestBase):
             _moe_reduce_group(SimpleNamespace(tp_size=8, dp_size=2, pcp_size=1))
 
 
-class TestZeroExpertPadding(TestBase):
-    def _layer(self, w2_contraction=8):
-        return SimpleNamespace(
-            w13_weight=torch.nn.Parameter(torch.ones(2, 8, 6, dtype=torch.bfloat16), requires_grad=False),
-            w2_weight=torch.nn.Parameter(torch.ones(2, 6, w2_contraction, dtype=torch.bfloat16), requires_grad=False),
-        )
-
-    def test_padded_lanes_are_zeroed_before_quantization(self):
-        layer = self._layer()
-        moe_config = SimpleNamespace(
-            hidden_dim_unpadded=4,
-            intermediate_size_per_partition_unpadded=3,
-            w13_num_shards=2,
-        )
-
-        _zero_expert_padding(moe_config, layer)
-
-        # w13 holds two 4-row shards whose last row (3 and 7) is padding, and
-        # columns 4..5 are the padded hidden dim.
-        self.assertTrue(torch.all(layer.w13_weight[0, 3] == 0))
-        self.assertTrue(torch.all(layer.w13_weight[0, 7] == 0))
-        self.assertTrue(torch.all(layer.w13_weight[0, :, 4:] == 0))
-        self.assertTrue(torch.all(layer.w13_weight[0, 0:3, 0:4] == 1))
-        # w2 is padded on both the hidden rows and the intermediate columns.
-        self.assertTrue(torch.all(layer.w2_weight[0, 4:, :] == 0))
-        self.assertTrue(torch.all(layer.w2_weight[0, :, 3:] == 0))
-        self.assertTrue(torch.all(layer.w2_weight[0, 0:4, 0:3] == 1))
-
-    def test_unpadded_weights_are_left_alone(self):
-        layer = self._layer(w2_contraction=4)
-        moe_config = SimpleNamespace(
-            hidden_dim_unpadded=6,
-            intermediate_size_per_partition_unpadded=4,
-            w13_num_shards=2,
-        )
-
-        _zero_expert_padding(moe_config, layer)
-
-        self.assertTrue(torch.all(layer.w13_weight == 1))
-        self.assertTrue(torch.all(layer.w2_weight == 1))
-
-    def test_missing_unpadded_metadata_is_a_noop(self):
-        layer = self._layer()
-
-        _zero_expert_padding(SimpleNamespace(), layer)
-
-        self.assertTrue(torch.all(layer.w13_weight == 1))
-        self.assertTrue(torch.all(layer.w2_weight == 1))
-
-
 class TestReduceGroupSelection(TestBase):
     def test_no_reduction_for_replicated_layers(self):
         layer = MagicMock(spec=LinearBase)
@@ -344,6 +338,17 @@ class TestReduceGroupSelection(TestBase):
         layer.input_size_per_partition = 64
         layer.prefix = "qkv_proj"
         self.assertIsNone(_linear_reduce_group(layer))
+
+    def test_missing_group_is_valid_only_for_an_unsplit_input(self):
+        layer = SimpleNamespace(tp_size=None, input_size=64, input_size_per_partition=64)
+        self.assertIsNone(_linear_reduce_group(layer))
+        layer.input_size_per_partition = 32
+        with self.assertRaisesRegex(ValueError, "TP metadata"):
+            _linear_reduce_group(layer)
+        layer.tp_size = 2
+        layer.custom_op = SimpleNamespace(comm_group=None)
+        with self.assertRaisesRegex(ValueError, "TP group"):
+            _linear_reduce_group(layer)
 
     def test_no_reduction_for_column_parallel_layers(self):
         layer = MagicMock(spec=LinearBase)

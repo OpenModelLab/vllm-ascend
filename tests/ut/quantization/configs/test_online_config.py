@@ -24,7 +24,6 @@ import torch
 from vllm.config.quantization import QuantizationConfigArgs, QuantSpec, resolve_quantization_config
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.linear import LinearBase
-from vllm.model_executor.layers.quantization import get_quantization_config
 from vllm.model_executor.layers.quantization.online.base import OnlineQuantizationConfig
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8StaticChannelSym,
@@ -37,9 +36,8 @@ from vllm.model_executor.model_loader.weight_utils import get_quant_config
 
 from tests.ut.base import TestBase
 from vllm_ascend.device.hardware_profile import QuantizationBackendFamily
-from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
+from vllm_ascend.ops.linear import AscendColumnParallelLinear, AscendUnquantizedLinearMethod
 from vllm_ascend.quantization.configs import online_config
-from vllm_ascend.quantization.configs.modelopt_mxfp8_config import AscendModelOptMxFp8Config
 from vllm_ascend.quantization.configs.online_config import AscendOnlineQuantizationConfig
 from vllm_ascend.quantization.methods.online.int8 import (
     AscendInt8PerChannelOnlineLinearMethod,
@@ -171,7 +169,6 @@ class TestAscendOnlineConfigInit(TestBase):
         with _profile(_STANDARD):
             config = get_quant_config(model, MagicMock())
         self.assertIsInstance(config, AscendOnlineQuantizationConfig)
-        self.assertIs(get_quantization_config("mxfp8"), AscendModelOptMxFp8Config)
         # A non-Ascend config keeps vLLM's own MoE method.
         other = OnlineQuantizationConfig(_int8_args())
         self.assertIsNot(
@@ -201,6 +198,10 @@ class TestAscendOnlineConfigInit(TestBase):
             ({"moe": {"weight": "int8_per_channel_static", "hadamard_size": 32}}, "hadamard"),
             ({"lm_head": "int8_per_channel_static"}, "lm_head"),
         ):
+            if "lm_head" in args and "lm_head" not in QuantizationConfigArgs.__dataclass_fields__:
+                with self.assertRaisesRegex(ValueError, "lm_head"):
+                    QuantizationConfigArgs(**args)
+                continue
             with self.subTest(args=args), _profile(_STANDARD), self.assertRaisesRegex(NotImplementedError, message):
                 AscendOnlineQuantizationConfig(QuantizationConfigArgs(**args))
 
@@ -264,8 +265,38 @@ class TestAscendOnlineConfigMethods(TestBase):
         layer = _LinearLayer("model.gate_up_proj")
         with _patch_vllm_config():
             self.assertIsInstance(config.get_quant_method(layer, layer.prefix), AscendInt8PerChannelOnlineLinearMethod)
-        self.assertEqual(config.unmatched_selections, [])
+        self.assertIn(layer.prefix, config.quantized_layers)
+        if hasattr(config, "unmatched_selections"):
+            self.assertEqual(config.unmatched_selections, [])
         self.assertIsInstance(config.get_quant_method(layer, "model.other"), AscendUnquantizedLinearMethod)
+
+    def test_absorbed_attention_projection_stays_dense(self):
+        layer = _LinearLayer("model.layers.0.self_attn.kv_b_proj")
+        for weight in ("int8_per_channel_static", "mxfp8"):
+            with self.subTest(weight=weight), _profile(_STANDARD):
+                config = AscendOnlineQuantizationConfig(QuantizationConfigArgs(linear=weight))
+                self.assertIsInstance(config.get_quant_method(layer, layer.prefix), AscendUnquantizedLinearMethod)
+                self.assertFalse(config.quantized_layers)
+                target = QuantizationConfigArgs(targets={layer.prefix: {"weight": weight}})
+                with self.assertRaisesRegex(ValueError, "absorbed by attention"):
+                    AscendOnlineQuantizationConfig(target).get_quant_method(layer, layer.prefix)
+
+    def test_v2_loader_uses_layer_rank_before_first_slice(self):
+        source = torch.arange(64, dtype=torch.bfloat16).reshape(8, 8)
+        with (
+            _profile(_STANDARD),
+            _patch_vllm_config(),
+            patch("vllm.model_executor.parameter.get_tensor_model_parallel_rank", return_value=1),
+            patch("vllm.model_executor.parameter.get_tensor_model_parallel_world_size", return_value=2),
+            patch.object(AscendInt8PerChannelOnlineLinearMethod, "process_weights_after_loading"),
+        ):
+            config = AscendOnlineQuantizationConfig(_int8_args())
+            layer = AscendColumnParallelLinear(
+                8, 8, bias=False, params_dtype=source.dtype, quant_config=config, prefix="model.proj", disable_tp=True
+            )
+            self.assertTrue(layer.weight.is_meta)
+            layer.weight.weight_loader(layer.weight, source)
+        self.assertTrue(torch.equal(layer.weight, source))
 
     def test_ignore_has_the_native_fallback(self):
         with _profile(_STANDARD):

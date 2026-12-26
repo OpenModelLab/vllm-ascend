@@ -41,6 +41,11 @@ QUANT_DTYPES = (torch_npu.float4_e2m1fn_x2, torch_npu.hifloat8)
 SCALE_DTYPES = (torch_npu.float8_e8m0fnu,)
 
 
+def is_absorbed_by_attention(prefix: str) -> bool:
+    """MLA/SFA splits kv_b_proj into W_UK and W_UV and needs the dense matrix."""
+    return prefix.endswith("kv_b_proj")
+
+
 def is_fused_moe_layer(layer: torch.nn.Module) -> bool:
     from vllm.model_executor.layers.fused_moe import MoERunner, RoutedExperts
 

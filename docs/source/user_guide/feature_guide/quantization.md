@@ -147,21 +147,21 @@ Use `--quantization online` with a plain BF16 or FP16 checkpoint. The loader con
 | `int8_per_channel_static` | A2, A3 and Ascend 950 | One per output channel | Dynamic INT8 per token |
 | `mxfp8` | Ascend 950 | One E8M0 scale per 32 values | Dynamic MXFP8 |
 
-To load dense layers in INT8, leave the activation field unset. An explicit `"activation": null` requests a weight-only method and is unsupported by these W8A8 recipes.
+For dynamic INT8 activations, omit the activation field. Both recipes require W8A8. Avoid the weight-only shorthand `int8_per_channel_weight_only`, which some vLLM versions normalize to W8A8. An explicit `"activation": null` is rejected.
 
 ```bash
 vllm serve /path/to/Qwen3-8B --quantization online \
     --quantization-config '{"linear":"int8_per_channel_static"}'
 ```
 
-To quantize both Linear layers and routed experts on Ascend 950, use the following command. Use `int8_per_channel_static` in both fields for INT8. The explicit online entry preserves the existing `--quantization mxfp8` route for serialized ModelOpt checkpoints.
+For Linear layers and routed experts on Ascend 950, set both fields to `mxfp8` or `int8_per_channel_static`. Keep `--quantization online` in both cases. The top-level `--quantization mxfp8` shortcut may select a different backend.
 
 ```bash
 vllm serve /path/to/Qwen3-30B-A3B --quantization online \
     --quantization-config '{"linear":"mxfp8","moe":"mxfp8"}'
 ```
 
-Use `ignore` to skip layers or `targets` to select individual projections. A matched fused layer must use the same recipe for every shard. The following example selects only the routed experts.
+Use `ignore` to skip layers or `targets` to select individual projections. All shards of a fused layer must use the same recipe. MLA/SFA consumes `kv_b_proj` in floating point. Broad recipes skip it and explicit requests to quantize it are rejected. The following example selects only the routed experts.
 
 ```bash
 vllm serve /path/to/Qwen3-30B-A3B --quantization online \

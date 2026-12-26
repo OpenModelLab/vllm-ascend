@@ -18,26 +18,17 @@
 
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
-    kInt8DynamicTokenSym,
     kInt8StaticChannelSym,
-    kMxfp8Dynamic,
     kMxfp8Static,
 )
+
+from vllm_ascend.quantization.method_adapters import AscendOnlineFusedMoEMethod, AscendOnlineLinearMethod
 
 from .int8 import AscendInt8PerChannelOnlineLinearMethod, AscendInt8PerChannelOnlineMoEMethod
 from .mxfp8 import AscendMXFP8OnlineLinearMethod, AscendMXFP8OnlineMoEMethod
 
-# Only an omitted activation uses the recipe default. Explicit None means
-# weight-only, which must never silently select a dynamic W8A8 kernel.
-DEFAULT_ACTIVATIONS: dict[QuantKey, QuantKey | None] = {
-    kInt8StaticChannelSym: kInt8DynamicTokenSym,
-    kMxfp8Static: kMxfp8Dynamic,
-}
-ONLINE_LINEAR_METHODS: dict[tuple[QuantKey, QuantKey | None], type] = {
-    (kInt8StaticChannelSym, kInt8DynamicTokenSym): AscendInt8PerChannelOnlineLinearMethod,
-    (kMxfp8Static, kMxfp8Dynamic): AscendMXFP8OnlineLinearMethod,
-}
-ONLINE_MOE_METHODS: dict[tuple[QuantKey, QuantKey | None], type] = {
-    (kInt8StaticChannelSym, kInt8DynamicTokenSym): AscendInt8PerChannelOnlineMoEMethod,
-    (kMxfp8Static, kMxfp8Dynamic): AscendMXFP8OnlineMoEMethod,
+# Each backend method owns its activation format.
+ONLINE_METHODS: dict[QuantKey, tuple[type[AscendOnlineLinearMethod], type[AscendOnlineFusedMoEMethod]]] = {
+    kInt8StaticChannelSym: (AscendInt8PerChannelOnlineLinearMethod, AscendInt8PerChannelOnlineMoEMethod),
+    kMxfp8Static: (AscendMXFP8OnlineLinearMethod, AscendMXFP8OnlineMoEMethod),
 }

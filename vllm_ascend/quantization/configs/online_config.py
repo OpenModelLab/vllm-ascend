@@ -29,30 +29,30 @@ from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 from vllm_ascend.device.hardware_profile import QuantizationBackendFamily, WeightFormat, get_current_hardware_profile
 from vllm_ascend.ops.fused_moe.routed_experts import AscendUnquantizedFusedMoEMethod
 from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
-from vllm_ascend.quantization.methods.online import DEFAULT_ACTIVATIONS, ONLINE_LINEAR_METHODS, ONLINE_MOE_METHODS
+from vllm_ascend.quantization.methods.online import ONLINE_METHODS
+from vllm_ascend.quantization.utils import is_absorbed_by_attention
 
 
-def _check_spec(
-    spec: QuantSpec | None, where: str, methods: dict[tuple[QuantKey, QuantKey | None], type]
-) -> type | None:
+def _check_spec(spec: QuantSpec | None, where: str, *, moe: bool = False) -> type | None:
     if spec is None or spec.weight is None:
         return None
     if spec.hadamard_size is not None:
         raise NotImplementedError(f"Ascend online {where} does not support hadamard_size.")
-    if spec.weight not in DEFAULT_ACTIVATIONS:
-        supported = ", ".join(sorted(str(quant_key_name(key)) for key in DEFAULT_ACTIVATIONS))
+    if spec.weight not in ONLINE_METHODS:
+        supported = ", ".join(sorted(str(quant_key_name(key)) for key in ONLINE_METHODS))
         raise ValueError(
             f"Ascend online quantization does not support {where} weight={quant_key_name(spec.weight)}. "
             f"Supported weights: {supported}."
         )
     if spec.weight == kMxfp8Static and not get_current_hardware_profile().supports_weight_format(WeightFormat.MXFP8):
         raise NotImplementedError("Online MXFP8 requires Ascend 950.")
-    activation = spec.activation if "activation" in spec.fields_set else DEFAULT_ACTIVATIONS[spec.weight]
-    method = methods.get((spec.weight, activation))
-    if method is None:
+    linear_method, moe_method = ONLINE_METHODS[spec.weight]
+    method = moe_method if moe else linear_method
+    # An omitted activation selects the fixed W8A8 recipe. Explicit null is weight-only.
+    if "activation" in spec.fields_set and spec.activation != method.activation_quant_key:
         raise NotImplementedError(
             f"Unsupported Ascend online {where} recipe: weight={quant_key_name(spec.weight)}, "
-            f"activation={quant_key_name(activation)}. Omit activation for the default recipe."
+            f"activation={quant_key_name(spec.activation)}. Omit activation for the default recipe."
         )
     return method
 
@@ -81,17 +81,18 @@ class AscendOnlineQuantizationConfig(OnlineQuantizationConfig):
             )
         if envs.VLLM_RELOAD_MODE == "direct":
             raise NotImplementedError("Ascend online quantization requires layerwise loading, not direct reload.")
-        if args.lm_head is not None:
+        # TODO: vLLM 0.35 has no lm_head field. Use direct access once it leaves the CI matrix.
+        if getattr(args, "lm_head", None) is not None:
             raise NotImplementedError("Ascend online quantization does not support lm_head.")
-        _check_spec(args.linear, "linear", ONLINE_LINEAR_METHODS)
-        _check_spec(args.moe, "moe", ONLINE_MOE_METHODS)
+        _check_spec(args.linear, "linear")
+        _check_spec(args.moe, "moe", moe=True)
         for pattern, spec in (args.targets or {}).items():
             # Only the MXFP8 shorthand describes a supported W8A8 pair.
             if spec == "mxfp8":
                 spec = QuantSpec(weight=kMxfp8Static)
             elif isinstance(spec, str):
                 raise ValueError(f"Unsupported online shorthand {spec!r} for targets[{pattern}]. Use a weight spec.")
-            _check_spec(spec, f"targets[{pattern}]", ONLINE_LINEAR_METHODS | ONLINE_MOE_METHODS)
+            _check_spec(spec, f"targets[{pattern}]")
         super().__init__(args)
 
     @classmethod
@@ -109,8 +110,16 @@ class AscendOnlineQuantizationConfig(OnlineQuantizationConfig):
             return None
         if issubclass(layer_cls, ParallelLMHead):
             raise NotImplementedError("Ascend online quantization does not support lm_head.")
-        methods = ONLINE_MOE_METHODS if issubclass(layer_cls, RoutedExperts) else ONLINE_LINEAR_METHODS
-        return _check_spec(spec, layer_cls.__name__, methods)
+        return _check_spec(spec, layer_cls.__name__, moe=issubclass(layer_cls, RoutedExperts))
+
+    def resolve_quant_method_cls(self, layer_cls, prefix):
+        resolved = super().resolve_quant_method_cls(layer_cls, prefix)
+        if resolved is not None and issubclass(layer_cls, LinearBase) and is_absorbed_by_attention(prefix):
+            pattern = resolved[2]
+            if pattern and prefix.rsplit(".", 1)[-1] in pattern:
+                raise ValueError(f"{prefix} is absorbed by attention and must remain in floating point.")
+            return None
+        return resolved
 
     def get_quant_method(self, layer, prefix):
         # Choose the NPU fallback before upstream instantiates a default

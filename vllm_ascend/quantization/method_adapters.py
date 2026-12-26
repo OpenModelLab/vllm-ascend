@@ -26,6 +26,7 @@ from vllm.model_executor.layers.quantization.kv_cache import BaseKVCacheMethod
 from vllm.model_executor.layers.quantization.online.fp8 import OnlineLinearBase
 from vllm.model_executor.layers.quantization.online.moe_base import OnlineMoEMethodBase
 from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
+from vllm.model_executor.model_loader.reload.layerwise import get_layerwise_info
 from vllm.model_executor.parameter import BlockQuantScaleParameter, PerTensorScaleParameter
 from vllm.model_executor.utils import copy_weight_, is_weights_pre_processed, set_weight_attrs
 
@@ -397,49 +398,73 @@ class AscendEmbeddingMethod(AscendLinearMethod):
         self.quant_method = scheme
 
 
-def _zero_expert_padding(moe_config, layer: torch.nn.Module) -> None:
-    """Zero the rounded-up rows/columns of the expert weights.
+def _expert_load_error(layer: torch.nn.Module) -> str | None:
+    """Check the actual local projections before layerwise resets its replay log.
 
-    ``RoutedExperts`` may allocate the expert weights padded to a hardware
-    friendly size. Those elements are never written by the checkpoint, so they
-    hold whatever ``torch.empty`` returned and would otherwise dominate the
-    per-channel amax. The padded lanes are masked out of the matmul anyway, so
-    zeroing them is safe; the quantized values there are never read.
+    A padded layer may finish below the allocated element count. A duplicate
+    shard may reach it early, while an absent shard materializes as zeros.
+    TODO: remove this check when vLLM validates floating-point MoE coverage.
     """
-    hidden_size = getattr(moe_config, "hidden_dim_unpadded", None)
-    intermediate_size = getattr(moe_config, "intermediate_size_per_partition_unpadded", None)
-    if hidden_size is None or intermediate_size is None:
-        return
+    info = get_layerwise_info(layer)
+    if not info.can_load():
+        return None
 
-    num_shards = getattr(moe_config, "w13_num_shards", 2)
-    w13_weight = layer.w13_weight.data
-    w2_weight = layer.w2_weight.data
+    local = range(layer.num_experts)
+    missing = {key: set(local) for key in ("w1", "w3", "w2")}
+    for name, bound in info.loaded_weights:
+        if name not in ("w13_weight", "w2_weight"):
+            continue
+        args = bound.arguments
+        weight = args["loaded_weight"]
+        shards = ("w1", "w3") if name == "w13_weight" else ("w2",)
+        shard = args.get("shard_id")
+        if shard is None:
+            # default_weight_loader copies an already assembled local parameter.
+            if weight.shape != getattr(layer, name).shape:
+                return f"incomplete {name} tensor"
+            slots = local
+        else:
+            if shard not in shards:
+                return f"invalid {shard} projection for {name}"
+            slot = layer._map_global_expert_id_to_local_expert_id(args["expert_id"])
+            if slot == -1:
+                continue
+            # RoutedExperts accepts [E, N, K] for a whole projection or [N, K]
+            # for one expert. Replay uses the same mapping as the original load.
+            if weight.ndim == 3 and weight.shape[0] != len(local):
+                return f"incomplete expert stack for {shard}"
+            slots = local if weight.ndim == 3 else range(slot, slot + 1)
+            shards = (shard,)
+        for key in shards:
+            for slot in slots:
+                if slot not in missing[key]:
+                    return f"duplicate or invalid {key} for local expert {slot}"
+                missing[key].remove(slot)
 
-    shard_size = w13_weight.shape[1] // num_shards
-    if shard_size > intermediate_size:
-        for shard in range(num_shards):
-            start = shard * shard_size + intermediate_size
-            w13_weight[:, start : (shard + 1) * shard_size, :] = 0
-    if w13_weight.shape[2] > hidden_size:
-        w13_weight[:, :, hidden_size:] = 0
-    if w2_weight.shape[1] > hidden_size:
-        w2_weight[:, hidden_size:, :] = 0
-    if w2_weight.shape[2] > intermediate_size:
-        w2_weight[:, :, intermediate_size:] = 0
+    for key, slots_left in missing.items():
+        if slots_left:
+            return f"missing {key} for local expert {min(slots_left)}"
+    return None
 
 
 class _AscendOnlineMethodMixin:
     """Each Ascend scheme has a fixed activation format and accepts floating-point sources."""
 
     activation_quant_key: QuantKey | None
+    quant_method: AscendLinearScheme | AscendMoEScheme
 
-    @staticmethod
-    def _already_processed(layer: torch.nn.Module) -> bool:
+    def _quantize_weights(self, layer: torch.nn.Module) -> None:
+        raise NotImplementedError
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        # vLLM may call this again after the layerwise loader has finished.
         if getattr(layer, "_already_called_process_weights_after_loading", False):
-            return True
+            return
         if is_weights_pre_processed():
             raise RuntimeError("Ascend online quantization requires original floating-point weights.")
-        return False
+        self._quantize_weights(layer)
+        self.quant_method.process_weights_after_loading(layer)
+        layer._already_called_process_weights_after_loading = True
 
     @classmethod
     def resolve_activation_quant_key(cls, activation_quant_key: QuantKey | None, explicit: bool) -> QuantKey | None:
@@ -448,26 +473,11 @@ class _AscendOnlineMethodMixin:
         return cls.activation_quant_key
 
     def set_requantization_source(self, source_method: QuantizeMethodBase) -> None:
-        raise NotImplementedError(
-            "Online re-quantization of a checkpoint-quantized layer is not supported on Ascend yet "
-            f"(checkpoint method: {type(source_method).__name__}). Serve the quantized checkpoint with "
-            "its own quantization method, or use a bf16/fp16 checkpoint with --quantization online."
-        )
+        raise NotImplementedError("Quantized inputs are not supported. Use a BF16 or FP16 checkpoint.")
 
 
 class AscendOnlineLinearMethod(_AscendOnlineMethodMixin, OnlineLinearBase):
-    """Linear method for Ascend online (load-time) quantization.
-
-    vLLM owns the lifecycle: :meth:`OnlineLinearBase.create_weights` stages the
-    checkpoint-dtype weight on the meta device and wraps the weight loaders, and
-    vLLM calls :meth:`process_weights_after_loading` once the layer is fully
-    loaded. Quantization and the post-load layout transform stay in the Ascend
-    scheme, so an online-quantized layer is indistinguishable from one loaded
-    from a pre-quantized checkpoint.
-
-    Subclasses select the scheme through ``scheme_cls``; vLLM instantiates them
-    without arguments.
-    """
+    """Stage linear weights with vLLM and use the Ascend scheme at inference."""
 
     scheme_cls: type[AscendLinearScheme]
     quant_method: AscendLinearScheme
@@ -478,8 +488,31 @@ class AscendOnlineLinearMethod(_AscendOnlineMethodMixin, OnlineLinearBase):
         # vllm_ascend duck-types it as `layer.quant_method.quant_method`.
         self.quant_method = self.scheme_cls()
 
-    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        self.quant_method.process_weights_after_loading(layer)
+    def create_weights(
+        self,
+        layer,
+        input_size_per_partition,
+        output_partition_sizes,
+        input_size,
+        output_size,
+        params_dtype,
+        **extra_weight_attrs,
+    ):
+        if params_dtype not in (torch.bfloat16, torch.float16):
+            raise ValueError("Online Ascend Linear requires BF16 or FP16 weights.")
+        super().create_weights(
+            layer,
+            input_size_per_partition,
+            output_partition_sizes,
+            input_size,
+            output_size,
+            params_dtype,
+            **extra_weight_attrs,
+        )
+        # Ascend constructs its own parallel layers. V2 slices the meta parameter
+        # before vLLM's post-load reconciliation, so use the layer's TP group now.
+        if hasattr(layer, "update_param_tp_status") and getattr(layer, "tp_size", None) is not None:
+            layer.update_param_tp_status()
 
     def apply(
         self,
@@ -491,18 +524,17 @@ class AscendOnlineLinearMethod(_AscendOnlineMethodMixin, OnlineLinearBase):
 
 
 class AscendOnlineFusedMoEMethod(_AscendOnlineMethodMixin, _AscendMoEMethodMixin, OnlineMoEMethodBase):
-    """FusedMoE method for Ascend online (load-time) quantization.
-
-    vLLM creates the checkpoint-dtype expert weights on the meta device and
-    materializes them one layer at a time; the scheme then quantizes them and
-    applies Ascend's runtime layout, exactly as it does for a pre-quantized
-    checkpoint.
-
-    Subclasses select the scheme through ``scheme_cls``; vLLM instantiates them
-    with ``moe=<FusedMoEConfig>``.
-    """
+    """Stage gated experts with vLLM and reuse Ascend MoE execution."""
 
     scheme_cls: type[AscendMoEScheme]
+    quant_method: AscendMoEScheme
+
+    def _zero_expert_padding(self, layer: torch.nn.Module) -> None:
+        if (
+            getattr(self.moe, "hidden_dim_unpadded", None) is not None
+            and getattr(self.moe, "intermediate_size_per_partition_unpadded", None) is not None
+        ):
+            self._zero_padding(layer)
 
     def __init__(self, moe: FusedMoEConfig) -> None:
         if moe.has_bias or moe.w13_num_shards != 2:
@@ -522,6 +554,3 @@ class AscendOnlineFusedMoEMethod(_AscendOnlineMethodMixin, _AscendMoEMethodMixin
         super().create_weights(
             layer, num_experts, hidden_size, intermediate_size_per_partition, params_dtype, **extra_weight_attrs
         )
-
-    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        self.quant_method.process_weights_after_loading(layer)
