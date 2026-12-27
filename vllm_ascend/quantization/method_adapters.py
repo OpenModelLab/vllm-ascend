@@ -16,6 +16,8 @@
 # This file is a part of the vllm-ascend project.
 #
 
+from types import MethodType
+
 import torch
 from vllm.distributed import get_tensor_model_parallel_rank
 from vllm.model_executor.layers.fused_moe import FusedMoEMethodBase, FusedMoeWeightScaleSupported
@@ -26,7 +28,7 @@ from vllm.model_executor.layers.quantization.kv_cache import BaseKVCacheMethod
 from vllm.model_executor.layers.quantization.online.fp8 import OnlineLinearBase
 from vllm.model_executor.layers.quantization.online.moe_base import OnlineMoEMethodBase
 from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
-from vllm.model_executor.model_loader.reload.layerwise import get_layerwise_info
+from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.parameter import BlockQuantScaleParameter, PerTensorScaleParameter
 from vllm.model_executor.utils import copy_weight_, is_weights_pre_processed, set_weight_attrs
 
@@ -398,53 +400,23 @@ class AscendEmbeddingMethod(AscendLinearMethod):
         self.quant_method = scheme
 
 
-def _expert_load_error(layer: torch.nn.Module) -> str | None:
-    """Check the actual local projections before layerwise resets its replay log.
+def _load_expert_projection(layer, param, loaded_weight, weight_name, shard_id, expert_id, return_success=False):
+    """Count successful writes to a materialized parameter, ignoring the meta dry run."""
+    loaded = param.online_weight_loader(param, loaded_weight, weight_name, shard_id, expert_id, return_success=True)
+    if loaded and not param.is_meta:
+        slot = layer._map_global_expert_id_to_local_expert_id(expert_id)
+        vars(param).setdefault("online_projections", []).append((shard_id, slot, loaded_weight.shape))
+    return loaded if return_success else None
 
-    A padded layer may finish below the allocated element count. A duplicate
-    shard may reach it early, while an absent shard materializes as zeros.
-    TODO: remove this check when vLLM validates floating-point MoE coverage.
-    """
-    info = get_layerwise_info(layer)
-    if not info.can_load():
-        return None
 
-    local = range(layer.num_experts)
-    missing = {key: set(local) for key in ("w1", "w3", "w2")}
-    for name, bound in info.loaded_weights:
-        if name not in ("w13_weight", "w2_weight"):
-            continue
-        args = bound.arguments
-        weight = args["loaded_weight"]
-        shards = ("w1", "w3") if name == "w13_weight" else ("w2",)
-        shard = args.get("shard_id")
-        if shard is None:
-            # default_weight_loader copies an already assembled local parameter.
-            if weight.shape != getattr(layer, name).shape:
-                return f"incomplete {name} tensor"
-            slots = local
-        else:
-            if shard not in shards:
-                return f"invalid {shard} projection for {name}"
-            slot = layer._map_global_expert_id_to_local_expert_id(args["expert_id"])
-            if slot == -1:
-                continue
-            # RoutedExperts accepts [E, N, K] for a whole projection or [N, K]
-            # for one expert. Replay uses the same mapping as the original load.
-            if weight.ndim == 3 and weight.shape[0] != len(local):
-                return f"incomplete expert stack for {shard}"
-            slots = local if weight.ndim == 3 else range(slot, slot + 1)
-            shards = (shard,)
-        for key in shards:
-            for slot in slots:
-                if slot not in missing[key]:
-                    return f"duplicate or invalid {key} for local expert {slot}"
-                missing[key].remove(slot)
+_load_expert_projection.supports_moe_loading = True
 
-    for key, slots_left in missing.items():
-        if slots_left:
-            return f"missing {key} for local expert {min(slots_left)}"
-    return None
+
+def _load_expert_tensor(param, loaded_weight):
+    result = param.online_weight_loader(param, loaded_weight)
+    if result is not False and not param.is_meta:
+        vars(param).setdefault("online_projections", []).append((None, None, loaded_weight.shape))
+    return result
 
 
 class _AscendOnlineMethodMixin:
@@ -529,6 +501,29 @@ class AscendOnlineFusedMoEMethod(_AscendOnlineMethodMixin, _AscendMoEMethodMixin
     scheme_cls: type[AscendMoEScheme]
     quant_method: AscendMoEScheme
 
+    @staticmethod
+    def get_expert_load_error(layer: torch.nn.Module) -> str | None:
+        """Check actual local writes before the TP ranks start reducing scales."""
+        local = range(layer.num_experts)
+        for param, keys in ((layer.w13_weight, ("w1", "w3")), (layer.w2_weight, ("w2",))):
+            missing = {key: set(local) for key in keys}
+            for shard, slot, shape in vars(param).pop("online_projections", ()):
+                if shard is None and shape != param.shape:
+                    return "incomplete expert tensor"
+                if shard is not None and shard not in keys:
+                    return f"invalid {shard} projection"
+                if len(shape) == 3 and shape[0] != len(local):
+                    return f"incomplete expert stack for {shard}"
+                for key in keys if shard is None else (shard,):
+                    for idx in local if len(shape) == 3 else (slot,):
+                        if idx not in missing[key]:
+                            return f"duplicate or invalid {key} for local expert {idx}"
+                        missing[key].remove(idx)
+            for key, slots_left in missing.items():
+                if slots_left:
+                    return f"missing {key} for local expert {min(slots_left)}"
+        return None
+
     def _zero_expert_padding(self, layer: torch.nn.Module) -> None:
         if (
             getattr(self.moe, "hidden_dim_unpadded", None) is not None
@@ -551,6 +546,15 @@ class AscendOnlineFusedMoEMethod(_AscendOnlineMethodMixin, _AscendMoEMethodMixin
         ):
             raise ValueError("Online Ascend MoE requires non-empty BF16 or FP16 weights.")
         self.quant_method.validate_weight_shapes(layer, intermediate_size_per_partition)
+        # Keep the delegate on the parameter. A closure over the bound loader would
+        # keep the layer alive in vLLM's saved reload metadata.
+        loader = extra_weight_attrs.get("weight_loader", default_weight_loader)
+        extra_weight_attrs["online_weight_loader"] = loader
+        extra_weight_attrs["weight_loader"] = (
+            MethodType(_load_expert_projection, layer)
+            if getattr(loader, "supports_moe_loading", False)
+            else _load_expert_tensor
+        )
         super().create_weights(
             layer, num_experts, hidden_size, intermediate_size_per_partition, params_dtype, **extra_weight_attrs
         )

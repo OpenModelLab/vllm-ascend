@@ -22,6 +22,7 @@ from unittest.mock import MagicMock, patch
 import torch
 from vllm.model_executor.layers.linear import LinearBase, RowParallelLinear
 from vllm.model_executor.model_loader.reload.layerwise import finalize_layerwise_processing
+from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 
 from tests.ut.base import TestBase
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
@@ -234,7 +235,7 @@ class TestInt8PerChannelOnlineLinearMethod(TestBase):
 
 
 class TestInt8PerChannelOnlineMoEMethod(TestBase):
-    def _experts(self, hidden=8, intermediate=8, dtype=torch.bfloat16):
+    def _experts(self, hidden=8, intermediate=8, dtype=torch.bfloat16, *, loader=None):
         # Run the real routed weight loader. Global expert 1 belongs to a peer.
         layer = AscendRoutedExperts.__new__(AscendRoutedExperts)
         torch.nn.Module.__init__(layer)
@@ -260,7 +261,9 @@ class TestInt8PerChannelOnlineMoEMethod(TestBase):
         # The scheme constructor probes MC2. Leave scale allocation and encoding real.
         with patch.object(AscendW8A8DynamicFusedMoEMethod, "__init__", return_value=None):
             layer.quant_method = AscendInt8PerChannelOnlineMoEMethod(layer.moe_config)
-        layer.quant_method.create_weights(layer, 2, 8, 8, dtype, weight_loader=layer.weight_loader)
+        layer.quant_method.create_weights(
+            layer, 2, 8, 8, dtype, weight_loader=layer.weight_loader if loader is None else loader
+        )
         return layer
 
     @staticmethod
@@ -311,6 +314,47 @@ class TestInt8PerChannelOnlineMoEMethod(TestBase):
                         self._load(layer, shard, expert, torch.ones(8, 8, dtype=torch.bfloat16))
                     finalize_layerwise_processing(layer, SimpleNamespace())
                 encode.assert_not_called()
+
+    def test_failed_local_load_does_not_count_towards_coverage(self):
+        layer = self._experts()
+        weight = torch.ones(8, 8, dtype=torch.bfloat16)
+        for expert in (0, 2):
+            for shard in ("w1", "w3"):
+                self._load(layer, shard, expert, weight)
+        self._load(layer, "w2", 0, weight)
+        # An unrecognised name reaches the loader but does not write the local slot.
+        param = layer.w2_weight
+        loaded = param.weight_loader(param, weight, "unknown_tensor", "w2", 2, return_success=True)
+        self.assertFalse(loaded)
+        with (
+            patch(f"{MODULE}.quantize_last_dim_to_int8") as encode,
+            self.assertRaisesRegex(ValueError, "missing w2 for local expert 1"),
+        ):
+            finalize_layerwise_processing(layer, SimpleNamespace())
+        encode.assert_not_called()
+
+    def test_assembled_expert_tensors_follow_the_default_loader(self):
+        layer = self._experts(loader=default_weight_loader)
+        with patch.object(AscendW8A8DynamicFusedMoEMethod, "process_weights_after_loading") as layout:
+            for param in (layer.w13_weight, layer.w2_weight):
+                param.weight_loader(param, torch.ones(param.shape, dtype=param.dtype))
+            finalize_layerwise_processing(layer, SimpleNamespace())
+        layout.assert_called_once_with(layer)
+        self.assertTrue(torch.all(layer.w13_weight == 127))
+        self.assertTrue(torch.all(layer.w2_weight == 127))
+
+    def test_nonzero_padding_is_cleared_before_scale_calculation(self):
+        layer = self._experts(hidden=6, intermediate=4)
+        weight = torch.full((2, 8, 8), 100, dtype=torch.bfloat16)
+        weight[:, :4, :6] = 1
+        with patch.object(AscendW8A8DynamicFusedMoEMethod, "process_weights_after_loading"):
+            for shard in ("w1", "w3", "w2"):
+                self._load(layer, shard, 0, weight.transpose(1, 2) if shard == "w2" else weight)
+            finalize_layerwise_processing(layer, SimpleNamespace())
+        self.assertTrue(torch.all(layer.w13_weight[:, :4, :6] == 127))
+        self.assertTrue(torch.all(layer.w13_weight[:, 8:12, :6] == 127))
+        self.assertTrue(torch.all(layer.w2_weight[:, :6, :4] == 127))
+        self.assertTrue(torch.all(layer.w2_weight[:, :, 4:] == 0))
 
     def test_grouped_projection_load(self):
         for dtype, scale_dtype in ((torch.bfloat16, torch.bfloat16), (torch.float16, torch.float32)):

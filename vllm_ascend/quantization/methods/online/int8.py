@@ -27,7 +27,6 @@ from vllm.model_executor.utils import replace_parameter
 from vllm_ascend.quantization.method_adapters import (
     AscendOnlineFusedMoEMethod,
     AscendOnlineLinearMethod,
-    _expert_load_error,
 )
 from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import (
     AscendW8A8DynamicFusedMoEMethod,
@@ -139,11 +138,10 @@ def _linear_reduce_group(layer: torch.nn.Module):
     return group
 
 
-def _check_shards(layer, group, weights: tuple[torch.Tensor, ...]) -> None:
+def _check_shards(layer, group, weights: tuple[torch.Tensor, ...], error: str | None = None) -> None:
     """Check load order and local shapes before entering a device MAX collective."""
     name = getattr(layer, "layer_name", None) or getattr(layer, "prefix", "")
     shapes = tuple((tuple(w.shape), w.dtype) for w in weights)
-    error = None
     if any(w.is_meta or w.dtype not in (torch.float16, torch.bfloat16) or not w.numel() for w in weights):
         error = "expected nonempty materialized BF16 or FP16 weights"
     elif len(weights) == 1:
@@ -177,8 +175,6 @@ def _check_shards(layer, group, weights: tuple[torch.Tensor, ...]) -> None:
             error = "invalid gated expert shards"
         elif group is not None and (group.world_size != cfg.tp_size or group.rank_in_group != cfg.tp_rank):
             error = "expert communication group disagrees with TP configuration"
-        else:
-            error = _expert_load_error(layer)
 
     if group is not None:
         # A malformed shard must not leave its peers waiting in HCCL.
@@ -241,7 +237,7 @@ class AscendInt8PerChannelOnlineMoEMethod(AscendOnlineFusedMoEMethod):
 
     def _quantize_weights(self, layer: torch.nn.Module) -> None:
         group = _moe_reduce_group(layer.moe_config)
-        _check_shards(layer, group, (layer.w13_weight, layer.w2_weight))
+        _check_shards(layer, group, (layer.w13_weight, layer.w2_weight), error=self.get_expert_load_error(layer))
         self._zero_expert_padding(layer)
         # Online FP16 uses FP32 scales. Keep both GMM outputs in the model dtype.
         self.quant_method.gmm_output_dtype = layer.w2_weight.dtype
