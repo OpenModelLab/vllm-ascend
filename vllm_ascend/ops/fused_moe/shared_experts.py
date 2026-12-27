@@ -196,6 +196,18 @@ class AscendSharedExperts:
         self.swiglu_beta = 0.0 if moe_config.swiglu_beta is None else moe_config.swiglu_beta
         self.is_sequence_parallel = moe_config.is_sequence_parallel
         self.situ_activation = layer.act_fn if isinstance(layer.act_fn, SituAndMul) else None
+        if self.situ_activation is None and self.swiglu_limit == 0.0:
+            from vllm_ascend.quantization.methods.online.int8 import AscendInt8PerChannelOnlineLinearMethod
+
+            # Shared linears can use a different recipe from the routed experts.
+            # Use contiguous [gate, up] for online INT8 and leave checkpoint layouts untouched.
+            if all(
+                isinstance(getattr(proj, "quant_method", None), AscendInt8PerChannelOnlineLinearMethod)
+                for proj in (layer.gate_up_proj, layer.down_proj)
+            ):
+                mode = 0 if self.swiglu_alpha == 1.0 and self.swiglu_beta == 0.0 else 1
+                # Some aclnn V2 builds reject the zero sentinel even in mode 0.
+                self._online_int8_swiglu = (mode, torch.finfo(torch.float32).max)
         self.quant_type = quant_type
         self.lora_context = None
         ascend_config = get_ascend_config()
@@ -1233,9 +1245,7 @@ class AscendSharedExperts:
                 quant_mode="dynamic",
             )
         else:
-            # Standard SiLU consumes contiguous [gate, up] halves. Mode 1
-            # interprets the input as the tuned SwiGLU variant instead.
-            standard = self.swiglu_limit == 0.0 and self.swiglu_alpha == 1.0 and self.swiglu_beta == 0.0
+            mode, limit = getattr(self, "_online_int8_swiglu", (1, self.swiglu_limit))
             quantized_x, swiglu_out_scale = torch.ops._C_ascend.npu_dequant_swiglu_quant(
                 x=submitted_gate_up.gate_up,
                 weight_scale=self.layer.gate_up_proj.weight_scale_fp32,
@@ -1246,9 +1256,8 @@ class AscendSharedExperts:
                 group_index=None,
                 activate_left=True,
                 quant_mode=1,
-                swiglu_mode=0 if standard else 1,
-                # Some aclnn V2 builds reject the zero sentinel even in mode 0.
-                clamp_limit=self.swiglu_limit or torch.finfo(torch.float32).max,
+                swiglu_mode=mode,
+                clamp_limit=limit,
                 **(
                     {}
                     if not get_current_hardware_profile().supports(HardwareCapability.FUSED_SWIGLU_TUNING_ARGS)
