@@ -36,7 +36,12 @@ def can_reuse_qsa_dynamic_quant(main, side) -> bool:
         return False
     adapters = (main.quant_method, side.quant_method)
     if any(type(adapter) is not AscendLinearMethod for adapter in adapters):
-        return False
+        # Keep the offline path lazy. A packed projection must use the same
+        # weight loader for both slices, even when the runtime scheme matches.
+        from vllm_ascend.quantization.methods.online.int8 import AscendInt8PerChannelOnlineLinearMethod
+
+        if any(type(adapter) is not AscendInt8PerChannelOnlineLinearMethod for adapter in adapters):
+            return False
     schemes = tuple(adapter.quant_method for adapter in adapters)
     if all(type(scheme) is AscendW8A8DynamicLinearMethod for scheme in schemes):
         return True

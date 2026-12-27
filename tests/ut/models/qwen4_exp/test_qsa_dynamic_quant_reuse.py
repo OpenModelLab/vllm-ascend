@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import ast
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -69,8 +70,18 @@ class CustomReplicatedOp:
     pass
 
 
+class AscendInt8PerChannelOnlineLinearMethod:
+    def __init__(self):
+        self.quant_method = AscendW8A8DynamicLinearMethod()
+
+
 @pytest.fixture
-def projection():
+def projection(monkeypatch):
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_ascend.quantization.methods.online.int8",
+        SimpleNamespace(AscendInt8PerChannelOnlineLinearMethod=AscendInt8PerChannelOnlineLinearMethod),
+    )
     # The QSA module imports NPU extensions at initialization. Load only
     # the projection helpers under test with CPU stand-ins for its wrappers.
     source = Path(__file__).resolve().parents[4] / "vllm_ascend/models/qwen4_exp/qsa_projection_quant.py"
@@ -149,6 +160,17 @@ def test_mxfp8_reuse_requires_matching_quantization_and_unpadded_inputs(projecti
 def test_prefill_inputs_have_no_decode_size_ceiling(projection, tokens):
     hidden = torch.randn(tokens, 8, dtype=torch.bfloat16)
     assert projection.can_share_qsa_quant_input(hidden)
+
+
+def test_online_int8_pair_uses_packed_qsa_but_mixed_adapters_stay_separate(projection):
+    main, side = AscendQKVParallelLinear(), AscendReplicatedLinear()
+    side.quant_method = AscendInt8PerChannelOnlineLinearMethod()
+    assert not projection.can_reuse_qsa_dynamic_quant(main, side)
+
+    main.quant_method = AscendInt8PerChannelOnlineLinearMethod()
+    assert projection.can_fuse_qsa_qkv_indexer_projection(main, side)
+    side.custom_op = object()
+    assert not projection.can_reuse_qsa_dynamic_quant(main, side)
 
 
 def test_widened_projection_keeps_int8_contract_for_mxfp8_reuse(projection):
