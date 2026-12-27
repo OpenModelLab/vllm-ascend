@@ -32,11 +32,17 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kInt8StaticChannelSym,
 )
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
+from vllm.model_executor.model_loader.reload.layerwise import finalize_layerwise_processing
 from vllm.model_executor.model_loader.weight_utils import get_quant_config
 
 from tests.ut.base import TestBase
 from vllm_ascend.device.hardware_profile import QuantizationBackendFamily
-from vllm_ascend.ops.linear import AscendColumnParallelLinear, AscendUnquantizedLinearMethod
+from vllm_ascend.ops.linear import (
+    AscendColumnParallelLinear,
+    AscendMergedColumnParallelLinear,
+    AscendQKVParallelLinear,
+    AscendUnquantizedLinearMethod,
+)
 from vllm_ascend.quantization.configs import online_config
 from vllm_ascend.quantization.configs.online_config import AscendOnlineQuantizationConfig
 from vllm_ascend.quantization.methods.online.int8 import (
@@ -276,6 +282,70 @@ class TestAscendOnlineConfigMethods(TestBase):
             self.assertTrue(layer.weight.is_meta)
             layer.weight.weight_loader(layer.weight, source)
         self.assertTrue(torch.equal(layer.weight, source))
+
+    @staticmethod
+    def _online_linear(cls, *sizes, **kwargs):
+        with (
+            _profile(_STANDARD),
+            _patch_vllm_config(),
+            patch("vllm.model_executor.parameter.get_tensor_model_parallel_rank", return_value=0),
+            patch("vllm.model_executor.parameter.get_tensor_model_parallel_world_size", return_value=1),
+        ):
+            return cls(
+                8,
+                *sizes,
+                params_dtype=torch.bfloat16,
+                quant_config=AscendOnlineQuantizationConfig(_int8_args()),
+                prefix="model.proj",
+                disable_tp=True,
+                **kwargs,
+            )
+
+    def test_incomplete_linear_fails_before_encoding(self):
+        for cls, sizes, shards in (
+            (AscendColumnParallelLinear, (8,), ()),
+            (AscendMergedColumnParallelLinear, ([8, 8],), ()),
+            (AscendMergedColumnParallelLinear, ([8, 8],), (0,)),
+            (AscendMergedColumnParallelLinear, ([8, 8],), (0, 0)),
+            (AscendQKVParallelLinear, (4, 2), ("q", "v")),
+        ):
+            with (
+                self.subTest(layer=cls.__name__, shards=shards),
+                patch("vllm_ascend.quantization.methods.online.int8.quantize_last_dim_to_int8") as encode,
+            ):
+                layer = self._online_linear(cls, *sizes, bias=False)
+                with self.assertRaisesRegex(ValueError, "missing linear"):
+                    for shard in shards:
+                        layer.weight.weight_loader(layer.weight, torch.ones(8, 8, dtype=torch.bfloat16), shard)
+                    finalize_layerwise_processing(layer, SimpleNamespace())
+                encode.assert_not_called()
+
+    def test_bias_only_does_not_satisfy_weight_loading(self):
+        layer = self._online_linear(AscendColumnParallelLinear, 8, bias=True)
+        layer.bias.weight_loader(layer.bias, torch.ones(8, dtype=torch.bfloat16))
+        with self.assertRaisesRegex(ValueError, "missing linear weight"):
+            finalize_layerwise_processing(layer, SimpleNamespace())
+
+    def test_merged_linear_accepts_packed_and_empty_shards_with_padding(self):
+        for packed in (False, True):
+            with (
+                self.subTest(packed=packed),
+                patch("vllm_ascend.quantization.methods.w8a8.w8a8_dynamic.maybe_trans_nz", side_effect=lambda w: w),
+            ):
+                layer = self._online_linear(AscendMergedColumnParallelLinear, [8, 0, 8], bias=False, padding_size=4)
+                weight = torch.ones(16, 8, dtype=torch.bfloat16)
+                weight[:8].zero_()
+                param = layer.weight
+                if packed:
+                    param.weight_loader(param, weight)
+                else:
+                    param.weight_loader(param, weight[:8], 0)
+                    param.weight_loader(param, weight[8:], 2)
+                finalize_layerwise_processing(layer, SimpleNamespace())
+                self.assertEqual(layer.weight.dtype, torch.int8)
+                self.assertTrue(torch.all(layer.weight[:, :8] == 0))
+                self.assertTrue(torch.all(layer.weight[:, 8:16] == 127))
+                self.assertTrue(torch.all(layer.weight[:, 16:] == 0))
 
     def test_ignore_has_the_native_fallback(self):
         with _profile(_STANDARD):

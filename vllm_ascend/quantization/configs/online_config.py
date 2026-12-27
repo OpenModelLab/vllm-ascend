@@ -46,11 +46,13 @@ def _check_spec(spec: QuantSpec | None, where: str, *, moe: bool = False) -> typ
     linear_method, moe_method = ONLINE_METHODS[spec.weight]
     method = moe_method if moe else linear_method
     # An omitted activation selects the fixed W8A8 recipe. Explicit null is weight-only.
-    if "activation" in spec.fields_set and spec.activation != method.activation_quant_key:
+    try:
+        method.resolve_activation_quant_key(spec.activation, "activation" in spec.fields_set)
+    except NotImplementedError as exc:
         raise NotImplementedError(
             f"Unsupported Ascend online {where} recipe: weight={quant_key_name(spec.weight)}, "
             f"activation={quant_key_name(spec.activation)}. Omit activation for the default recipe."
-        )
+        ) from exc
     return method
 
 
@@ -78,7 +80,7 @@ class AscendOnlineQuantizationConfig(OnlineQuantizationConfig):
             )
         if envs.VLLM_RELOAD_MODE == "direct":
             raise NotImplementedError("Ascend online quantization requires layerwise loading, not direct reload.")
-        # TODO: vLLM 0.35 has no lm_head field. Use direct access once it leaves the CI matrix.
+        # TODO: Use args.lm_head directly once the oldest supported vLLM exposes it (v0.36.0 does not).
         if getattr(args, "lm_head", None) is not None:
             raise NotImplementedError("Ascend online quantization does not support lm_head.")
         _check_spec(args.linear, "linear")

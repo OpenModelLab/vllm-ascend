@@ -224,7 +224,7 @@ class AscendInt8PerChannelOnlineLinearMethod(AscendOnlineLinearMethod):
     def _quantize_weights(self, layer: torch.nn.Module) -> None:
         group = _linear_reduce_group(layer)
         weight = layer.weight
-        _check_shards(layer, group, (weight,))
+        _check_shards(layer, group, (weight,), error=self.get_linear_load_error(layer))
         with torch.device(weight.device):
             buffers = self.quant_method.get_perchannel_param(weight.shape[0], _scale_dtype(weight.dtype))
         _convert_weight(layer, "weight", buffers, group)
@@ -238,7 +238,7 @@ class AscendInt8PerChannelOnlineMoEMethod(AscendOnlineFusedMoEMethod):
     def _quantize_weights(self, layer: torch.nn.Module) -> None:
         group = _moe_reduce_group(layer.moe_config)
         _check_shards(layer, group, (layer.w13_weight, layer.w2_weight), error=self.get_expert_load_error(layer))
-        self._zero_expert_padding(layer)
+        self._zero_padding(layer)
         # Online FP16 uses FP32 scales. Keep both GMM outputs in the model dtype.
         self.quant_method.gmm_output_dtype = layer.w2_weight.dtype
         num_experts, hidden_size, intermediate_size = layer.w2_weight.shape

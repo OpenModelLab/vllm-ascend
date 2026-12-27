@@ -315,6 +315,22 @@ class TestInt8PerChannelOnlineMoEMethod(TestBase):
                     finalize_layerwise_processing(layer, SimpleNamespace())
                 encode.assert_not_called()
 
+    def test_short_projection_fails_before_encoding(self):
+        # Padding-aware copies accept short sources. Check the logical dimensions too.
+        for shard, shape in (("w1", (8, 7)), ("w3", (7, 8)), ("w2", (7, 8)), ("w2", (2, 8, 7))):
+            with self.subTest(shard=shard, shape=shape), patch(f"{MODULE}.quantize_last_dim_to_int8") as encode:
+                layer = self._experts()
+                with self.assertRaisesRegex(ValueError, f"incomplete {shard} projection"):
+                    grouped = len(shape) == 3
+                    for expert in (0,) if grouped else (0, 2):
+                        for key in ("w1", "w3", "w2"):
+                            size = (2, 8, 8) if grouped else (8, 8)
+                            if key == shard and expert == 0:
+                                size = shape
+                            self._load(layer, key, expert, torch.ones(size, dtype=torch.bfloat16))
+                    finalize_layerwise_processing(layer, SimpleNamespace())
+                encode.assert_not_called()
+
     def test_failed_local_load_does_not_count_towards_coverage(self):
         layer = self._experts()
         weight = torch.ones(8, 8, dtype=torch.bfloat16)

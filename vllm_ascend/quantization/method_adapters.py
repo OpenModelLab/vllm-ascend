@@ -16,13 +16,14 @@
 # This file is a part of the vllm-ascend project.
 #
 
+from functools import wraps
 from types import MethodType
 
 import torch
 from vllm.distributed import get_tensor_model_parallel_rank
 from vllm.model_executor.layers.fused_moe import FusedMoEMethodBase, FusedMoeWeightScaleSupported
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
-from vllm.model_executor.layers.linear import LinearMethodBase, RowParallelLinear
+from vllm.model_executor.layers.linear import LinearMethodBase, RowParallelLinear, StackedColumnParallelLinear
 from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
 from vllm.model_executor.layers.quantization.kv_cache import BaseKVCacheMethod
 from vllm.model_executor.layers.quantization.online.fp8 import OnlineLinearBase
@@ -76,18 +77,6 @@ def _make_mx_scale_weight_loader(
         return weight_loader(param, loaded_weight)
 
     return mx_scale_weight_loader
-
-
-def _linear_tp_rank(layer: torch.nn.Module) -> int:
-    """TP rank the runtime kernel must use for `layer`'s activations."""
-    if not isinstance(layer, RowParallelLinear):
-        return 0
-    prefix = getattr(layer, "prefix", "") or ""
-    if "o_proj" in prefix and oproj_tp_enable():
-        return get_otp_group().rank_in_group
-    if "down_proj" in prefix and mlp_tp_enable():
-        return get_mlp_tp_group().rank_in_group
-    return get_tensor_model_parallel_rank()
 
 
 class AscendLinearMethod(LinearMethodBase):
@@ -245,7 +234,16 @@ class AscendLinearMethod(LinearMethodBase):
         x: torch.Tensor | PreparedLinearInput | tuple[torch.Tensor, torch.Tensor],
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        return self.quant_method.apply(layer, x, bias, _linear_tp_rank(layer))
+        if isinstance(layer, RowParallelLinear):
+            if layer.prefix.find("o_proj") != -1 and oproj_tp_enable():
+                tp_rank = get_otp_group().rank_in_group
+            elif layer.prefix.find("down_proj") != -1 and mlp_tp_enable():
+                tp_rank = get_mlp_tp_group().rank_in_group
+            else:
+                tp_rank = get_tensor_model_parallel_rank()
+        else:
+            tp_rank = 0
+        return self.quant_method.apply(layer, x, bias, tp_rank)
 
 
 class AscendKVCacheMethod(BaseKVCacheMethod):
@@ -477,6 +475,18 @@ class AscendOnlineLinearMethod(_AscendOnlineMethodMixin, OnlineLinearBase):
     ):
         if params_dtype not in (torch.bfloat16, torch.float16):
             raise ValueError("Online Ascend Linear requires BF16 or FP16 weights.")
+        # A missing weight still materializes as a correctly shaped zero tensor.
+        # Preserve the loader signature for vLLM's layerwise argument binding.
+        loader = extra_weight_attrs.get("weight_loader") or default_weight_loader
+
+        @wraps(loader)
+        def load_weight(param, *args, **kwargs):
+            result = loader(param, *args, **kwargs)
+            if not param.is_meta and result is not False:
+                param.online_weight_loaded = True
+            return result
+
+        extra_weight_attrs["weight_loader"] = load_weight
         super().create_weights(
             layer,
             input_size_per_partition,
@@ -486,10 +496,23 @@ class AscendOnlineLinearMethod(_AscendOnlineMethodMixin, OnlineLinearBase):
             params_dtype,
             **extra_weight_attrs,
         )
+        layer.weight.online_weight_loaded = False
         # Ascend constructs its own parallel layers. V2 slices the meta parameter
         # before vLLM's post-load reconciliation, so use the layer's TP group now.
         if hasattr(layer, "update_param_tp_status") and getattr(layer, "tp_size", None) is not None:
             layer.update_param_tp_status()
+
+    @staticmethod
+    def get_linear_load_error(layer: torch.nn.Module) -> str | None:
+        if not getattr(layer.weight, "online_weight_loaded", True):
+            return "missing linear weight"
+        if isinstance(layer, StackedColumnParallelLinear):
+            # Repeated copies can meet the element count while leaving a shard empty.
+            # vLLM accounts for pre-packed weights, padding and zero-width shards.
+            missing = layer.pop_missing_shards()
+            if missing:
+                return f"missing linear shards: {missing}"
+        return None
 
     def apply(
         self,
@@ -497,7 +520,7 @@ class AscendOnlineLinearMethod(_AscendOnlineMethodMixin, OnlineLinearBase):
         x: torch.Tensor | PreparedLinearInput | tuple[torch.Tensor, torch.Tensor],
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        return self.quant_method.apply(layer, x, bias, _linear_tp_rank(layer))
+        return self.quant_method.apply(layer, x, bias)
 
 
 class AscendOnlineFusedMoEMethod(_AscendOnlineMethodMixin, _AscendMoEMethodMixin, OnlineMoEMethodBase):
@@ -510,13 +533,27 @@ class AscendOnlineFusedMoEMethod(_AscendOnlineMethodMixin, _AscendMoEMethodMixin
     def get_expert_load_error(layer: torch.nn.Module) -> str | None:
         """Check actual local writes before the TP ranks start reducing scales."""
         local = range(layer.num_experts)
+        cfg = layer.moe_config
+        # The loader narrows the destination for padding. A successful copy can
+        # still leave part of the logical projection unwritten. Shapes here are
+        # checkpoint sizes, before TP slicing (including an optional expert axis).
+        intermediate = (
+            cfg.intermediate_size
+            if cfg.tp_shard_with_padding
+            else cfg.intermediate_size_per_partition_unpadded * cfg.tp_size
+        )
         for param, keys in ((layer.w13_weight, ("w1", "w3")), (layer.w2_weight, ("w2",))):
             missing = {key: set(local) for key in keys}
             for shard, slot, shape in vars(param).pop("online_projections", ()):
                 if shard is None and shape != param.shape:
                     return "incomplete expert tensor"
-                if shard is not None and shard not in keys:
-                    return f"invalid {shard} projection"
+                if shard is not None:
+                    if shard not in keys or len(shape) not in (2, 3):
+                        return f"invalid {shard} projection shape {tuple(shape)}"
+                    rows, cols = shape[-2:]
+                    hidden, width = (rows, cols) if shard == "w2" else (cols, rows)
+                    if hidden < cfg.hidden_dim_unpadded or width < intermediate:
+                        return f"incomplete {shard} projection {tuple(shape)}"
                 if len(shape) == 3 and shape[0] != len(local):
                     return f"incomplete expert stack for {shard}"
                 for key in keys if shard is None else (shard,):
@@ -528,13 +565,6 @@ class AscendOnlineFusedMoEMethod(_AscendOnlineMethodMixin, _AscendMoEMethodMixin
                 if slots_left:
                     return f"missing {key} for local expert {min(slots_left)}"
         return None
-
-    def _zero_expert_padding(self, layer: torch.nn.Module) -> None:
-        if (
-            getattr(self.moe, "hidden_dim_unpadded", None) is not None
-            and getattr(self.moe, "intermediate_size_per_partition_unpadded", None) is not None
-        ):
-            self._zero_padding(layer)
 
     def __init__(self, moe: FusedMoEConfig) -> None:
         if moe.has_bias or moe.w13_num_shards != 2:

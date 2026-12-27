@@ -206,7 +206,8 @@ class AscendSharedExperts:
                 for proj in (layer.gate_up_proj, layer.down_proj)
             ):
                 mode = 0 if self.swiglu_alpha == 1.0 and self.swiglu_beta == 0.0 else 1
-                # Some aclnn V2 builds reject the zero sentinel even in mode 0.
+                # TODO: Remove the finite bound once all supported aclnn V2 builds accept
+                # zero as "no clipping" in both modes (EZ0026 on Ascend 950).
                 self._online_int8_swiglu = (mode, torch.finfo(torch.float32).max)
         self.quant_type = quant_type
         self.lora_context = None
