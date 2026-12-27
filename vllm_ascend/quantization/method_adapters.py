@@ -411,7 +411,7 @@ def _load_expert_projection(layer, param, loaded_weight, weight_name, shard_id, 
     return loaded if return_success else None
 
 
-_load_expert_projection.supports_moe_loading = True
+vars(_load_expert_projection)["supports_moe_loading"] = True
 
 
 def _load_expert_tensor(layer, param, loaded_weight, *args, **kwargs):
@@ -555,8 +555,10 @@ class AscendOnlineFusedMoEMethod(_AscendOnlineMethodMixin, _AscendMoEMethodMixin
         # keep the layer alive in vLLM's saved reload metadata.
         loader = extra_weight_attrs.get("weight_loader", default_weight_loader)
         extra_weight_attrs["online_weight_loader"] = loader
-        wrapper = _load_expert_projection if getattr(loader, "supports_moe_loading", False) else _load_expert_tensor
-        extra_weight_attrs["weight_loader"] = MethodType(wrapper, layer)
+        if getattr(loader, "supports_moe_loading", False):
+            extra_weight_attrs["weight_loader"] = MethodType(_load_expert_projection, layer)
+        else:
+            extra_weight_attrs["weight_loader"] = MethodType(_load_expert_tensor, layer)
         super().create_weights(
             layer, num_experts, hidden_size, intermediate_size_per_partition, params_dtype, **extra_weight_attrs
         )
