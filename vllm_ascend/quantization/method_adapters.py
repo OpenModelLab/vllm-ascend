@@ -402,7 +402,9 @@ class AscendEmbeddingMethod(AscendLinearMethod):
 
 def _load_expert_projection(layer, param, loaded_weight, weight_name, shard_id, expert_id, return_success=False):
     """Count successful writes to a materialized parameter, ignoring the meta dry run."""
-    loaded = param.online_weight_loader(param, loaded_weight, weight_name, shard_id, expert_id, return_success=True)
+    loaded = param.online_weight_loader(
+        param, loaded_weight, weight_name=weight_name, shard_id=shard_id, expert_id=expert_id, return_success=True
+    )
     if loaded and not param.is_meta:
         slot = layer._map_global_expert_id_to_local_expert_id(expert_id)
         vars(param).setdefault("online_projections", []).append((shard_id, slot, loaded_weight.shape))
@@ -412,7 +414,10 @@ def _load_expert_projection(layer, param, loaded_weight, weight_name, shard_id, 
 _load_expert_projection.supports_moe_loading = True
 
 
-def _load_expert_tensor(param, loaded_weight):
+def _load_expert_tensor(layer, param, loaded_weight, *args, **kwargs):
+    # Custom loaders can accept expert shards without advertising supports_moe_loading.
+    if args or kwargs:
+        return _load_expert_projection(layer, param, loaded_weight, *args, **kwargs)
     result = param.online_weight_loader(param, loaded_weight)
     if result is not False and not param.is_meta:
         vars(param).setdefault("online_projections", []).append((None, None, loaded_weight.shape))
@@ -550,11 +555,8 @@ class AscendOnlineFusedMoEMethod(_AscendOnlineMethodMixin, _AscendMoEMethodMixin
         # keep the layer alive in vLLM's saved reload metadata.
         loader = extra_weight_attrs.get("weight_loader", default_weight_loader)
         extra_weight_attrs["online_weight_loader"] = loader
-        extra_weight_attrs["weight_loader"] = (
-            MethodType(_load_expert_projection, layer)
-            if getattr(loader, "supports_moe_loading", False)
-            else _load_expert_tensor
-        )
+        wrapper = _load_expert_projection if getattr(loader, "supports_moe_loading", False) else _load_expert_tensor
+        extra_weight_attrs["weight_loader"] = MethodType(wrapper, layer)
         super().create_weights(
             layer, num_experts, hidden_size, intermediate_size_per_partition, params_dtype, **extra_weight_attrs
         )

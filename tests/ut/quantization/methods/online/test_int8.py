@@ -333,6 +333,31 @@ class TestInt8PerChannelOnlineMoEMethod(TestBase):
             finalize_layerwise_processing(layer, SimpleNamespace())
         encode.assert_not_called()
 
+    def test_custom_loader_with_keyword_only_shards(self):
+        # A wrapper may accept per-expert loads without copying the loader flag.
+        def load(param, loaded_weight, *, weight_name, shard_id, expert_id, return_success=False):
+            return layer.weight_loader(param, loaded_weight, weight_name, shard_id, expert_id, return_success)
+
+        layer = self._experts(loader=load)
+        with patch.object(AscendW8A8DynamicFusedMoEMethod, "process_weights_after_loading") as layout:
+            for expert in (0, 1, 2):
+                for shard in ("w1", "w3", "w2"):
+                    name = "w2_weight" if shard == "w2" else "w13_weight"
+                    param = getattr(layer, name)
+                    loaded = param.weight_loader(
+                        param,
+                        torch.ones(8, 8, dtype=param.dtype),
+                        weight_name=name,
+                        shard_id=shard,
+                        expert_id=expert,
+                        return_success=True,
+                    )
+                    self.assertIs(loaded, expert != 1)
+            finalize_layerwise_processing(layer, SimpleNamespace())
+        layout.assert_called_once_with(layer)
+        self.assertTrue(torch.all(layer.w13_weight == 127))
+        self.assertTrue(torch.all(layer.w2_weight == 127))
+
     def test_assembled_expert_tensors_follow_the_default_loader(self):
         layer = self._experts(loader=default_weight_loader)
         with patch.object(AscendW8A8DynamicFusedMoEMethod, "process_weights_after_loading") as layout:
